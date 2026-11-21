@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <span>
 #include <vector>
 
 // GX2 command capture.
@@ -150,6 +151,7 @@ namespace Core::Gfx {
     class Gx2CommandStream {
         public:
             void push(const Gx2Command &cmd) { m_commands.push_back(cmd); }
+            void append(std::span<const Gx2Command> commands) { m_commands.insert(m_commands.end(), commands.begin(), commands.end()); }
             void clear() noexcept
             {
                 m_commands.clear();

@@ -7,15 +7,20 @@
 #include <chrono>
 #include <cmath>
 #include <compare>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <format>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -327,12 +332,16 @@ namespace Core::Gfx {
                     const auto *value = std::getenv("WEMU_NATIVE_BATCH_SUBMITS");
                     return value ? std::size_t(std::strtoul(value, nullptr, 10)) : std::size_t{8};
                 }();
+                // Direct draws are recorded and submitted on their own thread, while readbacks, bundles
+                // and stream output still submit and wait from the replay thread.
+                std::recursive_mutex submission;
                 std::vector<VkCommandBuffer> pendingCommands;
                 std::shared_ptr<BatchFence> pendingBatch;
                 std::vector<std::shared_ptr<BatchFence>> batches;
                 std::uint64_t queueSubmissions{}, submittedCommands{}, submissionWaits{};
                 std::shared_ptr<BatchFence> enqueue(VkCommandBuffer command)
                 {
+                    std::lock_guard lock(submission);
                     if (!pendingBatch) {
                         for (const auto &batch: batches) {
                             if (batch.use_count() != 1 || !batch->completed)
@@ -358,6 +367,7 @@ namespace Core::Gfx {
                 }
                 void flush()
                 {
+                    std::lock_guard lock(submission);
                     if (pendingCommands.empty())
                         return;
                     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -372,12 +382,18 @@ namespace Core::Gfx {
                 }
                 void wait(const std::shared_ptr<BatchFence> &batch, bool profile = true)
                 {
-                    if (!batch || batch->completed)
+                    if (!batch)
+                        return;
+                    std::unique_lock lock(submission);
+                    if (batch->completed)
                         return;
                     Profile::Scope waiting(Profile::Stage::GpuWait, profile);
                     if (!batch->submitted)
                         flush();
+                    // The batch cannot be reused before it completes, so its fence stays valid unlocked.
+                    lock.unlock();
                     check(vkWaitForFences(device, 1, &batch->fence, VK_TRUE, UINT64_MAX), "wait draw batch");
+                    lock.lock();
                     ++submissionWaits;
                     batch->completed = true;
                 }
@@ -419,8 +435,11 @@ namespace Core::Gfx {
                 unsigned timestampBits{};
                 float timestampPeriod{}, maxSamplerLodBias{};
                 std::unordered_map<VkFormat, VkFormatProperties> formatPropertiesCache;
+                std::mutex formatPropertiesMutex;
                 const VkFormatProperties &formatProperties(VkFormat format)
                 {
+                    // Entries are never erased, so references stay valid after unlocking.
+                    std::lock_guard lock(formatPropertiesMutex);
                     auto [entry, inserted] = formatPropertiesCache.try_emplace(format);
                     if (inserted)
                         vkGetPhysicalDeviceFormatProperties(physical, format, &entry->second);
@@ -463,6 +482,7 @@ namespace Core::Gfx {
                 }
                 void drainNoThrow() noexcept
                 {
+                    std::lock_guard lock(submission);
                     try {
                         flush();
                     } catch (...) {
@@ -2638,6 +2658,185 @@ void main() {
         };
 
 
+        // Runs tasks one at a time, in submission order, on its own thread. The replay thread pushes
+        // direct draw recordings and drains the queue before anything else touches their state.
+        // After a failure the remaining tasks are dropped and the error is rethrown to the producer.
+        class RecordQueue {
+            public:
+                RecordQueue() : m_thread([this] { run(); }) {}
+                RecordQueue(const RecordQueue &) = delete;
+                RecordQueue &operator=(const RecordQueue &) = delete;
+                ~RecordQueue() { stop(); }
+                void push(std::function<void()> task)
+                {
+                    std::unique_lock lock(m_mutex);
+                    if (m_error)
+                        std::rethrow_exception(std::exchange(m_error, {}));
+                    // Tickets can outlive the backend: after stop(), tasks run on the caller.
+                    if (m_stopped) {
+                        lock.unlock();
+                        task();
+                        return;
+                    }
+                    m_tasks.push_back(std::move(task));
+                    // A running worker takes this task with its next batch: waking costs a syscall.
+                    const bool wake = m_sleeping;
+                    lock.unlock();
+                    if (wake)
+                        m_work.notify_one();
+                }
+                // For statistics readers: a pending failure stays for the next push or drain.
+                void pushNoThrow(std::function<void()> task) noexcept
+                {
+                    try {
+                        std::unique_lock lock(m_mutex);
+                        if (m_stopped) {
+                            lock.unlock();
+                            task();
+                            return;
+                        }
+                        m_tasks.push_back(std::move(task));
+                        const bool wake = m_sleeping;
+                        lock.unlock();
+                        if (wake)
+                            m_work.notify_one();
+                    } catch (...) {
+                        // Out of memory: the batch stays unrecorded until the next draw retries it.
+                    }
+                }
+                // Waits for every pushed task. A task cannot drain the queue it runs on.
+                void drain()
+                {
+                    if (std::this_thread::get_id() == m_thread.get_id())
+                        return;
+                    std::unique_lock lock(m_mutex);
+                    if (!m_tasks.empty() || m_busy) {
+                        Profile::Scope waiting(Profile::Stage::GpuWait);
+                        m_idle.wait(lock, [&] { return m_tasks.empty() && !m_busy; });
+                    }
+                    if (m_error)
+                        std::rethrow_exception(std::exchange(m_error, {}));
+                }
+                // Readers of statistics only need the tasks to have run; errors stay for the producer.
+                void settle() noexcept
+                {
+                    if (std::this_thread::get_id() == m_thread.get_id())
+                        return;
+                    std::unique_lock lock(m_mutex);
+                    m_idle.wait(lock, [&] { return m_tasks.empty() && !m_busy; });
+                }
+                void stop() noexcept
+                {
+                    if (!m_thread.joinable())
+                        return;
+                    {
+                        std::lock_guard lock(m_mutex);
+                        m_stopping = true;
+                    }
+                    m_work.notify_one();
+                    m_thread.join();
+                    std::lock_guard lock(m_mutex);
+                    m_stopped = true;
+                }
+
+            private:
+                void run()
+                {
+#ifdef __linux__
+                    pthread_setname_np(pthread_self(), "wemu-record");
+#endif
+                    std::unique_lock lock(m_mutex);
+                    std::deque<std::function<void()>> batch;
+                    while (true) {
+                        m_sleeping = true;
+                        m_work.wait(lock, [&] { return m_stopping || !m_tasks.empty(); });
+                        m_sleeping = false;
+                        if (m_tasks.empty())
+                            return;
+                        batch.swap(m_tasks);
+                        m_busy = true;
+                        bool failed = bool(m_error);
+                        lock.unlock();
+                        std::exception_ptr error;
+                        for (auto &task: batch) {
+                            try {
+                                if (!failed)
+                                    task();
+                            } catch (...) {
+                                error = std::current_exception();
+                                failed = true;
+                            }
+                        }
+                        batch.clear();
+                        lock.lock();
+                        if (error && !m_error)
+                            m_error = error;
+                        m_busy = false;
+                        if (m_tasks.empty())
+                            m_idle.notify_all();
+                    }
+                }
+                std::mutex m_mutex;
+                std::condition_variable m_work, m_idle;
+                std::deque<std::function<void()>> m_tasks;
+                std::exception_ptr m_error;
+                bool m_busy{}, m_sleeping{}, m_stopping{}, m_stopped{};
+                std::thread m_thread;
+        };
+
+        // Fragment and vertex stage constants of one draw, in the fixed UBO layout (see renderImpl).
+        struct StageConstants {
+                std::array<float, Latte::kStageConstantFloats> fragment, vertex;
+        };
+
+        // One direct draw with everything its recording reads after renderImpl returns. Borrowed
+        // spans of the RasterDraw point into owners kept here, or into copies made for this draw;
+        // draw.shader is not read once queued (its constant register count is kept instead).
+        struct QueuedDraw {
+                // Reused by DirectRenderer::acquire: draw is emplaced per use, buffers keep their storage.
+                std::optional<RasterDraw> draw;
+                std::shared_ptr<const SpirvModule> vertex, fragment;
+                std::unique_ptr<StageConstants> constants;
+                std::size_t constantFloats{}, vertexConstantFloats{};
+                unsigned constantRegisters{};
+                std::uint64_t shaderHash{};
+                std::vector<DrawResources::Texture> textures;
+                std::shared_ptr<ColorImage> targetSource;
+                std::shared_ptr<const NativeImage> targetSnapshot;
+                std::shared_ptr<ColorImage> depthSource;
+                bool overwriteTarget{}, supersedes{};
+                std::optional<std::array<float, 4>> targetClear;
+                // Attachments chosen when the draw was queued, with whether each held content then.
+                std::shared_ptr<ColorImage> color, depth;
+                bool colorInPlace{}, depthInPlace{}, colorInitialized{}, depthInitialized{};
+                std::vector<std::shared_ptr<const void>> owners;
+                std::vector<std::vector<std::byte>> copies;
+                void reset()
+                {
+                    draw.reset();
+                    vertex.reset();
+                    fragment.reset();
+                    textures.clear();
+                    targetSource.reset();
+                    targetSnapshot.reset();
+                    depthSource.reset();
+                    targetClear.reset();
+                    color.reset();
+                    depth.reset();
+                    owners.clear();
+                    copies.clear();
+                }
+                template<class T>
+                std::span<const T> own(std::span<const T> data)
+                {
+                    if (data.empty())
+                        return data;
+                    auto &bytes = copies.emplace_back(data.size_bytes());
+                    std::memcpy(bytes.data(), data.data(), data.size_bytes());
+                    return {reinterpret_cast<const T *>(bytes.data()), data.size()};
+                }
+        };
+
         // Records draws whose attachments can stay resident into shared command buffers, instead of
         // a cached bundle per draw shape (each owning target-sized images and buffers). Images this
         // path creates (ColorImage::direct) are rendered in place: the replayer supersedes the
@@ -2727,8 +2926,197 @@ void main() {
                 std::uint64_t passMerges() const { return mergedDraws; }
                 std::uint64_t imageReuses() const { return reusedTargetImages; }
 
-                RasterResult render(const Inputs &in)
+                // Set once: direct draws are then recorded on the queue's thread.
+                std::shared_ptr<RecordQueue> recorder;
+                static constexpr std::size_t kBatchDraws = 8; // per handover: the record queue's lock is shared
+                std::vector<QueuedDraw *> batch;
+                std::deque<std::shared_ptr<QueuedDraw>> inFlight; // queued, oldest first
+                std::vector<std::shared_ptr<QueuedDraw>> spare;
+                std::atomic<std::uint64_t> recordedDraws{};
+                std::uint64_t releasedDraws{};
+
+                // An empty queued draw, reusing one already recorded when possible.
+                std::shared_ptr<QueuedDraw> acquire()
                 {
+                    releaseRecorded();
+                    std::shared_ptr<QueuedDraw> queued;
+                    if (spare.empty())
+                        queued = std::make_shared<QueuedDraw>();
+                    else {
+                        queued = std::move(spare.back());
+                        spare.pop_back();
+                    }
+                    if (!queued->constants)
+                        queued->constants = std::make_unique_for_overwrite<StageConstants>();
+                    return queued;
+                }
+
+                RasterResult queue(std::shared_ptr<QueuedDraw> queued)
+                {
+                    auto result = prepare(*queued);
+                    if (!recorder) {
+                        record(*queued);
+                        queued->reset();
+                        spare.push_back(std::move(queued));
+                        return result;
+                    }
+                    batch.push_back(queued.get());
+                    inFlight.push_back(std::move(queued));
+                    if (batch.size() >= kBatchDraws)
+                        handOver();
+                    return result;
+                }
+                // Gives the batched draws to the record thread. The queue stops before this renderer is
+                // destroyed, and each draw stays in inFlight until recorded: tasks own no references.
+                void handOver(bool rethrow = true)
+                {
+                    if (batch.empty())
+                        return;
+                    auto task = [this, draws = std::exchange(batch, {})] {
+                        for (auto *draw: draws) {
+                            record(*draw);
+                            recordedDraws.fetch_add(1, std::memory_order_release);
+                        }
+                    };
+                    if (rethrow)
+                        recorder->push(std::move(task));
+                    else
+                        recorder->pushNoThrow(std::move(task));
+                }
+                // Recorded draws are recycled on the thread that allocated their buffers, which glibc's
+                // allocator does without cross-thread locking, and their images become reusable.
+                void releaseRecorded()
+                {
+                    const auto recorded = recordedDraws.load(std::memory_order_acquire);
+                    while (releasedDraws < recorded) {
+                        auto &queued = inFlight.front();
+                        queued->reset();
+                        if (spare.size() < 256)
+                            spare.push_back(std::move(queued));
+                        inFlight.pop_front();
+                        ++releasedDraws;
+                    }
+                }
+                // Draws not handed over yet are recorded before the queue drains.
+                void drainRecorder()
+                {
+                    handOver();
+                    recorder->drain();
+                    releaseRecorded();
+                }
+
+                // Submits everything queued so far, for work other than direct draws that must follow it.
+                void flushQueued()
+                {
+                    if (recorder)
+                        drainRecorder();
+                    submit();
+                }
+
+                // Chooses the draw's attachments and versions and returns its tickets; the commands are
+                // recorded later, in queue order, by record().
+                RasterResult prepare(QueuedDraw &queued)
+                {
+                    const auto &draw = *queued.draw;
+                    const bool hasColor = !depthOnly(draw);
+                    const bool colorInPlace = hasColor && queued.targetSource && queued.targetSource->direct && queued.supersedes;
+                    const bool depthInPlace = draw.depth.test && queued.depthSource && queued.depthSource->direct &&
+                                              (queued.supersedes || (!draw.depth.write && !draw.depth.stencil.test));
+                    queued.colorInPlace = colorInPlace;
+                    queued.depthInPlace = depthInPlace;
+                    if (hasColor) {
+                        queued.color =
+                                colorInPlace ? queued.targetSource : createImage(draw.width, draw.height, colorVkFormat(draw.colorFormat), false);
+                        queued.colorInitialized = queued.color->initialized;
+                    }
+                    if (draw.depth.test) {
+                        if (depthInPlace)
+                            queued.depth = queued.depthSource;
+                        else {
+                            queued.depth = createImage(draw.depth.width, draw.depth.height, directDepthFormat(draw.depth.format), true);
+                            queued.depth->depthFormat = draw.depth.format;
+                        }
+                        queued.depthInitialized = queued.depth->initialized;
+                    }
+                    RasterResult result;
+                    if (const auto &depth = queued.depth) {
+                        depth->initialized = true;
+                        // A read-only draw that had to upload or copy its depth still returns the new
+                        // image, so later draws find the surface resident instead of uploading again.
+                        if (draw.depth.write || draw.depth.stencil.test || draw.depth.stencil.clear || !depthInPlace) {
+                            if (draw.depth.write || draw.depth.stencil.test || draw.depth.stencil.clear)
+                                ++depth->version;
+                            const auto padding = depthPadding(draw.depth);
+                            result.depthReadback = std::make_shared<RasterReadback>(
+                                    draw.depth.target.size_bytes(),
+                                    [self = shared_from_this(), image = depth, width = draw.depth.width, height = draw.depth.height,
+                                     pitch = draw.depth.pitch, padding] { return self->read(image, true, width, height, pitch, padding); },
+                                    std::make_shared<NativeImage>(depth, draw.depth.pitch, padding));
+                            if (stencilStorage(depth->format)) {
+                                auto stencilPadding = std::make_shared<std::vector<std::uint8_t>>();
+                                if (draw.depth.pitch > draw.depth.width && !draw.depth.stencil.target.empty())
+                                    for (unsigned y = 0; y < draw.depth.height; ++y) {
+                                        const auto rowPadding = draw.depth.stencil.target.subspan(
+                                                std::size_t(y) * draw.depth.pitch + draw.depth.width, draw.depth.pitch - draw.depth.width);
+                                        stencilPadding->insert(stencilPadding->end(), rowPadding.begin(), rowPadding.end());
+                                    }
+                                result.stencilReadback = std::make_shared<RasterReadback>(
+                                        draw.depth.stencil.target.size(),
+                                        [self = shared_from_this(), image = depth, width = draw.depth.width, height = draw.depth.height,
+                                         pitch = draw.depth.pitch,
+                                         stencilPadding] { return self->read(image, true, width, height, pitch, stencilPadding, true); },
+                                        std::make_shared<NativeImage>(depth, draw.depth.pitch, nullptr));
+                            }
+                        }
+                    }
+                    ++renderedDraws;
+                    const auto &color = queued.color;
+                    if (!color) {
+                        // The guest color binding is unused: preserve its exact version.
+                        result.readback = draw.renderedTarget;
+                        if (!result.readback)
+                            result.unchangedTarget = draw.target.size();
+                        return result;
+                    }
+                    color->initialized = true;
+                    ++color->version;
+                    std::shared_ptr<const std::vector<std::uint8_t>> padding;
+                    if (queued.targetSnapshot)
+                        padding = queued.targetSnapshot->padding;
+                    else if (draw.pitch > draw.width) {
+                        const auto elementBytes = colorElementBytes(draw.colorFormat);
+                        const auto rowBytes = std::size_t(draw.pitch - draw.width) * elementBytes;
+                        auto snapshot = std::make_shared<std::vector<std::uint8_t>>(rowBytes * draw.height);
+                        for (unsigned y = 0; y < draw.height; ++y)
+                            std::memcpy(snapshot->data() + y * rowBytes,
+                                        draw.target.data() + (std::size_t(y) * draw.pitch + draw.width) * elementBytes, rowBytes);
+                        padding = std::move(snapshot);
+                    }
+                    result.readback = std::make_shared<RasterReadback>(
+                            draw.target.size(),
+                            [self = shared_from_this(), image = color, width = draw.width, height = draw.height, pitch = draw.pitch, padding] {
+                                return self->read(image, false, width, height, pitch, padding);
+                            },
+                            std::make_shared<NativeImage>(color, draw.pitch, padding));
+                    return result;
+                }
+
+                void record(const QueuedDraw &queued)
+                {
+                    const Inputs in{*queued.draw,
+                                    *queued.vertex,
+                                    *queued.fragment,
+                                    queued.constants->fragment,
+                                    queued.constants->vertex,
+                                    queued.constantFloats,
+                                    queued.vertexConstantFloats,
+                                    queued.textures,
+                                    queued.targetSource,
+                                    queued.targetSnapshot,
+                                    queued.depthSource,
+                                    queued.overwriteTarget,
+                                    queued.supersedes,
+                                    queued.targetClear};
                     static const bool profile = [] {
                         const auto *setting = std::getenv("WEMU_NATIVE_DIRECT_PROFILE");
                         return setting && setting[0] == '1';
@@ -2741,11 +3129,10 @@ void main() {
                     mark(0);
                     const auto &draw = in.draw;
                     const bool hasColor = !depthOnly(draw);
-                    const bool colorInPlace = hasColor && in.targetSource && in.targetSource->direct && in.supersedes;
+                    const bool colorInPlace = queued.colorInPlace;
                     const bool colorCopy = hasColor && in.targetSource && !colorInPlace;
                     const bool colorUpload = hasColor && !in.targetSource && !in.overwriteTarget;
-                    const bool depthInPlace = draw.depth.test && in.depthSource && in.depthSource->direct &&
-                                              (in.supersedes || (!draw.depth.write && !draw.depth.stencil.test));
+                    const bool depthInPlace = queued.depthInPlace;
                     const bool depthCopy = draw.depth.test && in.depthSource && !depthInPlace;
                     const bool depthUpload = draw.depth.test && !in.depthSource;
 
@@ -2848,7 +3235,7 @@ void main() {
                         return offset;
                     };
                     const auto constantsOffset = pushUpload(nullptr, 0, sizeof(in.constants));
-                    copyStageConstants(segment.mapped + constantsOffset, in.constants, in.constantFloats, draw.shader.constantRegisters);
+                    copyStageConstants(segment.mapped + constantsOffset, in.constants, in.constantFloats, queued.constantRegisters);
                     VkDeviceSize vertexConstantsOffset{};
                     if (draw.vertexStage.shader) {
                         vertexConstantsOffset = pushUpload(nullptr, 0, sizeof(in.vertexConstants));
@@ -2966,14 +3353,12 @@ void main() {
 
                     // Attachments: render in place, or start a direct image from a copy or CPU bytes.
                     mark(4);
-                    std::shared_ptr<ColorImage> color, depth;
+                    const auto &color = queued.color, &depth = queued.depth;
                     VkImageLayout colorLayout = VK_IMAGE_LAYOUT_UNDEFINED, depthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
                     if (hasColor) {
-                        if (colorInPlace) {
-                            color = in.targetSource;
-                            colorLayout = color->initialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-                        } else {
-                            color = createImage(draw.width, draw.height, colorVkFormat(draw.colorFormat), false);
+                        if (colorInPlace)
+                            colorLayout = queued.colorInitialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                        else {
                             if (colorCopy) {
                                 copyImage(command, *in.targetSource, *color, false);
                                 segment.retained.push_back(in.targetSource);
@@ -2993,12 +3378,9 @@ void main() {
                         }
                     }
                     if (draw.depth.test) {
-                        if (depthInPlace) {
-                            depth = in.depthSource;
-                            depthLayout = depth->initialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-                        } else {
-                            depth = createImage(draw.depth.width, draw.depth.height, directDepthFormat(draw.depth.format), true);
-                            depth->depthFormat = draw.depth.format;
+                        if (depthInPlace)
+                            depthLayout = queued.depthInitialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                        else {
                             if (depthCopy) {
                                 copyImage(command, *in.depthSource, *depth, true);
                                 segment.retained.push_back(in.depthSource);
@@ -3178,75 +3560,16 @@ void main() {
                             Utils::Log::error("[NATIVE_DIRECT_PROFILE] ps={:016X} total_us={} setup_us={} open_us={} uploads_us={} textures_us={} "
                                               "attachments_us={} pipeline_us={} descriptors_us={} commands_us={} tickets_us={} textures={} "
                                               "sampled={} merged={}",
-                                              draw.shader.sourceHash, us(0, 9), us(0, 1), us(1, 2), us(2, 3), us(3, 4), us(4, 5), us(5, 6), us(6, 7),
+                                              queued.shaderHash, us(0, 9), us(0, 1), us(1, 2), us(2, 3), us(3, 4), us(4, 5), us(5, 6), us(6, 7),
                                               us(7, 8), us(8, 9), in.textures.size(), sampled.size(), continuesPass);
                     };
-                    RasterResult result;
-                    if (depth) {
-                        depth->initialized = true;
+                    if (depth)
                         segment.retained.push_back(depth);
-                        // A read-only draw that had to upload or copy its depth still returns the new
-                        // image, so later draws find the surface resident instead of uploading again.
-                        if (draw.depth.write || draw.depth.stencil.test || draw.depth.stencil.clear || !depthInPlace) {
-                            if (draw.depth.write || draw.depth.stencil.test || draw.depth.stencil.clear)
-                                ++depth->version;
-                            const auto padding = depthPadding(draw.depth);
-                            result.depthReadback = std::make_shared<RasterReadback>(
-                                    draw.depth.target.size_bytes(),
-                                    [self = shared_from_this(), image = depth, width = draw.depth.width, height = draw.depth.height,
-                                     pitch = draw.depth.pitch, padding] { return self->read(image, true, width, height, pitch, padding); },
-                                    std::make_shared<NativeImage>(depth, draw.depth.pitch, padding));
-                            if (stencilStorage(depth->format)) {
-                                auto stencilPadding = std::make_shared<std::vector<std::uint8_t>>();
-                                if (draw.depth.pitch > draw.depth.width && !draw.depth.stencil.target.empty())
-                                    for (unsigned y = 0; y < draw.depth.height; ++y) {
-                                        const auto rowPadding = draw.depth.stencil.target.subspan(
-                                                std::size_t(y) * draw.depth.pitch + draw.depth.width, draw.depth.pitch - draw.depth.width);
-                                        stencilPadding->insert(stencilPadding->end(), rowPadding.begin(), rowPadding.end());
-                                    }
-                                result.stencilReadback = std::make_shared<RasterReadback>(
-                                        draw.depth.stencil.target.size(),
-                                        [self = shared_from_this(), image = depth, width = draw.depth.width, height = draw.depth.height,
-                                         pitch = draw.depth.pitch,
-                                         stencilPadding] { return self->read(image, true, width, height, pitch, stencilPadding, true); },
-                                        std::make_shared<NativeImage>(depth, draw.depth.pitch, nullptr));
-                            }
-                        }
-                    }
+                    if (color)
+                        segment.retained.push_back(color);
                     if (++segment.draws >= drawsPerSegment)
                         submit();
-                    ++renderedDraws;
-                    if (!color) {
-                        // The guest color binding is unused: preserve its exact version.
-                        result.readback = draw.renderedTarget;
-                        if (!result.readback)
-                            result.unchangedTarget = draw.target.size();
-                        report();
-                        return result;
-                    }
-                    color->initialized = true;
-                    ++color->version;
-                    segment.retained.push_back(color);
-                    std::shared_ptr<const std::vector<std::uint8_t>> padding;
-                    if (in.targetSnapshot)
-                        padding = in.targetSnapshot->padding;
-                    else if (draw.pitch > draw.width) {
-                        const auto elementBytes = colorElementBytes(draw.colorFormat);
-                        const auto rowBytes = std::size_t(draw.pitch - draw.width) * elementBytes;
-                        auto snapshot = std::make_shared<std::vector<std::uint8_t>>(rowBytes * draw.height);
-                        for (unsigned y = 0; y < draw.height; ++y)
-                            std::memcpy(snapshot->data() + y * rowBytes,
-                                        draw.target.data() + (std::size_t(y) * draw.pitch + draw.width) * elementBytes, rowBytes);
-                        padding = std::move(snapshot);
-                    }
-                    result.readback = std::make_shared<RasterReadback>(
-                            draw.target.size(),
-                            [self = shared_from_this(), image = color, width = draw.width, height = draw.height, pitch = draw.pitch, padding] {
-                                return self->read(image, false, width, height, pitch, padding);
-                            },
-                            std::make_shared<NativeImage>(color, draw.pitch, padding));
                     report();
-                    return result;
                 }
 
             private:
@@ -4034,6 +4357,9 @@ void main() {
                                                bool stencilAspect = false)
                 {
                     Profile::Scope reading(Profile::Stage::Readback);
+                    // The image's draws are recorded once the queue has run up to them.
+                    if (recorder)
+                        drainRecorder();
                     submit();
                     const auto elementBytes = stencilAspect ? 1 : depthAspect ? sizeof(float) : imageElementBytes(image->format);
                     const VkDeviceSize bytes = VkDeviceSize(pitch) * height * elementBytes;
@@ -4157,6 +4483,59 @@ void main() {
         };
     } // namespace
 
+    namespace {
+        // Gives a queued direct draw ownership of every input its recording reads (see QueuedDraw):
+        // owners that keep borrowed bytes alive and immutable are retained, other bytes are copied.
+        void keepInputs(QueuedDraw &queued, const RasterDraw &source, std::vector<DrawResources::Texture> textures)
+        {
+            auto &draw = *queued.draw;
+            const bool hasColor = !depthOnly(draw);
+            if (hasColor && !queued.targetSource && !queued.overwriteTarget && !queued.targetClear)
+                draw.target = queued.own(draw.target);
+            const bool depthUpload = draw.depth.test && !queued.depthSource;
+            if (depthUpload && !draw.depth.clear)
+                draw.depth.target = queued.own(draw.depth.target);
+            if (depthUpload && !draw.depth.stencil.clear)
+                draw.depth.stencil.target = queued.own(draw.depth.stencil.target);
+            // An attributes owner also owns the draw's indices.
+            if (!draw.vertexStage.attributeStride || !draw.vertexStage.attributesOwner) {
+                draw.vertexStage.attributes = queued.own(draw.vertexStage.attributes);
+                draw.vertices = queued.own(draw.vertices);
+                draw.indices = queued.own(draw.indices);
+            }
+            for (std::size_t i = 0; i < textures.size(); ++i) {
+                auto &texture = textures[i];
+                const auto &input = source.textures[i];
+                // Snapshot bytes belong to the input's owner, or to the readback tickets they were
+                // resolved from; shared uploads are keyed by their address, so they are never copied.
+                // Resident images and CPU layer versions are already held by the texture itself.
+                bool owned = false;
+                if (input.snapshotOwner) {
+                    if (texture.snapshotOwner != input.snapshotOwner)
+                        queued.owners.push_back(input.snapshotOwner);
+                    owned = true;
+                }
+                if (input.rendered) {
+                    if (!texture.rendered)
+                        queued.owners.push_back(input.rendered);
+                    owned = true;
+                }
+                if (!owned) {
+                    texture.snapshot = queued.own(texture.snapshot);
+                    for (auto &mip: texture.mips)
+                        mip = queued.own(mip);
+                }
+            }
+            queued.textures = std::move(textures);
+            // Read through the copies above or the queued textures, never through these.
+            draw.textures = {};
+            draw.constants = {};
+            draw.uniforms = {};
+            draw.vertexStage.constants = {};
+            draw.vertexStage.uniforms = {};
+        }
+    } // namespace
+
     struct VulkanRasterBackend::Impl {
             struct ResourceKey {
                     Context::PipelineKey pipeline;
@@ -4177,6 +4556,8 @@ void main() {
             SpirvCompiler compiler{SpirvCompiler::defaultCacheDirectory()};
             std::shared_ptr<Context> context;
             std::shared_ptr<DirectRenderer> direct; // destroyed before the context it shares
+            // Records direct draws off the replay thread (WEMU_NATIVE_RECORD_THREAD=0 records inline).
+            std::shared_ptr<RecordQueue> recorder;
             std::unique_ptr<StreamOutResources> streamOutput;
             // Compiled modules by lowered-source hash and source variant (see renderImpl).
             std::unordered_map<std::uint64_t, std::shared_ptr<const SpirvModule>> modules;
@@ -4198,6 +4579,26 @@ void main() {
             bool retainTextures = true;
             bool lazyReadback = false;
             bool directDraws = true;
+            ~Impl()
+            {
+                // Queued recordings use the renderer, context and caches below: record what is
+                // batched, then stop. Later recordings (from tickets) run on their caller.
+                if (recorder) {
+                    if (direct)
+                        direct->handOver(false);
+                    recorder->settle();
+                    recorder->stop();
+                }
+            }
+            // Statistics written while recording are read once the queued draws have run.
+            void settle() const noexcept
+            {
+                if (!recorder)
+                    return;
+                if (direct)
+                    direct->handOver(false);
+                recorder->settle();
+            }
     };
 
     VulkanRasterBackend::VulkanRasterBackend(bool retainTextures, bool lazyReadback, bool directDraws) : m_impl(std::make_unique<Impl>())
@@ -4212,21 +4613,77 @@ void main() {
     std::uint64_t VulkanRasterBackend::reusedDraws() const noexcept { return m_impl->resourceHits; }
     std::uint64_t VulkanRasterBackend::retainedTargetDraws() const noexcept { return m_impl->retainedTargets; }
     std::uint64_t VulkanRasterBackend::retainedTextureUploads() const noexcept { return m_impl->retainedTextures; }
-    std::uint64_t VulkanRasterBackend::residentTextureCopies() const noexcept { return m_impl->context ? m_impl->context->residentTextureCopies : 0; }
-    std::uint64_t VulkanRasterBackend::residentVertexHits() const noexcept { return m_impl->context ? m_impl->context->residentVertexHits : 0; }
-    std::uint64_t VulkanRasterBackend::assembledTextureHits() const noexcept { return m_impl->context ? m_impl->context->assembledTextureHits : 0; }
-    std::uint64_t VulkanRasterBackend::directTextureBindings() const noexcept { return m_impl->context ? m_impl->context->directTextureBindings : 0; }
-    std::uint64_t VulkanRasterBackend::directTextureBytes() const noexcept { return m_impl->context ? m_impl->context->directTextureBytes : 0; }
-    std::uint64_t VulkanRasterBackend::targetUploadTransfers() const noexcept { return m_impl->context ? m_impl->context->targetUploadTransfers : 0; }
-    std::uint64_t VulkanRasterBackend::targetClears() const noexcept { return m_impl->context ? m_impl->context->targetClears : 0; }
-    std::uint64_t VulkanRasterBackend::depthClears() const noexcept { return m_impl->context ? m_impl->context->depthClears : 0; }
-    std::uint64_t VulkanRasterBackend::mergedRenderPasses() const noexcept { return m_impl->direct ? m_impl->direct->passMerges() : 0; }
-    std::uint64_t VulkanRasterBackend::reusedTargetImages() const noexcept { return m_impl->direct ? m_impl->direct->imageReuses() : 0; }
-    std::uint64_t VulkanRasterBackend::targetCopyTransfers() const noexcept { return m_impl->context ? m_impl->context->targetCopyTransfers : 0; }
-    std::uint64_t VulkanRasterBackend::fullOverwriteDraws() const noexcept { return m_impl->context ? m_impl->context->fullOverwriteDraws : 0; }
+    std::uint64_t VulkanRasterBackend::residentTextureCopies() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->residentTextureCopies : 0;
+    }
+    std::uint64_t VulkanRasterBackend::residentVertexHits() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->residentVertexHits : 0;
+    }
+    std::uint64_t VulkanRasterBackend::assembledTextureHits() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->assembledTextureHits : 0;
+    }
+    std::uint64_t VulkanRasterBackend::directTextureBindings() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->directTextureBindings : 0;
+    }
+    std::uint64_t VulkanRasterBackend::directTextureBytes() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->directTextureBytes : 0;
+    }
+    std::uint64_t VulkanRasterBackend::targetUploadTransfers() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->targetUploadTransfers : 0;
+    }
+    std::uint64_t VulkanRasterBackend::targetClears() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->targetClears : 0;
+    }
+    std::uint64_t VulkanRasterBackend::depthClears() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->depthClears : 0;
+    }
+    std::uint64_t VulkanRasterBackend::mergedRenderPasses() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->direct ? m_impl->direct->passMerges() : 0;
+    }
+    std::uint64_t VulkanRasterBackend::reusedTargetImages() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->direct ? m_impl->direct->imageReuses() : 0;
+    }
+    std::uint64_t VulkanRasterBackend::targetCopyTransfers() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->targetCopyTransfers : 0;
+    }
+    std::uint64_t VulkanRasterBackend::fullOverwriteDraws() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->fullOverwriteDraws : 0;
+    }
     std::uint64_t VulkanRasterBackend::residentTargetCopies() const noexcept { return m_impl->residentTargetCopies; }
-    std::uint64_t VulkanRasterBackend::readbackTransfers() const noexcept { return m_impl->context ? m_impl->context->readbackTransfers : 0; }
-    std::uint64_t VulkanRasterBackend::pipelineCreations() const noexcept { return m_impl->context ? m_impl->context->pipelineCreations : 0; }
+    std::uint64_t VulkanRasterBackend::readbackTransfers() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->readbackTransfers : 0;
+    }
+    std::uint64_t VulkanRasterBackend::pipelineCreations() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->pipelineCreations : 0;
+    }
 
     std::optional<RasterResult> VulkanRasterBackend::render(const RasterDraw &draw) { return renderImpl(draw, false); }
 
@@ -4246,13 +4703,34 @@ void main() {
 
     std::optional<RasterResult> VulkanRasterBackend::renderDeferred(const RasterDraw &draw) { return renderImpl(draw, true); }
 
-    std::uint64_t VulkanRasterBackend::queueSubmissions() const noexcept { return m_impl->context ? m_impl->context->queueSubmissions : 0; }
-    std::uint64_t VulkanRasterBackend::submittedCommandBuffers() const noexcept { return m_impl->context ? m_impl->context->submittedCommands : 0; }
-    std::uint64_t VulkanRasterBackend::submissionWaits() const noexcept { return m_impl->context ? m_impl->context->submissionWaits : 0; }
-    std::uint64_t VulkanRasterBackend::sharedTextureUploads() const noexcept { return m_impl->context ? m_impl->context->textureUploads : 0; }
-    std::uint64_t VulkanRasterBackend::sharedTextureHits() const noexcept { return m_impl->context ? m_impl->context->textureHits : 0; }
+    std::uint64_t VulkanRasterBackend::queueSubmissions() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->queueSubmissions : 0;
+    }
+    std::uint64_t VulkanRasterBackend::submittedCommandBuffers() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->submittedCommands : 0;
+    }
+    std::uint64_t VulkanRasterBackend::submissionWaits() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->submissionWaits : 0;
+    }
+    std::uint64_t VulkanRasterBackend::sharedTextureUploads() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->textureUploads : 0;
+    }
+    std::uint64_t VulkanRasterBackend::sharedTextureHits() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->textureHits : 0;
+    }
     std::uint64_t VulkanRasterBackend::sharedTextureBytes() const noexcept
     {
+        m_impl->settle();
         return m_impl->context ? m_impl->context->textureMemory->bytes.load(std::memory_order_relaxed) : 0;
     }
 
@@ -4302,7 +4780,7 @@ void main() {
             properties.limits.maxStorageBufferRange < std::max<std::uint64_t>(bytes, draw.attributes.size_bytes()))
             return reject("Stream output exceeds device buffer limits");
         if (m_impl->direct)
-            m_impl->direct->submit();
+            m_impl->direct->flushQueued();
         if (!m_impl->streamOutput) {
             auto resources = std::make_unique<StreamOutResources>(m_impl->context);
             resources->initialize();
@@ -4433,12 +4911,14 @@ void main() {
                  texture.renderedLayers.size() != std::size_t(texture.layers) * renderedLevels || texture.unorm8Pitch < texture.width ||
                  (renderedLevels == 1 ? binding.type != Latte::TextureType::TwoDArray && binding.type != Latte::TextureType::Cube
                                       : binding.type == Latte::TextureType::ThreeD) ||
-                 std::any_of(texture.renderedLayers.begin(), texture.renderedLayers.end(), [&](const auto &layer) {
-                     return !layer ||
-                            (renderedLevels == 1 && std::uint64_t(texture.unorm8Pitch) * texture.height *
-                                                                    (texture.renderedDepth ? 4u : colorElementBytes(texture.renderedFormat)) !=
-                                                            layer->size());
-                 })))
+                 std::any_of(
+                         texture.renderedLayers.begin(), texture.renderedLayers.end(),
+                         [&](const auto &layer) {
+                             return !layer || (renderedLevels == 1 &&
+                                               std::uint64_t(texture.unorm8Pitch) * texture.height *
+                                                               (texture.renderedDepth ? 4u : colorElementBytes(texture.renderedFormat)) !=
+                                                       layer->size());
+                         })))
                 return reject("Invalid rendered array layers");
             if (texture.rendered &&
                 (texture.unorm8Pitch < texture.width ||
@@ -4991,7 +5471,24 @@ void main() {
         // Layout: registers [0, 1024), sampler borders and modes [1024, 1152), static uniform-block
         // references from 1152. Values past the references are never read, so they stay unset.
         const auto textureInputsEnd = directProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        std::array<float, Latte::kStageConstantFloats> constants, vertexConstants;
+        // A direct draw writes its constants into the queued draw that keeps them for recording.
+        std::shared_ptr<QueuedDraw> queued;
+        std::unique_ptr<StageConstants> bundleStage;
+        if (direct) {
+            if (!m_impl->direct) {
+                m_impl->direct = std::make_shared<DirectRenderer>(m_impl->context);
+                static const bool recordThread = [] {
+                    const auto *value = std::getenv("WEMU_NATIVE_RECORD_THREAD");
+                    return !value || value[0] != '0';
+                }();
+                if (recordThread)
+                    m_impl->direct->recorder = m_impl->recorder = std::make_shared<RecordQueue>();
+            }
+            queued = m_impl->direct->acquire();
+        } else
+            bundleStage = std::make_unique_for_overwrite<StageConstants>();
+        auto &stage = queued ? *queued->constants : *bundleStage;
+        auto &constants = stage.fragment, &vertexConstants = stage.vertex;
         const auto constantFloats = std::min<std::size_t>(constants.size(), std::max(draw.constants.size(), 1152 + draw.uniforms.size()));
         const auto vertexConstantFloats =
                 draw.vertexStage.shader ? std::min<std::size_t>(vertexConstants.size(),
@@ -5038,12 +5535,22 @@ void main() {
             draw.vertexStage.attributeStride = 0;
         }
         if (direct) {
-            if (!m_impl->direct)
-                m_impl->direct = std::make_shared<DirectRenderer>(m_impl->context);
             const auto started = directProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            auto result =
-                    m_impl->direct->render({draw, *vertex, *fragment, constants, vertexConstants, constantFloats, vertexConstantFloats, textures,
-                                            targetSource, targetSnapshot, depthSource, overwriteTarget, draw.supersedesTarget, targetClear});
+            queued->draw.emplace(draw); // the inputs as finally resolved above
+            queued->vertex = vertex;
+            queued->fragment = fragment;
+            queued->constantFloats = constantFloats;
+            queued->vertexConstantFloats = vertexConstantFloats;
+            queued->constantRegisters = draw.shader.constantRegisters;
+            queued->shaderHash = draw.shader.sourceHash;
+            queued->targetSource = targetSource;
+            queued->targetSnapshot = targetSnapshot;
+            queued->depthSource = depthSource;
+            queued->overwriteTarget = overwriteTarget;
+            queued->supersedes = draw.supersedesTarget;
+            queued->targetClear = targetClear;
+            keepInputs(*queued, draw, std::move(textures));
+            auto result = m_impl->direct->queue(std::move(queued));
             if (directProfile) {
                 const auto end = std::chrono::steady_clock::now();
                 const auto us = [](auto first, auto last) { return std::chrono::duration_cast<std::chrono::microseconds>(last - first).count(); };
@@ -5058,7 +5565,7 @@ void main() {
             return result;
         }
         if (m_impl->direct)
-            m_impl->direct->submit(); // keep queue order: bundle commands follow earlier direct draws
+            m_impl->direct->flushQueued(); // keep queue order: bundle commands follow earlier direct draws
         Impl::ResourceKey key;
         key.pipeline = {vertex->id, fragment->id, {}, draw.channelMask};
         key.pipeline.blend = blendKey(draw.blend);

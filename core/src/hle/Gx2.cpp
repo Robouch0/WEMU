@@ -131,6 +131,10 @@ namespace {
             std::unique_ptr<ReplayWorker> worker;
             std::unique_ptr<Core::Gfx::Gx2BufferSnapshots> bufferSnapshots;
             Core::Gfx::Gx2CommandStream frame;
+            // The latest finished images, taken out of the replayer so the next frame can replay
+            // while these are presented; `replayed` marks newer ones still in the replayer.
+            std::vector<std::uint8_t> tvImage, drcImage;
+            bool replayed{};
     };
     HostReplayState &hostReplayState()
     {
@@ -275,7 +279,19 @@ namespace {
             std::vector<Core::Gfx::Gx2Command> commands;
     };
     std::unordered_map<std::uint32_t, std::vector<OpenDisplayList>> g_openLists; // by OSThread
-    std::vector<OpenDisplayList> &openLists(const Core::Interpreter &cpu) { return g_openLists[cpu.m_scheduler.currentHandle()]; }
+    // Every captured call asks for its thread's lists; the thread rarely changes between calls.
+    // Map nodes keep their address, so the last lookup stays valid until the map is cleared.
+    std::uint32_t g_openListsThread{};
+    std::vector<OpenDisplayList> *g_openListsCached{};
+    std::vector<OpenDisplayList> &openLists(const Core::Interpreter &cpu)
+    {
+        const auto thread = cpu.m_scheduler.currentHandle();
+        if (!g_openListsCached || g_openListsThread != thread) {
+            g_openListsCached = &g_openLists[thread];
+            g_openListsThread = thread;
+        }
+        return *g_openListsCached;
+    }
     using CapturedList = std::vector<Core::Gfx::Gx2Command>;
     std::unordered_map<std::uint32_t, std::shared_ptr<const CapturedList>> g_displayLists;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> g_fetchLayouts;
@@ -479,7 +495,34 @@ namespace {
             else
                 words = 0x80 / 4; // color/depth viewMip, viewFirstSlice and viewNumSlices
         }
-        if (ptr && words) {
+        // Titles rebind the same small structs every frame (textures, samplers, targets): a capture
+        // equal to the last one from the same call and address shares its words instead of
+        // allocating. Payloads are copy-on-write, so sharing them is safe.
+        constexpr std::uint32_t kSharedPayloadWords = 64;
+        static std::unordered_map<std::uint64_t, Core::Gfx::Gx2Payload> lastPayloads;
+        const bool shareable = words && words <= kSharedPayloadWords && type != Core::Gfx::Gx2Cmd::ClearBuffersEx;
+        const auto *shareSource = ptr && shareable ? std::as_const(cpu.m_memory).hostPtr(ptr, std::size_t(words) * 4) : nullptr;
+        if (shareSource) {
+            if (lastPayloads.size() >= 4096)
+                lastPayloads.clear();
+            auto &last = lastPayloads[(std::uint64_t(type) << 32) | ptr];
+            const auto &lastWords = last.words(); // const access: never detaches shared words
+            bool same = lastWords.size() == words;
+            for (std::uint32_t i = 0; same && i < words; i++) {
+                std::uint32_t word;
+                std::memcpy(&word, shareSource + std::size_t(i) * 4, 4);
+                same = lastWords[i] == std::byteswap(word);
+            }
+            if (!same) {
+                auto &payload = last.overwrite(words);
+                for (std::uint32_t i = 0; i < words; i++) {
+                    std::uint32_t word;
+                    std::memcpy(&word, shareSource + std::size_t(i) * 4, 4);
+                    payload[i] = std::byteswap(word);
+                }
+            }
+            c.payload = last;
+        } else if (ptr && words) {
             if (const auto *source = std::as_const(cpu.m_memory).hostPtr(ptr, std::size_t(words) * 4)) {
                 auto &payload = c.payload.overwrite(words);
                 for (std::uint32_t i = 0; i < words; i++) {
@@ -925,21 +968,24 @@ namespace {
         // while the guest built this one, is finished and presented here, and this frame goes
         // to the replay thread: presentation trails the guest by one frame. Replay only reads
         // guest memory (uniform blocks were snapshotted above), like the GPU it stands for.
-        const auto present = [&] {
+        const auto present = [&](const std::vector<std::uint8_t> &tv, const std::vector<std::uint8_t> &drc) {
             const bool drcShown = cpu.m_renderer && cpu.m_renderer->drc_wanted();
-            if (drcShown && !replayer.drcFramebuffer().empty())
-                cpu.m_renderer->flip_drc(replayer.drcFramebuffer().data(), Core::Gfx::Gx2Replayer::kDrcWidth, Core::Gfx::Gx2Replayer::kDrcHeight);
+            if (drcShown && !drc.empty())
+                cpu.m_renderer->flip_drc(drc.data(), Core::Gfx::Gx2Replayer::kDrcWidth, Core::Gfx::Gx2Replayer::kDrcHeight);
             if (cpu.m_renderer)
-                cpu.m_renderer->flip_tv(replayer.framebuffer().data(), Core::Gfx::Gx2Replayer::kWidth, Core::Gfx::Gx2Replayer::kHeight,
-                                        cpu.m_scheduler.swapInterval());
+                cpu.m_renderer->flip_tv(tv.data(), Core::Gfx::Gx2Replayer::kWidth, Core::Gfx::Gx2Replayer::kHeight, cpu.m_scheduler.swapInterval());
         };
-        if (asyncReplay && s_haveFrame)
-            present();
+        // The previous frame is presented after this one is handed to the replay thread, which
+        // then renders while the presentation sends it.
+        if (asyncReplay && std::exchange(host.replayed, false))
+            replayer.exchangeFramebuffers(host.tvImage, host.drcImage);
+        const bool presentPrevious = asyncReplay && s_haveFrame;
         // A remote GamePad attached during a static stretch needs one rebuild to get its first image.
         const bool drcWanted = cpu.m_renderer && cpu.m_renderer->drc_wanted();
         replayer.setDrcCapture(drcWanted);
-        if (noSkip || !s_haveFrame || hash != s_lastHash || (drcWanted && replayer.drcFramebuffer().empty())) {
+        if (noSkip || !s_haveFrame || hash != s_lastHash || (drcWanted && (asyncReplay ? host.drcImage : replayer.drcFramebuffer()).empty())) {
             if (asyncReplay) {
+                host.replayed = true;
                 std::swap(host.frame, Core::Gfx::gx2Stream());
                 host.worker->submit([&replayer, &frame = host.frame, memory = &cpu.m_memory, presents = g_swapCount] {
                     Core::Profile::timeline().reset();
@@ -952,8 +998,10 @@ namespace {
             s_lastHash = hash;
             s_haveFrame = true;
         }
+        if (presentPrevious)
+            present(host.tvImage, host.drcImage);
         if (!asyncReplay)
-            present();
+            present(replayer.framebuffer(), replayer.drcFramebuffer());
         Core::Gfx::gx2Stream().clear();
         g_swapCount++;
         g_flipCount = g_swapCount;
@@ -1299,10 +1347,14 @@ namespace {
             const auto &cmds = *it->second;
             g_dlStats.hits++;
             g_dlStats.spliced += cmds.size();
-            for (const auto &c: cmds) {
-                if (isDrawCmd(c.type))
-                    g_dlStats.splicedDraws++;
-                pushCmd(cpu, c);
+            const auto draws = std::uint64_t(std::ranges::count_if(cmds, [](const auto &c) { return isDrawCmd(c.type); }));
+            g_dlStats.splicedDraws += draws;
+            if (auto &lists = openLists(cpu); !lists.empty()) {
+                g_dlStats.recDraws += draws;
+                lists.back().commands.insert(lists.back().commands.end(), cmds.begin(), cmds.end());
+            } else {
+                g_dlStats.directDraws += draws;
+                Core::Gfx::gx2Stream().append(cmds);
             }
         } else {
             g_dlStats.misses++;
@@ -1541,6 +1593,7 @@ void ReleaseGx2HostResources() noexcept
     host.frame.clear();
     host.nativeInitialized = false;
     g_openLists.clear();
+    g_openListsCached = nullptr;
     g_displayLists.clear();
     g_fetchLayouts.clear();
     Core::Gfx::gx2Stream().clear();

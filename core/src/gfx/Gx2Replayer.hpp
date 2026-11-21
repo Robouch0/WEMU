@@ -64,6 +64,13 @@ namespace Core::Gfx {
             void replay(const Gx2CommandStream &stream, Core::Memory *mem = nullptr);
 
             [[nodiscard]] const std::vector<std::uint8_t> &framebuffer() const noexcept { return m_fb; }
+            // Swaps the finished TV and GamePad images with the caller's buffers. The next replay
+            // rewrites both images completely, whatever buffers it is given.
+            void exchangeFramebuffers(std::vector<std::uint8_t> &tv, std::vector<std::uint8_t> &drc) noexcept
+            {
+                m_fb.swap(tv);
+                m_drcFb.swap(drc);
+            }
             // GamePad (DRC) scan-out, kDrcWidth*kDrcHeight RGBX. Built only while capture is enabled
             // (a remote GamePad is attached) and empty until the title scans a surface out to the DRC.
             void setDrcCapture(bool on) noexcept { m_drcCapture = on; }
@@ -245,6 +252,8 @@ namespace Core::Gfx {
                     std::array<Attrib, 8> attribs{};
                     unsigned attributeStride{}, mode{};
                     std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> sources; // guest ranges read
+                    // Draw words that select the index list: count, index type, index address, base vertex.
+                    std::array<std::uint32_t, 4> indexDraw{};
                     std::shared_ptr<const DirectVertices> vertices;
                     std::uint32_t validatedFrame{~0u};
                     std::uint64_t streamOutEpoch{};
@@ -253,6 +262,13 @@ namespace Core::Gfx {
             };
             std::unordered_map<std::uint64_t, DirectVertexEntry> m_directVertexCache;
             std::unordered_map<std::uint64_t, std::uint8_t> m_directVertexSeen; // key -> sightings, then changes
+            // Content hashes of guest ranges read this frame, by address and size. A frame's bytes
+            // stay fixed while it replays, except where stream output writes them, so split-screen
+            // and shadow passes that draw the same buffers again reuse the first hash.
+            std::uint64_t rangeHash(std::uint32_t address, std::size_t size, const std::uint8_t *bytes);
+            std::unordered_map<std::uint64_t, std::uint64_t> m_rangeHashes;
+            std::uint32_t m_rangeHashFrame{~0u};
+            std::uint64_t m_rangeHashEpoch{};
             std::uint64_t m_directVertexBytes{}, m_directVertexClock{};
             // Skinning changes palettes every frame, while its fetched geometry often stays fixed.
             // Validate raw source bytes independently of the shader/constants and retain conversion.
@@ -351,6 +367,14 @@ namespace Core::Gfx {
                     WriteValidation writes;
             };
             std::vector<std::shared_ptr<ArraySnapshot>> m_arraySnapshots;
+            // Arrays found to alias rendered or CPU-written surfaces, under the same validity as a
+            // snapshot's fast path: every draw sampling them would otherwise rescan all backings.
+            struct ArrayRejection {
+                    Surface surface;
+                    std::uint32_t frame{};
+                    std::size_t backings{}, cpuWrites{};
+            };
+            std::vector<ArrayRejection> m_arrayRejections;
             // Raw canonical bytes of an array whose layers all live in view backings, packed layer
             // after layer without row padding. Rebuilt when any layer is written again.
             struct DecodedTexture;

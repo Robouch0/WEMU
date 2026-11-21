@@ -1264,10 +1264,19 @@ namespace Core::Gfx {
             }
             return false;
         };
-        const auto retained = m_retainedMipSnapshots.equal_range(surface.imagePtr);
-        for (auto it = retained.first; it != retained.second; ++it)
-            if (auto entry = it->second.lock(); validatedSnapshot(entry))
+        // Expired versions of this image are dropped as they are met: a texture snapshotted again
+        // every frame would otherwise make each lookup walk all its past versions.
+        for (auto [it, end] = m_retainedMipSnapshots.equal_range(surface.imagePtr); it != end;) {
+            const auto entry = it->second.lock();
+            if (!entry) {
+                it = m_retainedMipSnapshots.erase(it);
+                continue;
+            }
+            if (validatedSnapshot(entry))
                 return entry;
+            ++it;
+        }
+        const auto retained = m_retainedMipSnapshots.equal_range(surface.imagePtr);
         bool feedback = false;
         for (unsigned level = 0; level < count; ++level) {
             const auto selected = mipSurface(surface, level + surface.firstMip);
@@ -1463,16 +1472,30 @@ namespace Core::Gfx {
             if (entry->validatedFrame == m_presentCount && entry->checkedBackings == m_viewBackings.size() &&
                 entry->checkedCpuWrites == m_cpuWritten.size() && entry->surface == surface)
                 return entry;
+        for (const auto &rejection: m_arrayRejections)
+            if (rejection.frame == m_presentCount && rejection.backings == m_viewBackings.size() && rejection.cpuWrites == m_cpuWritten.size() &&
+                rejection.surface == surface)
+                return {};
+        const auto reject = [&]() -> std::shared_ptr<ArraySnapshot> {
+            const ArrayRejection rejection{surface, m_presentCount, m_viewBackings.size(), m_cpuWritten.size()};
+            const auto stale = std::ranges::find_if(m_arrayRejections,
+                                                    [&](const auto &entry) { return entry.frame != m_presentCount || entry.surface == surface; });
+            if (stale != m_arrayRejections.end())
+                *stale = rejection;
+            else
+                m_arrayRejections.push_back(rejection);
+            return {};
+        };
         const auto sourceEnd = std::uint64_t(surface.imagePtr) + surface.imageSize;
         for (const auto &[key, backing]: m_viewBackings)
             if (std::uint64_t(key.imagePtr) < sourceEnd && std::uint64_t(surface.imagePtr) < std::uint64_t(key.imagePtr) + backing.size())
-                return {};
+                return reject();
         std::vector<Surface> slices;
         for (unsigned layer = 0; layer < surface.sliceCount; ++layer) {
             const auto selected = arraySlice(surface, layer);
             // Rendered aliases must use versioned snapshots, not a raw-memory cache.
             if (!selected || findViewBacking(*selected) || m_cpuWritten.contains(selected->imagePtr))
-                return {};
+                return reject();
             slices.push_back(*selected);
         }
         const auto *begin = m_mem->hostPtr(surface.imagePtr);
@@ -2365,6 +2388,21 @@ namespace Core::Gfx {
         if (!px || !m_mem->hostPtr(s.imagePtr + off + 3))
             return {128, 128, 128, 255};
         return {px[0], px[1], px[2], px[3]};
+    }
+
+    std::uint64_t Gx2Replayer::rangeHash(std::uint32_t address, std::size_t size, const std::uint8_t *bytes)
+    {
+        if (m_rangeHashFrame != m_presentCount || m_rangeHashEpoch != m_streamOutWriteEpoch) {
+            m_rangeHashes.clear();
+            m_rangeHashFrame = m_presentCount;
+            m_rangeHashEpoch = m_streamOutWriteEpoch;
+        }
+        if (size > 0xFFFFFFFFu)
+            return contentHash(bytes, size);
+        const auto [slot, inserted] = m_rangeHashes.try_emplace(std::uint64_t(address) << 32 | size);
+        if (inserted)
+            slot->second = contentHash(bytes, size);
+        return slot->second;
     }
 
     const std::uint8_t *Gx2Replayer::bufferBytes(std::uint32_t address, std::size_t bytes) const
@@ -4945,11 +4983,17 @@ namespace Core::Gfx {
                     mix(word);
                 for (const auto word: directLayout)
                     mix(word);
-                mix(contentHash(idx.data(), idx.size() * sizeof(idx[0])));
+                // The other draw words decide how index bytes become indices (non-indexed draws
+                // derive them from those words alone), so the raw bytes identify the list.
+                if (indexed) {
+                    const std::size_t indexBytes = std::size_t(count) * ((cmd.gpr[2] & 0xF) == 9 || (cmd.gpr[2] & 0xF) == 1 ? 4 : 2);
+                    const auto *bytes = bufferBytes(cmd.gpr[3], indexBytes);
+                    mix(bytes ? rangeHash(cmd.gpr[3], indexBytes, bytes) : contentHash(idx.data(), idx.size() * sizeof(idx[0])));
+                }
                 for (const auto &[address, size]: directSources) {
                     const auto *bytes = bufferBytes(address, size);
                     mix(size);
-                    mix(bytes ? contentHash(bytes, size) : 0);
+                    mix(bytes ? rangeHash(address, size, bytes) : 0);
                 }
                 // Admission counts sightings per draw site (its addresses), not per content:
                 // animated geometry has new content every frame but is still drawn twice by
@@ -4966,9 +5010,14 @@ namespace Core::Gfx {
                 const auto found = m_directVertexCache.find(directKey);
                 if (found != m_directVertexCache.end()) {
                     auto &entry = found->second;
+                    // The same index words read earlier this frame decoded to the same list.
+                    const std::array<std::uint32_t, 4> indexDraw{cmd.gpr[1], cmd.gpr[2], cmd.gpr[3], cmd.gpr[4]};
+                    const bool sameIndexList = indexed && entry.validatedFrame == m_presentCount && entry.streamOutEpoch == m_streamOutWriteEpoch &&
+                                               entry.indexDraw == indexDraw && entry.sourceIndices.size() == idx.size();
                     const bool inputsMatch = entry.mode == mode && entry.attributeStride == attributeStride && entry.semantics == m_vertexSemantics &&
                                              entry.fetchLayout == m_fetchLayout && entry.layout == directLayout &&
-                                             std::ranges::equal(entry.sourceIndices, idx) && entry.sources.size() == directSources.size();
+                                             (sameIndexList || std::ranges::equal(entry.sourceIndices, idx)) &&
+                                             entry.sources.size() == directSources.size();
                     // Bytes compared at these addresses earlier this frame have not changed since.
                     bool bytesMatch = inputsMatch && entry.validatedFrame == m_presentCount && entry.streamOutEpoch == m_streamOutWriteEpoch &&
                                       std::ranges::equal(entry.sources, directSources,
@@ -4984,6 +5033,7 @@ namespace Core::Gfx {
                     if (bytesMatch) {
                         for (std::size_t i = 0; i < directSources.size(); ++i)
                             entry.sources[i].first = directSources[i].first;
+                        entry.indexDraw = indexDraw;
                         entry.validatedFrame = m_presentCount;
                         entry.streamOutEpoch = m_streamOutWriteEpoch;
                         entry.used = ++m_directVertexClock;
@@ -5062,6 +5112,7 @@ namespace Core::Gfx {
                 DirectVertexEntry entry;
                 entry.fetchLayout = m_fetchLayout;
                 entry.sourceIndices = idx;
+                entry.indexDraw = {cmd.gpr[1], cmd.gpr[2], cmd.gpr[3], cmd.gpr[4]};
                 entry.semantics = m_vertexSemantics;
                 entry.attribs = m_attribs;
                 entry.attributeStride = attributeStride;
