@@ -1094,6 +1094,7 @@ static void hle_VPADRead(Core::Interpreter &cpu)
 
     if (cpu.m_renderer)
         cpu.m_renderer->poll_events();
+    Core::Padscore::refresh(cpu);
     std::uint32_t hold = (cpu.m_renderer ? cpu.m_renderer->sample_buttons() : 0u) | cpu.m_controllerMask;
     const auto pad = cpu.m_renderer ? cpu.m_renderer->gamepad_state() : Core::Gfx::GamepadState{};
     hold |= vpadStickEmulation(pad);

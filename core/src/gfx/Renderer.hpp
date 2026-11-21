@@ -63,6 +63,11 @@ class Renderer {
         // Next sample of an extra controller (see HostPresenter::takeController). Stays connected
         // while paused, without input.
         [[nodiscard]] Core::Gfx::ControllerState take_controller(std::size_t channel);
+        // Whether an extra controller is connected now; its input is left for take_controller.
+        [[nodiscard]] bool controller_connected(std::size_t channel) const
+        {
+            return m_hostPresenter && m_hostPresenter->controller(channel).connected;
+        }
 
         // GPU rasterisation path (WEMU_GPU=1). The Gx2Replayer computes screen-space textured
         // triangles on the CPU and hands them here to be filled on the GPU instead of by the

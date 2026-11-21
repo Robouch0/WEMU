@@ -64,3 +64,19 @@ TEST_F(PadscoreTest, ConnectCallbackReturnsThePreviousOne)
     EXPECT_EQ(call("WPADSetConnectCallback", 1, 0), 0x02000200u);
     EXPECT_EQ(call("KPADSetConnectCallback", 9, 0x02000100), 0u);
 }
+
+TEST_F(PadscoreTest, ExtensionAndSamplingCallbacksReturnThePreviousOne)
+{
+    EXPECT_EQ(call("WPADSetExtensionCallback", 0, 0x02000300), 0u);
+    EXPECT_EQ(call("WPADSetExtensionCallback", 0, 0x02000400), 0x02000300u);
+    EXPECT_EQ(call("KPADSetSamplingCallback", 2, 0x02000500), 0u);
+    EXPECT_EQ(call("WPADSetSamplingCallback", 2, 0), 0x02000500u);
+    EXPECT_EQ(call("WPADSetExtensionCallback", 9, 0x02000300), 0u);
+}
+
+TEST_F(PadscoreTest, InfoOfAnEmptyChannelIsNoController)
+{
+    EXPECT_EQ(call("WPADGetInfo", 0, scratch), std::uint32_t(-1));
+    EXPECT_EQ(call("WPADGetInfoAsync", 1, scratch, 0), std::uint32_t(-1));
+    EXPECT_EQ(call("WPADGetInfo", 9, scratch), std::uint32_t(-1));
+}

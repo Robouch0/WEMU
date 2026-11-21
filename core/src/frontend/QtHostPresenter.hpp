@@ -19,6 +19,10 @@ namespace Core::Frontend {
             void paused(bool value, const Statistics &statistics) override;
             Gfx::GamepadState gamepad() const override { return m_gamepad; }
             Gfx::ControllerState takeController(std::size_t channel) override;
+            Gfx::ControllerState controller(std::size_t channel) const override
+            {
+                return channel < m_controllers.size() ? m_controllers[channel] : Gfx::ControllerState{};
+            }
 
         private:
             bool send(const QByteArray &body, std::span<const std::uint8_t> payload = {});

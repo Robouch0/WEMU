@@ -54,5 +54,7 @@ namespace Core::Gfx {
             // Next state of an extra controller: each received transition once, in order, then the
             // latest state, so a tap shorter than a guest frame still reaches the game.
             virtual ControllerState takeController(std::size_t /*channel*/) { return {}; }
+            // The latest state of an extra controller, without consuming its pending transitions.
+            [[nodiscard]] virtual ControllerState controller(std::size_t /*channel*/) const { return {}; }
     };
 } // namespace Core::Gfx

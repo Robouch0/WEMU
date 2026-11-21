@@ -75,6 +75,7 @@ def main():
     parser.add_argument("--input-script", type=Path, help="JSON list of input states with a frame number; each replaces the previous state")
     parser.add_argument("--players", type=int, default=1, choices=range(1, 6),
                         help="Local players: the GamePad plus this many minus one Pro Controllers, connected from the start")
+    parser.add_argument("--drc", action="store_true", help="Ask for GamePad screen frames, as a paired phone does")
     parser.add_argument("--env", action="append", default=[], metavar="WEMU_NAME=VALUE")
     args = parser.parse_args()
     if args.frames < 1 or args.seconds <= 0 or args.measure_from < 1 or args.capture_every < 0 or args.capture_from < 1:
@@ -163,6 +164,8 @@ def main():
                 if kind == 1:
                     if body != struct.pack("<II", 1, 6):
                         raise ValueError("unsupported desktop protocol version")
+                    if args.drc:
+                        send(connection, struct.pack("<III", 4, 5, 1))
                 elif kind == 2:
                     _, sequence, width, height, fps, movie_fps, presents, movies, swap_interval = struct.unpack_from("<IQIIddQQI", body)
                     if not 0 < width <= 4096 or not 0 < height <= 4096 or size != 56 + width * height * 4:

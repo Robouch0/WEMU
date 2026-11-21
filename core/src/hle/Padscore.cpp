@@ -17,6 +17,7 @@
 #include "cpu/memory/Memory.hpp"
 #include "gfx/Renderer.hpp"
 #include "hle/AsyncCallbacks.hpp"
+#include "utils/DisplayTiming.hpp"
 
 namespace {
     constexpr std::uint32_t kChannels = Core::Gfx::maxControllers;
@@ -26,25 +27,37 @@ namespace {
     constexpr std::uint32_t kStatusSize = 0xF0;
 
     struct Channel {
-            std::uint32_t connectCallback{};
-            // Last connection state the guest was told about through its callback.
+            std::uint32_t connectCallback{}, extensionCallback{}, samplingCallback{};
+            std::uint64_t sampledAt{};
+            // Last connection state the guest was told about through its callbacks.
             bool announced{};
             std::uint32_t previousHold{};
             Core::Gfx::ControllerState state;
     };
     std::array<Channel, kChannels> g_channels;
 
-    // Reads the next host sample and reports connection changes to the guest's callback.
+    // Tells the guest's callbacks that a controller connected or left: the connect callback with
+    // the result, then the extension callback with the attached extension (as the system does).
+    void announce(std::uint32_t index, bool connected)
+    {
+        auto &channel = g_channels[index];
+        if (channel.announced == connected)
+            return;
+        channel.announced = connected;
+        if (channel.connectCallback)
+            Core::Async::enqueue(channel.connectCallback, index, std::uint32_t(connected ? kWpadOk : kWpadNoController));
+        if (channel.extensionCallback)
+            Core::Async::enqueue(channel.extensionCallback, index, connected ? kExtProController : kExtNotFound);
+    }
+
+    // Reads the next host sample and reports connection changes.
     Channel &sample(Core::Interpreter &cpu, std::uint32_t index)
     {
         auto &channel = g_channels[index];
         channel.state = cpu.m_renderer ? cpu.m_renderer->take_controller(index) : Core::Gfx::ControllerState{};
         if (!channel.state.connected)
             channel.previousHold = 0;
-        if (channel.connectCallback && channel.announced != channel.state.connected) {
-            channel.announced = channel.state.connected;
-            Core::Async::enqueue(channel.connectCallback, index, std::uint32_t(channel.state.connected ? kWpadOk : kWpadNoController));
-        }
+        announce(index, channel.state.connected);
         return channel;
     }
 
@@ -115,6 +128,45 @@ namespace {
         cpu.m_gpr[3] = std::exchange(channel.connectCallback, cpu.m_gpr[4]);
     }
 
+    // WPADSetExtensionCallback / KPADSetSamplingCallback / WPADSetSamplingCallback(chan, callback)
+    // -> previous callback. The extension callback only reports later changes: titles set it
+    // after probing, and calling it at once made them probe again in a loop.
+    void hle_SetExtensionCallback(Core::Interpreter &cpu)
+    {
+        const auto index = cpu.m_gpr[3];
+        cpu.m_gpr[3] = index < kChannels ? std::exchange(g_channels[index].extensionCallback, cpu.m_gpr[4]) : 0;
+    }
+    void hle_SetSamplingCallback(Core::Interpreter &cpu)
+    {
+        const auto index = cpu.m_gpr[3];
+        cpu.m_gpr[3] = index < kChannels ? std::exchange(g_channels[index].samplingCallback, cpu.m_gpr[4]) : 0;
+    }
+
+    // WPADGetInfo(chan, info*) and WPADGetInfoAsync(chan, info*, callback) -> WPADError: a wired
+    // Pro Controller with a full battery, its player LED lit.
+    std::uint32_t writeInfo(Core::Interpreter &cpu)
+    {
+        const auto index = cpu.m_gpr[3], info = cpu.m_gpr[4];
+        const bool connected = index < kChannels && cpu.m_renderer && cpu.m_renderer->controller_connected(index);
+        if (connected && info) {
+            for (std::uint32_t offset = 0; offset < 0x18; offset += 4)
+                cpu.m_memory.write<std::uint32_t>(info + offset, 0);
+            cpu.m_memory.write<std::uint32_t>(info + 0x08, 1); // extensionAttached
+            cpu.m_memory.write<std::uint8_t>(info + 0x14, 4); // batteryLevel: full
+            cpu.m_memory.write<std::uint8_t>(info + 0x15, std::uint8_t(1u << index)); // led
+        }
+        return std::uint32_t(connected ? kWpadOk : kWpadNoController);
+    }
+    void hle_WPADGetInfo(Core::Interpreter &cpu) { cpu.m_gpr[3] = writeInfo(cpu); }
+    void hle_WPADGetInfoAsync(Core::Interpreter &cpu)
+    {
+        const auto index = cpu.m_gpr[3], callback = cpu.m_gpr[5];
+        const auto result = writeInfo(cpu);
+        if (callback)
+            Core::Async::enqueue(callback, index, result);
+        cpu.m_gpr[3] = result;
+    }
+
     // WPADIsMplsAttached(chan, attached*, callback) -> WPADError. A Pro Controller has no MotionPlus.
     void hle_WPADIsMplsAttached(Core::Interpreter &cpu)
     {
@@ -173,6 +225,22 @@ std::uint32_t Core::Padscore::proButtons(std::uint32_t vpad, const std::array<fl
     return pro;
 }
 
+void Core::Padscore::refresh(Core::Interpreter &cpu)
+{
+    for (std::uint32_t index = 0; index < kChannels; ++index) {
+        const bool connected = cpu.m_renderer && cpu.m_renderer->controller_connected(index);
+        announce(index, connected);
+        // The system samples connected controllers continuously; here at most twice a frame,
+        // however often the title reads its GamePad.
+        auto &channel = g_channels[index];
+        const auto now = cpu.m_scheduler.now();
+        if (connected && channel.samplingCallback && now - channel.sampledAt >= Core::Timing::swapTicks(1) / 2) {
+            channel.sampledAt = now;
+            Core::Async::enqueue(channel.samplingCallback, index);
+        }
+    }
+}
+
 void RegisterPadscoreFunctions()
 {
     g_channels = {};
@@ -183,6 +251,11 @@ void RegisterPadscoreFunctions()
     sh.registerSyscall("KPADSetConnectCallback", hle_SetConnectCallback);
     sh.registerSyscall("WPADSetConnectCallback", hle_SetConnectCallback);
     sh.registerSyscall("WPADIsMplsAttached", hle_WPADIsMplsAttached);
+    sh.registerSyscall("WPADSetExtensionCallback", hle_SetExtensionCallback);
+    sh.registerSyscall("KPADSetSamplingCallback", hle_SetSamplingCallback);
+    sh.registerSyscall("WPADSetSamplingCallback", hle_SetSamplingCallback);
+    sh.registerSyscall("WPADGetInfo", hle_WPADGetInfo);
+    sh.registerSyscall("WPADGetInfoAsync", hle_WPADGetInfoAsync);
     for (const char *name: {"KPADEnableMpls", "KPADDisableMpls", "WPADControlMotor", "WPADDisconnect", "WPADControlSpeaker", "WPADSendStreamData"})
         sh.registerSyscall(name, ok);
 }
