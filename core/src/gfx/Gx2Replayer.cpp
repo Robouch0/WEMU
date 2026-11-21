@@ -281,6 +281,30 @@ namespace Core::Gfx {
             return pal[(bits >> (pixel * 3)) & 7];
         }
 
+        // The 16 RGBA texels of one BC1/2/3/4/5 block (format 0x31..0x35), as sample() reads them.
+        std::array<std::array<std::uint8_t, 4>, 16> decodeBcTexels(const std::uint8_t *block, std::uint32_t fmt)
+        {
+            std::array<std::array<std::uint8_t, 4>, 16> out{};
+            if (fmt == 0x34 || fmt == 0x35) {
+                for (std::uint32_t pixel = 0; pixel < 16; ++pixel)
+                    out[pixel] = {decodeBc4Value(block, pixel), fmt == 0x35 ? decodeBc4Value(block + 8, pixel) : std::uint8_t(0), 0, 255};
+                return out;
+            }
+            std::uint8_t texels[16][4];
+            decodeBc1Block(block + ((fmt == 0x32 || fmt == 0x33) ? 8 : 0), texels, fmt != 0x31);
+            for (std::uint32_t pixel = 0; pixel < 16; ++pixel) {
+                auto &t = texels[pixel];
+                if (fmt == 0x33) // BC3: alpha block precedes
+                    t[3] = decodeBc4Value(block, pixel);
+                else if (fmt == 0x32) { // BC2/DXT3: explicit 4-bit alpha
+                    const std::uint8_t a4 = (block[pixel / 2] >> ((pixel & 1) * 4)) & 0xF;
+                    t[3] = static_cast<std::uint8_t>((a4 << 4) | a4);
+                }
+                out[pixel] = {t[0], t[1], t[2], t[3]};
+            }
+            return out;
+        }
+
         std::array<std::uint8_t, 4> mapTextureChannels(const std::array<std::uint8_t, 4> &texel, std::uint32_t map)
         {
             std::array<std::uint8_t, 4> result{};
@@ -1369,14 +1393,43 @@ namespace Core::Gfx {
             }
             auto &values = result->texels.emplace_back();
             values.reserve(std::size_t(view.width) * view.height * surface.sliceCount * 4);
+            // WEMU_VERIFY_SLICE_DECODE=1 also decodes texel by texel and counts differing values.
+            static const bool verifyDecode = [] {
+                const auto *value = std::getenv("WEMU_VERIFY_SLICE_DECODE");
+                return value && value[0] == '1';
+            }();
             for (unsigned layer = 0; layer < surface.sliceCount; ++layer) {
                 const auto &slice = slices[level * surface.sliceCount + layer];
+                const auto start = values.size();
+                const bool decoded = decodeUnormSlice(slice, view.width, view.height, values);
+                if (decoded && !verifyDecode)
+                    continue;
+                if (!decoded && verifyDecode)
+                    Utils::Log::error(
+                            "[SLICE_DECODE_FALLBACK] format={:X} {}x{} dim={} depth={} backing={}", slice.format, view.width, view.height,
+                            slice.dimension,
+                            [&] {
+                                auto key = makeSurfaceKey(slice);
+                                key.format = slice.format;
+                                return m_depthBackings.contains(key);
+                            }(),
+                            findViewBacking(slice) != nullptr);
+                std::vector<float> reference;
+                auto &target = decoded ? reference : values;
                 for (unsigned y = 0; y < view.height; ++y)
                     for (unsigned x = 0; x < view.width; ++x) {
                         const auto color =
                                 sampleTexture(slice, TextureSampler{}, (float(x) + .5f) / float(view.width), (float(y) + .5f) / float(view.height));
-                        values.insert(values.end(), color.begin(), color.end());
+                        target.insert(target.end(), color.begin(), color.end());
                     }
+                if (decoded) {
+                    static std::uint64_t checked{}, differing{};
+                    checked += reference.size();
+                    for (std::size_t i = 0; i < reference.size(); ++i)
+                        differing += std::bit_cast<std::uint32_t>(reference[i]) != std::bit_cast<std::uint32_t>(values[start + i]);
+                    Utils::Log::error("[SLICE_DECODE_VERIFY] format={:X} {}x{} checked={} differing={}", slice.format, view.width, view.height,
+                                      checked, differing);
+                }
             }
         }
         for (unsigned level = 1; level < count; ++level)
@@ -2287,6 +2340,80 @@ namespace Core::Gfx {
         }
     }
 
+    bool Gx2Replayer::decodeUnormSlice(const Surface &s, unsigned width, unsigned height, std::vector<float> &values) const
+    {
+        if (!m_mem || !s.imagePtr || !s.width || !s.height || width != s.width || height != s.height || s.dimension == 2 || s.dimension == 5 ||
+            s.format == 0xF || s.format == 0x234 || s.format == 0x235 || s.format == 0x80E)
+            return false;
+        // Float formats with a rendered backing: sampleTexture's fetch reads that backing linearly.
+        if (const auto format = colorFormat(s.format); format != ColorFormat::RGBA8) {
+            const auto *backing = findViewBacking(s);
+            if (!backing)
+                return false;
+            const auto elementBytes = colorElementBytes(format);
+            const auto first = values.size();
+            values.resize(first + std::size_t(width) * height * 4);
+            float *out = values.data() + first;
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x) {
+                    std::array<float, 4> raw{};
+                    const auto offset = (std::size_t(y) * s.pitch + x) * elementBytes;
+                    if (offset + elementBytes <= backing->size())
+                        raw = readFloatColor(backing->data() + offset, format);
+                    for (unsigned c = 0; c < 4; ++c) {
+                        const auto selector = (s.compMap >> (24 - c * 8)) & 7;
+                        *out++ = selector < 4 ? raw[selector] : selector == 5 ? 1.f : 0.f;
+                    }
+                }
+            return true;
+        }
+        // UNORM formats reach sample() for every texel unless a depth backing serves them.
+        auto depthKey = makeSurfaceKey(s);
+        depthKey.format = s.format;
+        if (m_depthBackings.contains(depthKey))
+            return false;
+        const auto first = values.size();
+        values.resize(first + std::size_t(width) * height * 4);
+        float *out = values.data() + first;
+        const auto store = [&](unsigned x, unsigned y, const std::array<std::uint8_t, 4> &raw) {
+            const auto mapped = mapTextureChannels(raw, s.compMap);
+            for (unsigned c = 0; c < 4; ++c)
+                out[(std::size_t(y) * width + x) * 4 + c] = float(mapped[c]) / 255.0f;
+        };
+        // A rendered backing: sample() reads its RGBA8 texels in place (sampleViewBacking).
+        if (const auto *backing = useViewBacking() ? findViewBacking(s) : nullptr) {
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x) {
+                    const std::size_t offset = (std::size_t(y) * s.pitch + x) * 4;
+                    store(x, y,
+                          offset + 3 < backing->size() ? std::array<std::uint8_t, 4>{(*backing)[offset], (*backing)[offset + 1],
+                                                                                     (*backing)[offset + 2], (*backing)[offset + 3]}
+                                                       : std::array<std::uint8_t, 4>{128, 128, 128, 255});
+                }
+            return true;
+        }
+        const std::uint32_t fmt = s.format & 0x3F;
+        if (fmt >= 0x31 && fmt <= 0x35) {
+            // One decode per 4x4 block, not one per texel; addressing as in sample().
+            const std::uint32_t tile = (!useViewBacking() && m_cpuWritten.contains(s.imagePtr)) ? 0 : s.tileMode;
+            const std::uint32_t blockSize = (fmt == 0x31 || fmt == 0x34) ? 8 : 16;
+            for (unsigned by = 0; by < (height + 3) / 4; ++by)
+                for (unsigned bx = 0; bx < (width + 3) / 4; ++bx) {
+                    const std::uint32_t off = tiledElementOffset(bx, by, s.pitch, blockSize * 8, tile, s.swizzle);
+                    const std::uint8_t *block = m_mem->hostPtr(s.imagePtr + off);
+                    const bool valid = block && m_mem->hostPtr(s.imagePtr + off + blockSize - 1);
+                    const auto texels = valid ? decodeBcTexels(block, fmt) : std::array<std::array<std::uint8_t, 4>, 16>{};
+                    for (unsigned py = 0; py < 4 && by * 4 + py < height; ++py)
+                        for (unsigned px = 0; px < 4 && bx * 4 + px < width; ++px)
+                            store(bx * 4 + px, by * 4 + py, valid ? texels[py * 4 + px] : std::array<std::uint8_t, 4>{128, 128, 128, 255});
+                }
+        } else
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x)
+                    store(x, y, sample(s, (float(x) + 0.5f) / float(s.width), (float(y) + 0.5f) / float(s.height)));
+        return true;
+    }
+
     std::array<std::uint8_t, 4> Gx2Replayer::sample(const Surface &s, float u, float v) const
     {
         if (!m_mem || !s.imagePtr)
@@ -2314,27 +2441,7 @@ namespace Core::Gfx {
             const std::uint8_t *block = m_mem->hostPtr(s.imagePtr + off);
             if (!block || !m_mem->hostPtr(s.imagePtr + off + blockSize - 1))
                 return {128, 128, 128, 255};
-            if (fmt == 0x34) { // BC4: one channel
-                const std::uint8_t g = decodeBc4Value(block, (ty & 3) * 4 + (tx & 3));
-                return {g, 0, 0, 255};
-            }
-            if (fmt == 0x35) { // BC5: two BC4 channels
-                const std::uint32_t pixel = (ty & 3) * 4 + (tx & 3);
-                const std::uint8_t r = decodeBc4Value(block, pixel);
-                const std::uint8_t g = decodeBc4Value(block + 8, pixel);
-                return {r, g, 0, 255};
-            }
-            std::uint8_t texels[16][4];
-            decodeBc1Block(block + ((fmt == 0x32 || fmt == 0x33) ? 8 : 0), texels, fmt != 0x31);
-            auto &t = texels[(ty & 3) * 4 + (tx & 3)];
-            if (fmt == 0x33) // BC3: alpha block precedes
-                t[3] = decodeBc4Value(block, (ty & 3) * 4 + (tx & 3));
-            else if (fmt == 0x32) { // BC2/DXT3: explicit 4-bit alpha
-                const std::uint32_t pixel = (ty & 3) * 4 + (tx & 3);
-                const std::uint8_t a4 = (block[pixel / 2] >> ((pixel & 1) * 4)) & 0xF;
-                t[3] = static_cast<std::uint8_t>((a4 << 4) | a4);
-            }
-            return {t[0], t[1], t[2], t[3]};
+            return decodeBcTexels(block, fmt)[(ty & 3) * 4 + (tx & 3)];
         }
         if (fmt == 0x02) { // R4_G4_UNORM, one byte per texel (not RGBA8).
             const auto off = tiledElementOffset(tx, ty, s.pitch, 8, tile, s.swizzle);

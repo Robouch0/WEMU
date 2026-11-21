@@ -316,6 +316,10 @@ namespace Core::Gfx {
 
             // Nearest-neighbour sample of a guest surface at normalized uv (RGBA out, 0..255).
             std::array<std::uint8_t, 4> sample(const Surface &s, float u, float v) const;
+            // A whole UNORM slice decoded from guest memory exactly as sampleTexture reads each texel
+            // (component-mapped floats appended to `values`); false when sampleTexture would read
+            // another source for it (a rendered or depth backing, float or special formats).
+            bool decodeUnormSlice(const Surface &slice, unsigned width, unsigned height, std::vector<float> &values) const;
             std::array<float, 4> sampleTexture(const Surface &s, const TextureSampler &sampler, float u, float v, float layer = 0,
                                                const std::vector<std::uint8_t> *feedback = nullptr, bool gather = false,
                                                const std::vector<float> *depthFeedback = nullptr) const;
