@@ -101,7 +101,9 @@ namespace Core {
             bool mutexLock(Interpreter &cpu, std::uint32_t addr);
             bool mutexTryLock(std::uint32_t addr); // never blocks; true if acquired/recursed
             bool waitCondition(Interpreter &cpu, std::uint32_t condition, std::uint32_t mutex);
-            void mutexUnlock(std::uint32_t addr); // ignored unless current thread owns it
+            // Ignored unless the current thread owns it. True when the release woke a waiter, the
+            // only case where the caller has a newly ready thread to reschedule for.
+            bool mutexUnlock(std::uint32_t addr);
             void mutexReset(std::uint32_t addr); // OSInitMutex on live memory: drop stale state
 
             // Timeslice preemption: called from the interpreter every N instructions. Switches to
@@ -149,6 +151,9 @@ namespace Core {
             struct MutexState {
                     std::uint32_t owner{0}; // OSThread handle of the holder (0 = free)
                     std::uint32_t count{0}; // recursion depth
+                    // Threads parked on it since its last wake: an unlock nobody waits for needs no
+                    // scan of every thread. Free mutexes keep their entry (no allocation per lock).
+                    std::uint32_t waiters{0};
             };
 
             std::vector<std::unique_ptr<ThreadContext>> m_threads;

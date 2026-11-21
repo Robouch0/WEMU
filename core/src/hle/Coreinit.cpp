@@ -441,9 +441,10 @@ static void hle_OSLockMutex(Core::Interpreter &cpu)
 }
 static void hle_OSUnlockMutex(Core::Interpreter &cpu)
 {
-    cpu.m_scheduler.mutexUnlock(cpu.m_gpr[3]);
+    const bool woke = cpu.m_scheduler.mutexUnlock(cpu.m_gpr[3]);
     cpu.m_gpr[3] = 0;
-    cpu.m_scheduler.rescheduleAfterHle(cpu);
+    if (woke)
+        cpu.m_scheduler.rescheduleAfterHle(cpu);
 }
 static void hle_OSTryLockMutex(Core::Interpreter &cpu) { cpu.m_gpr[3] = cpu.m_scheduler.mutexTryLock(cpu.m_gpr[3]) ? 1 : 0; }
 
@@ -635,6 +636,7 @@ static void hle_OSUninterruptibleSpinLock_Release(Core::Interpreter &cpu)
     cpu.m_interruptsDisabled = g_spinSavedIntr[lock];
     cpu.m_scheduler.mutexUnlock(lock);
     cpu.m_gpr[3] = 1;
+    // Interrupts are back on: a preemption deferred while they were off applies now.
     cpu.m_scheduler.rescheduleAfterHle(cpu);
 }
 static void hle_OSUninterruptibleSpinLock_TryAcquire(Core::Interpreter &cpu)
@@ -653,8 +655,8 @@ static void hle_OSFastMutex_Init(Core::Interpreter &cpu) { cpu.m_scheduler.mutex
 static void hle_OSFastMutex_Lock(Core::Interpreter &cpu) { cpu.m_scheduler.mutexLock(cpu, cpu.m_gpr[3]); }
 static void hle_OSFastMutex_Unlock(Core::Interpreter &cpu)
 {
-    cpu.m_scheduler.mutexUnlock(cpu.m_gpr[3]);
-    cpu.m_scheduler.rescheduleAfterHle(cpu);
+    if (cpu.m_scheduler.mutexUnlock(cpu.m_gpr[3]))
+        cpu.m_scheduler.rescheduleAfterHle(cpu);
 }
 static void hle_OSFastMutex_TryLock(Core::Interpreter &cpu) { cpu.m_gpr[3] = cpu.m_scheduler.mutexTryLock(cpu.m_gpr[3]) ? 1 : 0; }
 
