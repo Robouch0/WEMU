@@ -60,6 +60,9 @@ class Renderer {
         [[nodiscard]] bool drc_wanted() const { return m_hostPresenter && m_drcWanted; }
         // Analog GamePad state (sticks, touch, motion); neutral when no remote GamePad is attached.
         [[nodiscard]] Core::Gfx::GamepadState gamepad_state() const;
+        // Next sample of an extra controller (see HostPresenter::takeController). Stays connected
+        // while paused, without input.
+        [[nodiscard]] Core::Gfx::ControllerState take_controller(std::size_t channel);
 
         // GPU rasterisation path (WEMU_GPU=1). The Gx2Replayer computes screen-space textured
         // triangles on the CPU and hands them here to be filled on the GPU instead of by the

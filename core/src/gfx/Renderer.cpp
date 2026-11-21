@@ -80,6 +80,16 @@ Core::Gfx::GamepadState Renderer::gamepad_state() const
     return m_hostPresenter->gamepad();
 }
 
+Core::Gfx::ControllerState Renderer::take_controller(std::size_t channel)
+{
+    if (!m_hostPresenter)
+        return {};
+    auto state = m_hostPresenter->takeController(channel);
+    if (m_pauseMenu.state() != Core::UI::PauseMenu::State::Running)
+        state = {.connected = state.connected};
+    return state;
+}
+
 void Renderer::presentFrame(const std::uint8_t *rgbx, std::uint32_t w, std::uint32_t h, bool guestFrame, unsigned swapInterval)
 {
     // The slot's previous submission must release both its upload memory and

@@ -69,6 +69,8 @@ add_library(core STATIC
         src/hle/AsyncCallbacks.cpp
         src/hle/NnOnline.hpp
         src/hle/NnOnline.cpp
+        src/hle/Padscore.hpp
+        src/hle/Padscore.cpp
         src/cpu/interpreter/Interpreter.hpp
         src/cpu/interpreter/Interpreter.cpp
         src/cpu/recompiler/Block.cpp

@@ -73,6 +73,8 @@ def main():
     parser.add_argument("--control-file", type=Path,
                         help="Live JSON input state: buttons, left_stick/right_stick, touched, touch_x/touch_y")
     parser.add_argument("--input-script", type=Path, help="JSON list of input states with a frame number; each replaces the previous state")
+    parser.add_argument("--players", type=int, default=1, choices=range(1, 6),
+                        help="Local players: the GamePad plus this many minus one Pro Controllers, connected from the start")
     parser.add_argument("--env", action="append", default=[], metavar="WEMU_NAME=VALUE")
     args = parser.parse_args()
     if args.frames < 1 or args.seconds <= 0 or args.measure_from < 1 or args.capture_every < 0 or args.capture_from < 1:
@@ -133,6 +135,8 @@ def main():
     limited = False
     last_buttons = 0
     last_gamepad = None
+    last_controllers = None
+    live_controls = {}
     with tempfile.TemporaryDirectory(prefix="wemu-probe-") as temporary, \
             socket.socket(socket.AF_UNIX) as server, (output / "core.log").open("w") as log:
         channel = str(Path(temporary) / "window")
@@ -157,11 +161,11 @@ def main():
                 body = read_exact(connection, size)
                 kind, = struct.unpack_from("<I", body)
                 if kind == 1:
-                    if body != struct.pack("<II", 1, 4):
+                    if body != struct.pack("<II", 1, 6):
                         raise ValueError("unsupported desktop protocol version")
                 elif kind == 2:
-                    _, sequence, width, height, fps, movie_fps, presents, movies = struct.unpack_from("<IQIIddQQ", body)
-                    if not 0 < width <= 4096 or not 0 < height <= 4096 or size != 52 + width * height * 4:
+                    _, sequence, width, height, fps, movie_fps, presents, movies, swap_interval = struct.unpack_from("<IQIIddQQI", body)
+                    if not 0 < width <= 4096 or not 0 < height <= 4096 or size != 56 + width * height * 4:
                         raise ValueError("invalid framebuffer dimensions")
                     elapsed = time.monotonic() - started
                     buttons = args.press_buttons if any(first <= sequence < first + args.hold_frames for first in args.press_at) else 0
@@ -172,7 +176,11 @@ def main():
                         input_index += 1
                     controls.update(scripted_controls)
                     if args.control_file and args.control_file.exists():
-                        controls.update(json.loads(args.control_file.read_text()))
+                        try:
+                            live_controls = json.loads(args.control_file.read_text())
+                        except json.JSONDecodeError:
+                            pass  # caught mid-write; keep the previous live state
+                        controls.update(live_controls)
                     buttons = controls.get("buttons", buttons)
                     gamepad = struct.pack("<I4dBHH6d", 7, *controls.get("left_stick", (0, 0)),
                                           *controls.get("right_stick", (0, 0)), controls.get("touched", False),
@@ -182,16 +190,30 @@ def main():
                         send(connection, gamepad)
                         print(f"gamepad={controls} frame={sequence}", flush=True)
                         last_gamepad = gamepad
+                    # Extra players: "controllers" is a list (channel 0 = player 2) of input states;
+                    # a missing entry keeps the channel connected and idle when --players covers it.
+                    extra = controls.get("controllers", [])
+                    channels = []
+                    for channel in range(4):
+                        state = extra[channel] if channel < len(extra) and extra[channel] is not None else {}
+                        connected = state.get("connected", channel < args.players - 1)
+                        channels.append(struct.pack("<BI4d", connected, state.get("buttons", 0) if connected else 0,
+                                                    *state.get("left_stick", (0, 0)), *state.get("right_stick", (0, 0))))
+                    controllers = struct.pack("<I", 8) + b"".join(channels)
+                    if controllers != last_controllers:
+                        send(connection, controllers)
+                        print(f"controllers={extra} frame={sequence}", flush=True)
+                        last_controllers = controllers
                     if buttons != last_buttons:
                         send(connection, struct.pack("<III", 4, 4, buttons))
                         print(f"buttons={buttons:#x} frame={sequence}", flush=True)
                         last_buttons = buttons
-                    rows.append((sequence, elapsed, presents, movies, fps, movie_fps))
+                    rows.append((sequence, elapsed, presents, movies, fps, movie_fps, swap_interval))
                     send(connection, struct.pack("<IQ", 5, sequence))
                     if controls.get("stop", False):
                         break
                     if args.capture_every and sequence >= args.capture_from and sequence % args.capture_every == 0:
-                        save_frame(output / f"frame_{sequence:05}.ppm", width, height, body[52:])
+                        save_frame(output / f"frame_{sequence:05}.ppm", width, height, body[56:])
                     if sequence % 50 == 0:
                         print(f"frame={sequence} elapsed={elapsed:.2f}s presents={presents} movies={movies}", flush=True)
         except TimeoutError:
@@ -218,7 +240,7 @@ def main():
 
     with (output / "frames.csv").open("w", newline="") as csv_file:
         writer = csv.writer(csv_file)
-        writer.writerow(("sequence", "elapsed_seconds", "presents", "movies", "reported_fps", "reported_movie_fps"))
+        writer.writerow(("sequence", "elapsed_seconds", "presents", "movies", "reported_fps", "reported_movie_fps", "swap_interval"))
         writer.writerows(rows)
     measured = [row for row in rows if row[0] >= args.measure_from]
     summary = dict(rpx=str(rpx), cpu=args.cpu, frames=len(rows), exit_code=process.returncode,

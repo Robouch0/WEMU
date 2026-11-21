@@ -125,3 +125,30 @@ TEST(SessionProtocolTest, GamepadStateRoundTripsAndClampsUntrustedValues)
     EXPECT_FLOAT_EQ(read.accel[2], 8.0f);
     EXPECT_FLOAT_EQ(read.gyro[2], -0.5f);
 }
+
+TEST(SessionProtocolTest, ControllersRoundTripAndDisconnectedChannelsCarryNoInput)
+{
+    WemuSession::Controllers controllers;
+    controllers[0] = {true, 0x8000u, {0.5f, -1.0f}, {0.0f, 0.25f}};
+    controllers[2] = {true, 0x0008u, {4.0f, std::numeric_limits<float>::quiet_NaN()}, {}};
+    controllers[3] = {false, 0x8000u, {1.0f, 1.0f}, {}};
+    QByteArray body;
+    {
+        QDataStream out(&body, QIODevice::WriteOnly);
+        WemuSession::configure(out);
+        WemuSession::writeControllers(out, controllers);
+    }
+    QDataStream in(body);
+    WemuSession::configure(in);
+    const auto read = WemuSession::readControllers(in);
+    EXPECT_EQ(in.status(), QDataStream::Ok);
+    EXPECT_TRUE(in.atEnd());
+    EXPECT_EQ(read[0], controllers[0]);
+    EXPECT_FALSE(read[1].connected);
+    EXPECT_TRUE(read[2].connected);
+    EXPECT_FLOAT_EQ(read[2].leftStick[0], 1.0f);
+    EXPECT_FLOAT_EQ(read[2].leftStick[1], 0.0f);
+    EXPECT_FALSE(read[3].connected);
+    EXPECT_EQ(read[3].buttons, 0u);
+    EXPECT_FLOAT_EQ(read[3].leftStick[0], 0.0f);
+}

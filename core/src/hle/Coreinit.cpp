@@ -31,6 +31,7 @@
 #include "hle/Gx2.hpp"
 #include "hle/MemHeap.hpp"
 #include "hle/NnOnline.hpp"
+#include "hle/Padscore.hpp"
 #include "utils/Diagnostics.hpp"
 
 // ── Framebuffer addresses (TV=0, DRC=1) ──────────────────────────────────────
@@ -1365,5 +1366,6 @@ void RegisterCoreinitFunctions()
 
     // Online/account service libraries (nn::ac/fp/olv/boss/ec, AOC) + async login callbacks
     RegisterNnOnlineFunctions();
+    RegisterPadscoreFunctions();
     RegisterLockedCacheFunctions();
 }

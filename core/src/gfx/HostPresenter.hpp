@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -15,6 +16,16 @@ namespace Core::Gfx {
             std::uint16_t touchX{}, touchY{}; // DRC screen pixels, 0..853 x 0..479
             std::array<float, 3> accel{0.0f, -1.0f, 0.0f}; // g, GamePad axes (at rest, face up: y = -1)
             std::array<float, 3> gyro{}; // revolutions per second around the GamePad axes
+    };
+
+    // Wii U controllers beyond the GamePad (local multiplayer). Each channel is a Pro Controller
+    // the guest reads through padscore (WPAD/KPAD); channel 0 is the second player.
+    constexpr std::size_t maxControllers = 4;
+    struct ControllerState {
+            bool connected{};
+            std::uint32_t buttons{}; // VPAD bits, the same vocabulary as Action::Buttons
+            std::array<float, 2> leftStick{}, rightStick{}; // -1..1, +y is up
+            bool operator==(const ControllerState &) const = default;
     };
 
     // Presentation/control transport, independent of the guest GPU and toolkit.
@@ -40,5 +51,8 @@ namespace Core::Gfx {
             virtual void paused(bool value, const Statistics &statistics) = 0;
             // Latest analog GamePad state received from the host.
             [[nodiscard]] virtual GamepadState gamepad() const { return {}; }
+            // Next state of an extra controller: each received transition once, in order, then the
+            // latest state, so a tap shorter than a guest frame still reaches the game.
+            virtual ControllerState takeController(std::size_t /*channel*/) { return {}; }
     };
 } // namespace Core::Gfx

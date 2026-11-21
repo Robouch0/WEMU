@@ -2,6 +2,8 @@
 
 #include <QLocalSocket>
 #include <QString>
+#include <array>
+#include <deque>
 
 #include "gfx/HostPresenter.hpp"
 
@@ -16,6 +18,7 @@ namespace Core::Frontend {
             bool presentDrc(std::span<const std::uint8_t> rgba, std::uint32_t width, std::uint32_t height) override;
             void paused(bool value, const Statistics &statistics) override;
             Gfx::GamepadState gamepad() const override { return m_gamepad; }
+            Gfx::ControllerState takeController(std::size_t channel) override;
 
         private:
             bool send(const QByteArray &body, std::span<const std::uint8_t> payload = {});
@@ -24,6 +27,8 @@ namespace Core::Frontend {
             QByteArray m_incoming;
             std::vector<Command> m_commands;
             Gfx::GamepadState m_gamepad;
+            std::array<Gfx::ControllerState, Gfx::maxControllers> m_controllers;
+            std::array<std::deque<Gfx::ControllerState>, Gfx::maxControllers> m_controllerSamples;
             quint64 m_sequence{}, m_acknowledged{};
             bool m_stopping{};
     };
