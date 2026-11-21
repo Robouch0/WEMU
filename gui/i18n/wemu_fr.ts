@@ -92,8 +92,8 @@
     </message>
     <message>
         <location filename="../qml/pages/GameSessionView.qml" line="253"/>
-        <source>O, Escape or the controller&apos;s Guide button to resume.</source>
-        <translation>O, Échap ou le bouton Guide de la manette pour reprendre.</translation>
+        <source>O, Escape or the controller&apos;s Menu button to resume.</source>
+        <translation>O, Échap ou le bouton Menu de la manette pour reprendre.</translation>
     </message>
     <message>
         <location filename="../qml/pages/GameSessionView.qml" line="256"/>

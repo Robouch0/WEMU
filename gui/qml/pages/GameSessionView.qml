@@ -71,14 +71,14 @@ Item {
         event.accepted = true;
     }
 
-    // Controllers: Guide opens and leaves this menu, the D-pad or left stick, A and B drive it. Their game input
+    // Controllers: Menu (START) opens and leaves this menu, like Escape, the D-pad or left stick, A and B drive it. Their game input
     // goes through EmulatorLauncher.setControllerInput.
     Connections {
         target: InputManager
         function onButtonChanged(button, pressed, device) {
             if (!page.visible || !pressed)
                 return;
-            if (button === "XBOX_GUIDE")
+            if (button === "START")
                 page.back();
             else if (!EmulatorLauncher.paused || EmulatorLauncher.pausePending)
                 return;
@@ -250,7 +250,7 @@ Item {
                     wrapMode: Text.WordWrap
                     color: Theme.sessionMutedText
                     font.pixelSize: 14
-                    text: page.confirmingQuit ? qsTr("The game will stop. Unsaved progress will be lost.") : qsTr("O, Escape or the controller's Guide button to resume.")
+                    text: page.confirmingQuit ? qsTr("The game will stop. Unsaved progress will be lost.") : qsTr("O, Escape or the controller's Menu button to resume.")
                 }
                 Repeater {
                     model: page.confirmingQuit ? [qsTr("Cancel"), qsTr("Stop and return to library")] : [qsTr("Resume"), qsTr("Show FPS: %1").arg(EmulatorLauncher.showFps ? qsTr("On") : qsTr("Off")), qsTr("Return to library")]

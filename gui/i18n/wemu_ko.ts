@@ -92,8 +92,8 @@
     </message>
     <message>
         <location filename="../qml/pages/GameSessionView.qml" line="253"/>
-        <source>O, Escape or the controller&apos;s Guide button to resume.</source>
-        <translation>다시 시작하려면 O, Esc 또는 컨트롤러의 가이드 버튼을 누르세요.</translation>
+        <source>O, Escape or the controller&apos;s Menu button to resume.</source>
+        <translation>다시 시작하려면 O, Esc 또는 컨트롤러의 메뉴 버튼을 누르세요.</translation>
     </message>
     <message>
         <location filename="../qml/pages/GameSessionView.qml" line="256"/>
