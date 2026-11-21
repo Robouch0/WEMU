@@ -150,6 +150,16 @@ Item {
             PauseAnimation { duration: 2600 }
             NumberAnimation { target: gamepadToast; property: "opacity"; to: 0; duration: 400 }
         }
+        // Players joining, moving or dropping during the game.
+        Connections {
+            target: PlayerSeats
+            function onAnnounced(message) {
+                if (!page.visible)
+                    return;
+                gamepadToast.message = message;
+                toastAnimation.restart();
+            }
+        }
         Connections {
             target: RemoteGamepad
             property bool wasConnected: RemoteGamepad.clientConnected

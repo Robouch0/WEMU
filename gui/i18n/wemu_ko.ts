@@ -17,22 +17,22 @@
         <translation>에뮬레이션이 중단되었습니다(코드 %1). 세션 로그를 확인하세요.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="162"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="165"/>
         <source>Game files are missing. Choose the games folder again.</source>
         <translation>게임 파일이 없습니다. 게임 폴더를 다시 선택하세요.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="182"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="185"/>
         <source>The WEMU core executable was not found.</source>
         <translation>WEMU 코어 실행 파일을 찾을 수 없습니다.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="215"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="218"/>
         <source>Cannot create the session log directory.</source>
         <translation>세션 로그 폴더를 만들 수 없습니다.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="228"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="231"/>
         <source>Cannot open the game display channel: %1</source>
         <translation>게임 화면 채널을 열 수 없습니다: %1</translation>
     </message>
@@ -40,103 +40,103 @@
 <context>
     <name>GameSessionView</name>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="160"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="170"/>
         <source>GamePad connected · %1</source>
         <translation>GamePad 연결됨 · %1</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="160"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="170"/>
         <source>GamePad disconnected</source>
         <translation>GamePad 연결 끊김</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="194"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="204"/>
         <source>Starting %1</source>
         <translation>%1 시작 중</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="205"/>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="215"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Return to library</source>
         <translation>라이브러리로 돌아가기</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="236"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
         <source>Returning to library…</source>
         <translation>라이브러리로 돌아가는 중…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="236"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
         <source>Resuming…</source>
         <translation>다시 시작하는 중…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="236"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
         <source>Pausing…</source>
         <translation>일시 정지하는 중…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="236"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
         <source>Return to library?</source>
         <translation>라이브러리로 돌아갈까요?</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="236"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
         <source>Game paused</source>
         <translation>게임 일시 정지</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="243"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="253"/>
         <source>The game will stop. Unsaved progress will be lost.</source>
         <translation>게임이 종료됩니다. 저장하지 않은 진행 상황은 사라집니다.</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="243"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="253"/>
         <source>O, Escape or the controller&apos;s Guide button to resume.</source>
         <translation>다시 시작하려면 O, Esc 또는 컨트롤러의 가이드 버튼을 누르세요.</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Cancel</source>
         <translation>취소</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Stop and return to library</source>
         <translation>종료하고 라이브러리로 돌아가기</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Resume</source>
         <translation>다시 시작</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Show FPS: %1</source>
         <translation>FPS 표시: %1</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>On</source>
         <translation>켜짐</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Off</source>
         <translation>꺼짐</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="262"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="272"/>
         <source>Volume</source>
         <translation>음량</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="273"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="283"/>
         <source>Muted</source>
         <translation>음소거</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="282"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="292"/>
         <source>↑ / ↓ select     Enter or A accept     ← / → volume</source>
         <translation>↑ / ↓ 선택     Enter 또는 A 확인     ← / → 음량</translation>
     </message>
@@ -294,6 +294,36 @@
         <location filename="../qml/components/MenuSwitch.qml" line="10"/>
         <source>Off</source>
         <translation>꺼짐</translation>
+    </message>
+</context>
+<context>
+    <name>PlayerSeats</name>
+    <message>
+        <location filename="../src/input/PlayerSeats.cpp" line="110"/>
+        <location filename="../src/input/PlayerSeats.cpp" line="166"/>
+        <source>%1 joined as Player %2</source>
+        <translation>%1 님이 플레이어 %2(으)로 참가했습니다</translation>
+    </message>
+    <message>
+        <location filename="../src/input/PlayerSeats.cpp" line="130"/>
+        <location filename="../src/input/PlayerSeats.cpp" line="191"/>
+        <source>%1 is now Player %2</source>
+        <translation>%1 님이 이제 플레이어 %2입니다</translation>
+    </message>
+    <message>
+        <location filename="../src/input/PlayerSeats.cpp" line="130"/>
+        <source>%1 left Player %2</source>
+        <translation>%1 님이 플레이어 %2 자리를 떠났습니다</translation>
+    </message>
+    <message>
+        <location filename="../src/input/PlayerSeats.cpp" line="144"/>
+        <source>Player %1 disconnected</source>
+        <translation>플레이어 %1 연결 끊김</translation>
+    </message>
+    <message>
+        <location filename="../src/input/PlayerSeats.cpp" line="224"/>
+        <source>Keyboard</source>
+        <translation>키보드</translation>
     </message>
 </context>
 <context>
@@ -878,29 +908,179 @@
         <translation>화면</translation>
     </message>
     <message>
-        <location filename="../qml/pages/SettingsPage.qml" line="92"/>
+        <location filename="../qml/pages/SettingsPage.qml" line="11"/>
+        <source>Players</source>
+        <translation>플레이어</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/SettingsPage.qml" line="93"/>
         <source>← Library</source>
         <translation>← 라이브러리</translation>
     </message>
     <message>
-        <location filename="../qml/pages/SettingsPage.qml" line="178"/>
+        <location filename="../qml/pages/SettingsPage.qml" line="179"/>
         <source>Hold B to exit test mode</source>
         <translation>테스트를 끝내려면 B를 길게 누르세요</translation>
     </message>
     <message>
-        <location filename="../qml/pages/SettingsPage.qml" line="179"/>
+        <location filename="../qml/pages/SettingsPage.qml" line="180"/>
+        <source>← → move player · A drop · B cancel</source>
+        <translation>← → 플레이어 이동 · A 놓기 · B 취소</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/SettingsPage.qml" line="181"/>
         <source>Waiting for a button</source>
         <translation>버튼 입력 대기 중</translation>
     </message>
     <message>
-        <location filename="../qml/pages/SettingsPage.qml" line="180"/>
+        <location filename="../qml/pages/SettingsPage.qml" line="182"/>
         <source>Down open · LB / RB tabs · B library</source>
         <translation>아래 열기 · LB / RB 탭 · B 라이브러리</translation>
     </message>
     <message>
-        <location filename="../qml/pages/SettingsPage.qml" line="181"/>
+        <location filename="../qml/pages/SettingsPage.qml" line="183"/>
         <source>A select · LB / RB tabs · B back</source>
         <translation>A 선택 · LB / RB 탭 · B 뒤로</translation>
+    </message>
+</context>
+<context>
+    <name>SettingsPlayersTab</name>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="296"/>
+        <source>PLAYER 1 · GAMEPAD</source>
+        <translation>플레이어 1 · GAMEPAD</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="296"/>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="384"/>
+        <source>PLAYER %1</source>
+        <translation>플레이어 %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="322"/>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="353"/>
+        <source>Keyboard</source>
+        <translation>키보드</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="333"/>
+        <source>Pro Controller</source>
+        <translation>Pro 컨트롤러</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="334"/>
+        <source>Mobile GamePad · screen and touch</source>
+        <translation>모바일 GamePad · 화면과 터치</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="335"/>
+        <source>GamePad buttons and sticks</source>
+        <translation>GamePad 버튼과 스틱</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="336"/>
+        <source>Plug in a controller or pair a phone</source>
+        <translation>컨트롤러를 연결하거나 휴대폰을 페어링하세요</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="407"/>
+        <source>Move here</source>
+        <translation>여기로 이동</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="407"/>
+        <source>Press A on a controller to join</source>
+        <translation>참가하려면 컨트롤러의 A를 누르세요</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="407"/>
+        <source>Open seat</source>
+        <translation>빈 자리</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="428"/>
+        <source>Leave</source>
+        <translation>나가기</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="543"/>
+        <source>Players</source>
+        <translation>플레이어</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="550"/>
+        <source>Player 1 holds the GamePad: the phone app, the keyboard and one controller share it. Players 2 to 5 are Pro Controllers in the game.</source>
+        <translation>플레이어 1은 GamePad를 사용합니다. 휴대폰 앱, 키보드, 컨트롤러 하나가 함께 사용합니다. 플레이어 2~5는 게임에서 Pro 컨트롤러로 인식됩니다.</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="560"/>
+        <source>Seat new controllers automatically</source>
+        <translation>새 컨트롤러 자동 배정</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="561"/>
+        <source>Off: a controller waits until you press A on it here.</source>
+        <translation>끄면 여기서 컨트롤러의 A를 누를 때까지 기다립니다.</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="584"/>
+        <source>Drop here</source>
+        <translation>여기에 놓기</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="584"/>
+        <source>Pick up a player</source>
+        <translation>플레이어 잡기</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="588"/>
+        <source>Move</source>
+        <translation>이동</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="588"/>
+        <source>Seats</source>
+        <translation>자리</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="590"/>
+        <source>Cancel</source>
+        <translation>취소</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="590"/>
+        <source>Leave seat</source>
+        <translation>자리 비우기</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="597"/>
+        <source>Devices</source>
+        <translation>장치</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="617"/>
+        <source>No controller connected. Plug one in: it takes the next open seat.</source>
+        <translation>연결된 컨트롤러가 없습니다. 연결하면 다음 빈 자리에 배정됩니다.</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="685"/>
+        <source>Mobile GamePad · always player 1</source>
+        <translation>모바일 GamePad · 항상 플레이어 1</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="686"/>
+        <source>Always player 1</source>
+        <translation>항상 플레이어 1</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="687"/>
+        <source>Player %1</source>
+        <translation>플레이어 %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="688"/>
+        <source>Not playing · menus only</source>
+        <translation>게임 참여 안 함 · 메뉴 전용</translation>
     </message>
 </context>
 </TS>

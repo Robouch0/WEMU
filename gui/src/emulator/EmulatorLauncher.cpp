@@ -158,6 +158,9 @@ void EmulatorLauncher::launch(const QString &rpxPath, const QString &title, cons
     m_rpxPath = rpxPath;
     m_showFps = false;
     m_suppressedControllerButtons = m_controllerButtons;
+    for (std::size_t channel = 0; channel < m_players.size(); ++channel)
+        m_suppressedPlayerButtons[channel] = m_players[channel].buttons;
+    m_sentPlayers = {};
     if (!QFileInfo(rpxPath).isFile() || !QDir(contentPath).exists()) {
         setError(tr("Game files are missing. Choose the games folder again."));
         return;
@@ -348,6 +351,8 @@ void EmulatorLauncher::readChannel()
                     sendCommand(5, 1);
                 m_gamepadDirty = true;
                 sendGamepad();
+                m_sentPlayers = {};
+                sendPlayers();
                 emit sessionChanged();
             } else if (type == quint32(WemuSession::Type::Frame) && m_connected) {
                 quint64 sequence{}, presents{}, movies{};
@@ -386,6 +391,7 @@ void EmulatorLauncher::readChannel()
                     throw std::runtime_error("Invalid pause acknowledgement");
                 m_paused = paused;
                 m_pausePending = false;
+                sendPlayers();
                 if (!paused)
                     m_presentFps = m_movieFps = -1;
                 emit statisticsChanged();
@@ -411,8 +417,11 @@ void EmulatorLauncher::togglePause()
     }
     m_suppressedKeys.unite(m_heldKeys);
     m_suppressedControllerButtons |= m_controllerButtons;
+    for (std::size_t channel = 0; channel < m_players.size(); ++channel)
+        m_suppressedPlayerButtons[channel] |= m_players[channel].buttons;
     m_pausePending = true;
     sendButtons();
+    sendPlayers();
     sendCommand(1);
     emit sessionChanged();
 }
@@ -423,6 +432,8 @@ void EmulatorLauncher::resume()
         return;
     m_suppressedKeys.unite(m_heldKeys);
     m_suppressedControllerButtons |= m_controllerButtons;
+    for (std::size_t channel = 0; channel < m_players.size(); ++channel)
+        m_suppressedPlayerButtons[channel] |= m_players[channel].buttons;
     m_pausePending = true;
     sendCommand(2);
     emit sessionChanged();
@@ -471,6 +482,42 @@ void EmulatorLauncher::setControllerInput(quint32 buttons, const std::array<floa
         m_controllerButtons = buttons;
         sendButtons();
     }
+}
+
+void EmulatorLauncher::setPlayerControllers(const PlayerControllers &controllers)
+{
+    for (std::size_t channel = 0; channel < controllers.size(); ++channel) {
+        auto &suppressed = m_suppressedPlayerButtons[channel];
+        if (m_paused || m_pausePending)
+            suppressed |= controllers[channel].buttons;
+        suppressed &= controllers[channel].buttons;
+    }
+    m_players = controllers;
+    sendPlayers();
+}
+
+void EmulatorLauncher::sendPlayers()
+{
+    if (!m_socket || !m_connected)
+        return;
+    auto players = m_players;
+    for (std::size_t channel = 0; channel < players.size(); ++channel) {
+        auto &player = players[channel];
+        if (m_paused || m_pausePending || m_stopping)
+            player = {.connected = player.connected};
+        else
+            player.buttons &= ~m_suppressedPlayerButtons[channel];
+    }
+    if (players == m_sentPlayers)
+        return;
+    m_sentPlayers = players;
+    QByteArray body;
+    QDataStream stream(&body, QIODevice::WriteOnly);
+    WemuSession::configure(stream);
+    stream << quint32(WemuSession::Type::Controllers);
+    WemuSession::writeControllers(stream, players);
+    m_socket->write(WemuSession::packet(body));
+    m_socket->flush();
 }
 
 void EmulatorLauncher::setScriptedInput(quint32 buttons, const Core::Gfx::GamepadState &state)
