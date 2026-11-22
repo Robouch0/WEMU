@@ -3407,7 +3407,7 @@ namespace Core::Gfx {
         const bool rawTarget = (m_color.format & 0x3F) == 0x22 && (m_color.format & 0x100) && m_mem && m_color.imagePtr;
         // Cube faces and array layers are separate slices of the bound view.
         const auto rawSurface = rawTarget ? attachmentSurface(m_color) : Surface{};
-        const std::uint32_t mode = cmd.gpr[0];
+        std::uint32_t mode = cmd.gpr[0];
         const std::uint32_t count = std::min<std::uint32_t>(cmd.gpr[1], 0x10000);
         const Attrib &ab = m_attribs[0];
         if (m_fetchLayout.empty() && (!ab.addr || ab.stride < 8)) {
@@ -3463,6 +3463,14 @@ namespace Core::Gfx {
                 else
                     idx.push_back(std::uint32_t(p[0]) << 8 | p[1]);
                 idx.back() += cmd.gpr[4]; // base vertex
+            }
+            // GX2 restarts strips and fans at the all-ones index of the index size. Assembled
+            // through it instead, every piece of a strip gained triangles to a vertex far past
+            // the mesh. Split draws continue as triangle lists.
+            const std::uint32_t restart = (indexBytes == 4 ? ~0u : 0xFFFFu) + cmd.gpr[4];
+            if (triangleCount(mode, 3) && mode != 4 && std::ranges::find(idx, restart) != idx.end()) {
+                idx = restartTriangleList(mode, idx, restart);
+                mode = 4;
             }
         } else {
             for (std::uint32_t i = 0; i < count; i++)

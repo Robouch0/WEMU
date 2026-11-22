@@ -7,6 +7,7 @@
 #include "gfx/Gx2CommandStream.hpp"
 #include "gfx/Gx2Replayer.hpp"
 #include "gfx/LatteSurfaceLayout.hpp"
+#include "gfx/PrimitiveAssembly.hpp"
 #include "gfx/SpirvCompiler.hpp"
 #include "gfx/SurfaceLayout.hpp"
 #include "gfx/TextureFormat.hpp"
@@ -1155,6 +1156,21 @@ TEST_F(Gx2CaptureTest, DefaultAllocatedTextureCopyRoundTrip)
     copySurface(TILED, DST);
     for (unsigned i = 0; i < 37 * 19; ++i)
         EXPECT_EQ(cpu->m_memory.read<std::uint32_t>(0x28030000 + i * 4), 0xABCD0000 + i);
+}
+
+TEST(PrimitiveAssemblyTest, RestartIndexSplitsStripsAndFansWithFreshWinding)
+{
+    using namespace Core::Gfx;
+    constexpr std::uint32_t R = 0xFFFF;
+    // Two strips: the second starts its winding over instead of continuing the first.
+    const std::vector<std::uint32_t> strip{0, 1, 2, 3, R, 4, 5, 6, R, 7, 8};
+    EXPECT_EQ(restartTriangleList(6, strip, R), (std::vector<std::uint32_t>{0, 1, 2, 2, 1, 3, 4, 5, 6}));
+    // Fans restart around a new center; an empty run (two restarts in a row) adds nothing.
+    const std::vector<std::uint32_t> fan{0, 1, 2, 3, R, R, 4, 5, 6};
+    EXPECT_EQ(restartTriangleList(5, fan, R), (std::vector<std::uint32_t>{0, 1, 2, 0, 2, 3, 4, 5, 6}));
+    // Without a restart index the list matches plain assembly.
+    const std::vector<std::uint32_t> plain{9, 8, 7, 6};
+    EXPECT_EQ(restartTriangleList(6, plain, R), (std::vector<std::uint32_t>{9, 8, 7, 7, 8, 6}));
 }
 
 TEST(SurfaceLayoutTest, ThinTileAddressesFitAllocatedPlanes)
