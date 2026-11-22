@@ -1188,6 +1188,100 @@ TEST_F(Gx2CaptureTest, TextureCopyMacroTileRoundTrip)
         EXPECT_EQ(cpu->m_memory.read<std::uint32_t>(0x28030000 + i * 4), 0xABCD0000 + i);
 }
 
+TEST_F(Gx2CaptureTest, TextureCopyMovesCompressedMipLevelsAndCubeFaces)
+{
+    // Upload path of block-compressed textures: a linear staging surface copied level by level
+    // (and face by face) into a tiled texture, then read back the same way.
+    constexpr std::uint32_t STAGING = 0x28001000, TEXTURE = 0x28002000, BACK = 0x28003000;
+    const auto layout = [&](std::uint32_t header, std::uint32_t dim, std::uint32_t tile, std::uint32_t image, std::uint32_t mips) {
+        surface(header, 0, 0, 64, 64, 0, tile);
+        cpu->m_memory.write<std::uint32_t>(header, dim);
+        cpu->m_memory.write<std::uint32_t>(header + 0xC, dim == 3 ? 6 : 1);
+        cpu->m_memory.write<std::uint32_t>(header + 0x10, 3);
+        cpu->m_memory.write<std::uint32_t>(header + 0x14, 0x33); // BC3: 16-byte blocks
+        cpu->m_gpr[3] = header;
+        call("GX2CalcSurfaceSizeAndAlignment");
+        cpu->m_memory.write<std::uint32_t>(header + 0x24, image);
+        cpu->m_memory.write<std::uint32_t>(header + 0x2C, mips);
+    };
+    const auto copy = [&](std::uint32_t source, std::uint32_t level, std::uint32_t slice, std::uint32_t dest, std::uint32_t destSlice) {
+        cpu->m_gpr[3] = source;
+        cpu->m_gpr[4] = cpu->m_gpr[7] = level;
+        cpu->m_gpr[5] = slice;
+        cpu->m_gpr[6] = dest;
+        cpu->m_gpr[8] = destSlice;
+        call("GX2CopySurface");
+    };
+    layout(STAGING, 1, 16, 0x28100000, 0x28110000);
+    layout(TEXTURE, 3, 4, 0x28200000, 0x28300000);
+    layout(BACK, 1, 16, 0x28400000, 0x28410000);
+    ASSERT_EQ(cpu->m_memory.read<std::uint32_t>(TEXTURE + 0x30), 4u);
+    ASSERT_GT(cpu->m_memory.read<std::uint32_t>(TEXTURE + 0x28), 0u);
+    // Level 1 is 8x8 blocks, level 2 4x4, stored back to back in the linear mip chain.
+    const auto word = [](std::uint32_t level, std::uint32_t face, std::uint32_t i) { return (level << 24) | (face << 16) | i; };
+    const std::array<std::uint32_t, 3> mipOffset{0, 0, 8 * 8 * 16};
+    for (std::uint32_t face = 0; face < 6; ++face)
+        for (std::uint32_t level = 0; level < 3; ++level) {
+            const std::uint32_t blocks = 16 >> level, words = blocks * blocks * 4;
+            const std::uint32_t base = level ? 0x28110000 + mipOffset[level] : 0x28100000;
+            for (std::uint32_t i = 0; i < words; ++i)
+                cpu->m_memory.write<std::uint32_t>(base + i * 4, word(level, face, i));
+            copy(STAGING, level, 0, TEXTURE, face);
+        }
+    for (std::uint32_t face = 0; face < 6; ++face)
+        for (std::uint32_t level = 0; level < 3; ++level) {
+            copy(TEXTURE, level, face, BACK, 0);
+            const std::uint32_t blocks = 16 >> level, words = blocks * blocks * 4;
+            const std::uint32_t base = level ? 0x28410000 + mipOffset[level] : 0x28400000;
+            for (std::uint32_t i = 0; i < words; ++i)
+                ASSERT_EQ(cpu->m_memory.read<std::uint32_t>(base + i * 4), word(level, face, i)) << "level " << level << " face " << face;
+        }
+}
+
+TEST_F(Gx2CaptureTest, SurfaceQueriesDescribeLevelsSwizzleAndFormats)
+{
+    constexpr std::uint32_t S = 0x28001000;
+    surface(S, 0, 0, 64, 64, 0, 0);
+    cpu->m_memory.write<std::uint32_t>(S + 0x10, 3);
+    cpu->m_memory.write<std::uint32_t>(S + 0x14, 0x31); // BC1: 8-byte blocks
+    cpu->m_gpr[3] = S;
+    call("GX2CalcSurfaceSizeAndAlignment");
+    const auto query = [&](const char *name, std::uint32_t argument) {
+        cpu->m_gpr[3] = S;
+        cpu->m_gpr[4] = argument;
+        call(name);
+        return std::uint32_t(cpu->m_gpr[3]);
+    };
+    EXPECT_EQ(query("GX2GetSurfaceMipPitch", 0), cpu->m_memory.read<std::uint32_t>(S + 0x3C));
+    EXPECT_EQ(query("GX2GetSurfaceMipSliceSize", 0), cpu->m_memory.read<std::uint32_t>(S + 0x20));
+    for (std::uint32_t level = 1; level < 3; ++level) {
+        const auto layout = Core::Gfx::latteSurfaceLayout(64, 64, 1, 0x31, 1, cpu->m_memory.read<std::uint32_t>(S + 0x30), level);
+        ASSERT_TRUE(layout);
+        EXPECT_EQ(query("GX2GetSurfaceMipPitch", level), layout->pitch);
+        EXPECT_EQ(query("GX2GetSurfaceMipSliceSize", level), layout->imageSize);
+    }
+    EXPECT_EQ(query("GX2GetSurfaceMipPitch", 3), 0u); // Past the last level.
+
+    cpu->m_memory.write<std::uint32_t>(S + 0x30, 4);
+    cpu->m_memory.write<std::uint32_t>(S + 0x34, 0x20000); // Macro tiled down to level 2.
+    query("GX2SetSurfaceSwizzle", 5);
+    EXPECT_EQ(cpu->m_memory.read<std::uint32_t>(S + 0x34), 0x20500u);
+    EXPECT_EQ(query("GX2GetSurfaceSwizzle", 0), 5u);
+    EXPECT_EQ(query("GX2GetSurfaceSwizzleOffset", 1), 0x500u);
+    EXPECT_EQ(query("GX2GetSurfaceSwizzleOffset", 2), 0u);
+
+    const auto format = [&](const char *name, std::uint32_t value) {
+        cpu->m_gpr[3] = value;
+        call(name);
+        return std::uint32_t(cpu->m_gpr[3]);
+    };
+    EXPECT_EQ(format("GX2SurfaceIsCompressed", 0x433), 1u);
+    EXPECT_EQ(format("GX2SurfaceIsCompressed", 0x1A), 0u);
+    EXPECT_EQ(format("GX2GetSurfaceFormatBits", 0x31), 4u);
+    EXPECT_EQ(format("GX2GetSurfaceFormatBits", 0x33), 8u);
+    EXPECT_EQ(format("GX2GetSurfaceFormatBits", 0x1A), 32u);
+}
+
 TEST_F(Gx2CaptureTest, TextureCopyRejectsShortAllocationBeforeWriting)
 {
     constexpr std::uint32_t SRC = 0x28001000, DST = 0x28002000;

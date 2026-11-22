@@ -1061,65 +1061,143 @@ namespace {
         cpu.m_gpr[3] = (resources >> (Stack ? 8 : 0)) & 0xFF;
     }
 
+    // One mip level of a GX2Surface, in elements (4x4 blocks for BC formats). Level 0 uses the
+    // surface fields; smaller levels follow the layout GX2CalcSurfaceSizeAndAlignment computed,
+    // which the replayer reads them back with. `offset` is relative to the image (level 0) or
+    // mip chain pointer, and `sliceSize` the bytes of one array slice or cube face.
+    struct SurfaceLevel {
+            std::uint32_t offset, sliceSize, slices, width, height, pitch, tileMode;
+    };
+
+    std::optional<SurfaceLevel> surfaceLevel(Core::Interpreter &cpu, std::uint32_t surface, std::uint32_t level)
+    {
+        const auto read = [&](std::uint32_t offset) { return cpu.m_memory.read<std::uint32_t>(surface + offset); };
+        const std::uint32_t dim = read(0), width = read(SURF_WIDTH), height = read(SURF_HEIGHT), format = read(SURF_FORMAT);
+        const std::uint32_t depth = std::max(1u, read(SURF_DEPTH));
+        if (read(0x18) || (dim != 1 && dim != 3 && dim != 5) || level >= std::max(1u, read(0x10)) || level > 13 || !width || !height ||
+            width > 8192 || height > 8192)
+            return {};
+        SurfaceLevel result{0, read(SURF_IMAGE_SIZE), dim == 1 ? 1 : depth, 0, 0, read(SURF_PITCH), read(0x30)};
+        if (level) {
+            const auto layout = Core::Gfx::latteSurfaceLayout(width, height, depth, format, dim, result.tileMode, level);
+            const std::uint64_t offset = level == 1 ? 0 : read(0x40 + (level - 1) * 4);
+            if (!layout || offset + layout->imageSize > read(SURF_MIPMAP_SIZE))
+                return {};
+            result.offset = std::uint32_t(offset);
+            result.sliceSize = layout->imageSize;
+            result.pitch = layout->pitch;
+            result.tileMode = layout->tileMode;
+            result.slices = dim == 1 ? 1 : layout->depth; // Cube mips can pad storage to more than six slices.
+        }
+        if (result.sliceSize % result.slices)
+            return {};
+        result.sliceSize /= result.slices;
+        result.width = std::max(1u, width >> level);
+        result.height = std::max(1u, height >> level);
+        if (isBlockCompressed(format)) {
+            result.width = (result.width + 3) / 4;
+            result.height = (result.height + 3) / 4;
+        }
+        return result;
+    }
+
+    // GX2GetSurfaceMipPitch(surface, level): pitch in elements.
+    void gx2_GetSurfaceMipPitch(Core::Interpreter &cpu)
+    {
+        const auto level = surfaceLevel(cpu, cpu.m_gpr[3], cpu.m_gpr[4]);
+        cpu.m_gpr[3] = level ? level->pitch : 0;
+    }
+
+    // GX2GetSurfaceMipSliceSize(surface, level): bytes of one slice of the level.
+    void gx2_GetSurfaceMipSliceSize(Core::Interpreter &cpu)
+    {
+        const auto level = surfaceLevel(cpu, cpu.m_gpr[3], cpu.m_gpr[4]);
+        cpu.m_gpr[3] = level ? level->sliceSize : 0;
+    }
+
+    // The pipe and bank swizzle live in bits 8-15 of GX2Surface::swizzle; bits 16-23 hold the
+    // first level that is no longer macro tiled, where the swizzle stops applying.
+    void gx2_SetSurfaceSwizzle(Core::Interpreter &cpu)
+    {
+        const auto address = cpu.m_gpr[3] + 0x34;
+        cpu.m_memory.write<std::uint32_t>(address, (cpu.m_memory.read<std::uint32_t>(address) & 0xFFFF00FFu) | ((cpu.m_gpr[4] & 0xFF) << 8));
+    }
+
+    void gx2_GetSurfaceSwizzle(Core::Interpreter &cpu) { cpu.m_gpr[3] = (cpu.m_memory.read<std::uint32_t>(cpu.m_gpr[3] + 0x34) >> 8) & 0xFF; }
+
+    void gx2_GetSurfaceSwizzleOffset(Core::Interpreter &cpu)
+    {
+        const std::uint32_t surface = cpu.m_gpr[3], level = cpu.m_gpr[4];
+        const auto tileMode = cpu.m_memory.read<std::uint32_t>(surface + 0x30), swizzle = cpu.m_memory.read<std::uint32_t>(surface + 0x34);
+        const bool macro = tileMode >= 4 && tileMode != 16;
+        cpu.m_gpr[3] = macro && level < ((swizzle >> 16) & 0xFF) ? swizzle & 0xFF00 : 0;
+    }
+
+    // One mip level and slice of a surface in guest memory, ready to address element by element.
+    struct SurfacePlane {
+            std::uint32_t address, size, width, height, pitch, tileMode, swizzle;
+    };
+
+    std::optional<SurfacePlane> surfacePlane(Core::Interpreter &cpu, std::uint32_t surface, std::uint32_t level, std::uint32_t slice)
+    {
+        const auto layout = surfaceLevel(cpu, surface, level);
+        if (!layout || (layout->tileMode > 2 && layout->tileMode != 4 && layout->tileMode != 16) || slice >= layout->slices)
+            return {};
+        const std::uint64_t base = cpu.m_memory.read<std::uint32_t>(surface + (level ? 0x2C : 0x24));
+        const std::uint64_t address = base + layout->offset + std::uint64_t(layout->sliceSize) * slice;
+        SurfacePlane plane{std::uint32_t(address), layout->sliceSize, layout->width, layout->height, layout->pitch, layout->tileMode,
+                           cpu.m_memory.read<std::uint32_t>(surface + 0x34)};
+        if (!base || !plane.size || plane.pitch < plane.width || address + plane.size > 0x100000000ull || !cpu.m_memory.hostPtr(plane.address) ||
+            !cpu.m_memory.hostPtr(plane.address + plane.size - 1))
+            return {};
+        return plane;
+    }
+
+    // GX2CopySurface(src, srcLevel, srcSlice, dst, dstLevel, dstSlice): titles upload textures
+    // through it level by level and face by face, often block compressed.
     void gx2_CopySurface(Core::Interpreter &cpu)
     {
         const auto read = [&](std::uint32_t surface, std::uint32_t offset) { return cpu.m_memory.read<std::uint32_t>(surface + offset); };
         const std::uint32_t src = cpu.m_gpr[3], dst = cpu.m_gpr[6];
         const std::uint32_t srcFormat = read(src, SURF_FORMAT), dstFormat = read(dst, SURF_FORMAT);
-        const std::uint32_t srcTile = read(src, 0x30), dstTile = read(dst, 0x30);
-        const std::uint32_t width = std::min(read(src, SURF_WIDTH), read(dst, SURF_WIDTH));
-        const std::uint32_t height = std::min(read(src, SURF_HEIGHT), read(dst, SURF_HEIGHT));
-        const auto supportedTile = [](std::uint32_t tile) { return tile <= 2 || tile == 4 || tile == 16; };
         static const bool trace = std::getenv("WEMU_GX2_COPY_TRACE") != nullptr;
         if (trace)
-            Utils::Log::error("[GX2COPY] {}x{} f{:X}/f{:X} t{}/t{} pitch={}/{} image={:08X}/{:08X} level={}/{} slice={}/{}", width, height, srcFormat,
-                              dstFormat, srcTile, dstTile, read(src, SURF_PITCH), read(dst, SURF_PITCH), read(src, 0x24), read(dst, 0x24),
-                              cpu.m_gpr[4], cpu.m_gpr[7], cpu.m_gpr[5], cpu.m_gpr[8]);
-        // Initial transfer coverage: matching uncompressed base-level 2D images.
-        // Keep unsupported subresource/AA transfers visible instead of reading the wrong layout.
-        if (!width || !height || width > 8192 || height > 8192 || srcFormat != dstFormat || isBlockCompressed(srcFormat) || !supportedTile(srcTile) ||
-            !supportedTile(dstTile) || cpu.m_gpr[4] || cpu.m_gpr[5] || cpu.m_gpr[7] || cpu.m_gpr[8] || read(src, 0x18) || read(dst, 0x18)) {
+            Utils::Log::error("[GX2COPY] {}x{} f{:X}/f{:X} t{}/t{} pitch={}/{} image={:08X}/{:08X} level={}/{} slice={}/{}", read(src, SURF_WIDTH),
+                              read(src, SURF_HEIGHT), srcFormat, dstFormat, read(src, 0x30), read(dst, 0x30), read(src, SURF_PITCH),
+                              read(dst, SURF_PITCH), read(src, 0x24), read(dst, 0x24), cpu.m_gpr[4], cpu.m_gpr[7], cpu.m_gpr[5], cpu.m_gpr[8]);
+        cpu.m_gpr[3] = 0;
+        // Copies move raw elements, so both sides only need the same element size and encoding.
+        const std::uint32_t bytes = bytesPerElement(srcFormat);
+        const auto from = surfacePlane(cpu, src, cpu.m_gpr[4], cpu.m_gpr[5]), to = surfacePlane(cpu, dst, cpu.m_gpr[7], cpu.m_gpr[8]);
+        if (!from || !to || !bytes || bytes != bytesPerElement(dstFormat) || isBlockCompressed(srcFormat) != isBlockCompressed(dstFormat)) {
             static unsigned warnings = 0;
             if (warnings++ < 8)
-                Utils::Log::error("[GX2COPY] unsupported transfer {}x{} f{:X}/f{:X} t{}/t{}", width, height, srcFormat, dstFormat, srcTile, dstTile);
-            cpu.m_gpr[3] = 0;
+                Utils::Log::error("[GX2COPY] unsupported transfer {}x{} f{:X}/f{:X} t{}/t{} level={}/{} slice={}/{}", read(src, SURF_WIDTH),
+                                  read(src, SURF_HEIGHT), srcFormat, dstFormat, read(src, 0x30), read(dst, 0x30), cpu.m_gpr[4], cpu.m_gpr[7],
+                                  cpu.m_gpr[5], cpu.m_gpr[8]);
             return;
         }
-        const std::uint32_t bytes = bytesPerElement(srcFormat);
-        const std::uint32_t srcPitch = read(src, SURF_PITCH), dstPitch = read(dst, SURF_PITCH);
-        const std::uint32_t srcSwizzle = read(src, 0x34), dstSwizzle = read(dst, 0x34);
-        const std::uint32_t srcImage = read(src, 0x24), dstImage = read(dst, 0x24);
-        const std::uint32_t srcSize = read(src, SURF_IMAGE_SIZE), dstSize = read(dst, SURF_IMAGE_SIZE);
-        const auto offset = [&](std::uint32_t x, std::uint32_t y, bool source) {
-            return Core::Gfx::tiledElementOffset(x, y, source ? srcPitch : dstPitch, bytes * 8, source ? srcTile : dstTile,
-                                                 source ? srcSwizzle : dstSwizzle);
+        const std::uint32_t width = std::min(from->width, to->width), height = std::min(from->height, to->height);
+        const auto offset = [&](const SurfacePlane &plane, std::uint32_t x, std::uint32_t y) {
+            return Core::Gfx::tiledElementOffset(x, y, plane.pitch, bytes * 8, plane.tileMode, plane.swizzle);
         };
-        auto *source = cpu.m_memory.hostPtr(srcImage);
-        auto *dest = cpu.m_memory.hostPtr(dstImage);
-        if (!source || !dest || !srcSize || !dstSize || srcPitch < width || dstPitch < width || std::uint64_t(srcImage) + srcSize > 0x100000000ull ||
-            std::uint64_t(dstImage) + dstSize > 0x100000000ull || !cpu.m_memory.hostPtr(srcImage + srcSize - 1) ||
-            !cpu.m_memory.hostPtr(dstImage + dstSize - 1)) {
-            Utils::Log::error("[GX2COPY] invalid image range");
-            cpu.m_gpr[3] = 0;
-            return;
-        }
-        // Validate the complete transfer before writing; stage pixels so overlapping images work.
-        std::vector<std::uint8_t> pixels(std::size_t(width) * height * bytes);
+        const auto *source = cpu.m_memory.hostPtr(from->address);
+        auto *dest = cpu.m_memory.hostPtr(to->address);
+        // Validate the complete transfer before writing; stage elements so overlapping images work.
+        std::vector<std::uint8_t> elements(std::size_t(width) * height * bytes);
         for (std::uint32_t y = 0; y < height; y++) {
             for (std::uint32_t x = 0; x < width; x++) {
-                const std::uint32_t from = offset(x, y, true), to = offset(x, y, false);
-                if (std::uint64_t(from) + bytes > srcSize || std::uint64_t(to) + bytes > dstSize) {
+                const std::uint32_t in = offset(*from, x, y), out = offset(*to, x, y);
+                if (std::uint64_t(in) + bytes > from->size || std::uint64_t(out) + bytes > to->size) {
                     Utils::Log::error("[GX2COPY] layout exceeds image allocation at {},{}", x, y);
-                    cpu.m_gpr[3] = 0;
                     return;
                 }
-                std::memcpy(pixels.data() + (std::size_t(y) * width + x) * bytes, source + from, bytes);
+                std::memcpy(elements.data() + (std::size_t(y) * width + x) * bytes, source + in, bytes);
             }
         }
         for (std::uint32_t y = 0; y < height; y++)
             for (std::uint32_t x = 0; x < width; x++)
-                std::memcpy(dest + offset(x, y, false), pixels.data() + (std::size_t(y) * width + x) * bytes, bytes);
-        cpu.m_gpr[3] = 0;
+                std::memcpy(dest + offset(*to, x, y), elements.data() + (std::size_t(y) * width + x) * bytes, bytes);
     }
 
     void gx2_CalcTVSize(Core::Interpreter &cpu)
@@ -1552,7 +1630,6 @@ namespace {
             "GX2SetShaderModeEx",
             "GX2SetStencilMask",
             "GX2SetStencilMaskReg",
-            "GX2SetSurfaceSwizzle",
             "GX2SetTargetChannelMasksReg",
             "GX2SetTessellation",
             "GX2SetTVBuffer",
@@ -1852,6 +1929,16 @@ void RegisterGx2Functions()
     Core::syscallHandler.registerSyscall("GX2CalcDRCSize", gx2_CalcDRCSize);
     Core::syscallHandler.registerSyscall("GX2CalcSurfaceSizeAndAlignment", gx2_CalcSurfaceSizeAndAlignment);
     Core::syscallHandler.registerSyscall("GX2CopySurface", gx2_CopySurface);
+    Core::syscallHandler.registerSyscall("GX2GetSurfaceMipPitch", gx2_GetSurfaceMipPitch);
+    Core::syscallHandler.registerSyscall("GX2GetSurfaceMipSliceSize", gx2_GetSurfaceMipSliceSize);
+    Core::syscallHandler.registerSyscall("GX2SetSurfaceSwizzle", gx2_SetSurfaceSwizzle);
+    Core::syscallHandler.registerSyscall("GX2GetSurfaceSwizzle", gx2_GetSurfaceSwizzle);
+    Core::syscallHandler.registerSyscall("GX2GetSurfaceSwizzleOffset", gx2_GetSurfaceSwizzleOffset);
+    Core::syscallHandler.registerSyscall("GX2SurfaceIsCompressed", [](Core::Interpreter &cpu) { cpu.m_gpr[3] = isBlockCompressed(cpu.m_gpr[3]); });
+    // Bits per texel: a BC block's bits spread over its 16 texels.
+    Core::syscallHandler.registerSyscall("GX2GetSurfaceFormatBits", [](Core::Interpreter &cpu) {
+        cpu.m_gpr[3] = bytesPerElement(cpu.m_gpr[3]) * 8 / (isBlockCompressed(cpu.m_gpr[3]) ? 16 : 1);
+    });
     Core::syscallHandler.registerSyscall("GX2CalcFetchShaderSizeEx", gx2_CalcFetchShaderSizeEx);
     Core::syscallHandler.registerSyscall("GX2InitFetchShaderEx", gx2_InitFetchShaderEx);
     Core::syscallHandler.registerSyscall("GX2CalcColorBufferAuxInfo", gx2_CalcAuxInfoNone);
