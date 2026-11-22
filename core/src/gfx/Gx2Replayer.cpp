@@ -4419,12 +4419,16 @@ namespace Core::Gfx {
         // modified by this draw remains on the reference path.
         // GX2 bindings persist across draws, so only resources this vertex program samples can
         // alias the target. Programs that cannot be lowered keep the conservative all-slot check.
+        // A program that cannot be lowered still names its TEX resources in its control flow;
+        // only a malformed one or one with subroutines keeps the conservative all-slot check.
         const auto vertexProgram = m_rasterBackend && !vsProgram().empty() ? vertexShader() : nullptr;
+        const auto scannedResources =
+                vertexProgram && !*vertexProgram ? Latte::sampledTextureResources(vsProgram()) : std::optional<std::vector<unsigned>>{};
         const auto vertexSamples = [&](const Surface &surface) {
             const auto resource = static_cast<unsigned>(&surface - m_vertexTextures.data());
-            return !vertexProgram || !*vertexProgram ||
-                   std::any_of(vertexProgram->textures.begin(), vertexProgram->textures.end(),
-                               [&](const auto &binding) { return binding.resource == resource; });
+            if (vertexProgram && *vertexProgram)
+                return std::ranges::any_of(vertexProgram->textures, [&](const auto &binding) { return binding.resource == resource; });
+            return !scannedResources || std::ranges::find(*scannedResources, resource) != scannedResources->end();
         };
         // Array slices can alias a target without matching its base-view key: compare storage.
         const auto vertexFeedback = [&](const Surface &surface) {
@@ -4467,9 +4471,17 @@ namespace Core::Gfx {
             if (m_stencilTest)
                 Utils::Log::error("[NATIVE_STENCIL] known={} control={:08X} identity={}", m_stencilControl.has_value(), m_stencilControl.value_or(0),
                                   stencilIdentity);
-            Utils::Log::error("[NATIVE_GATE] split_bias={} stencil={} multi={} inputs={} dim={} mip={} slice={} pitch={} vertex_feedback={}",
+            std::string feedback;
+            for (unsigned slot = 0; slot < m_vertexTextures.size(); ++slot)
+                if (vertexFeedback(m_vertexTextures[slot]))
+                    feedback += std::format(" t{}={:08X}:dim{}:{}x{}:fmt{:X}", slot, m_vertexTextures[slot].imagePtr, m_vertexTextures[slot].dimension,
+                                            m_vertexTextures[slot].width, m_vertexTextures[slot].height, m_vertexTextures[slot].format);
+            Utils::Log::error("[NATIVE_GATE] split_bias={} stencil={} multi={} inputs={} dim={} mip={} slice={} pitch={} vertex_program={} "
+                              "vertex_feedback={}",
                               splitBias, m_stencilTest, m_multiWriteEnable, m_pixelInputCount, m_color.dimension, m_color.firstMip,
-                              m_color.firstSlice, m_color.pitch, std::any_of(m_vertexTextures.begin(), m_vertexTextures.end(), vertexFeedback));
+                              m_color.firstSlice, m_color.pitch,
+                              !vertexProgram ? "none" : *vertexProgram ? "lowered" : "unlowered: " + vertexProgram->error,
+                              feedback.empty() ? "none" : feedback);
             if (m_depthTest && !drawDepth)
                 Utils::Log::error("[NATIVE_GATE_DEPTH] size={}x{} pitch={} bytes={} dim={} depth={} aa={} mip={} slice={} tile={} swizzle={:X}",
                                   m_depth.width, m_depth.height, m_depth.pitch, m_depth.imageSize, m_depth.dimension, m_depth.depth, m_depth.aa,

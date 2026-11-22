@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -188,6 +189,11 @@ namespace Core::Gfx::Latte {
     // Structural validity is not a guarantee of backend opcode or control-flow support.
     // No cache or execution state: callers own caching and capability validation.
     std::shared_ptr<const Program> decodeProgram(const std::vector<std::uint32_t> &words);
+
+    // Texture resources the program's TEX clauses sample, in first-use order, read from the
+    // control flow without lowering it. Uniform-buffer fetches are not textures. Nullopt when
+    // the program is malformed or calls a subroutine, whose clauses may lie past the end marker.
+    std::optional<std::vector<unsigned>> sampledTextureResources(std::span<const std::uint32_t> words);
 
     // Program words hashed as bytes, so caches keyed by programs hash once and compare once
     // without copying the program into a key.

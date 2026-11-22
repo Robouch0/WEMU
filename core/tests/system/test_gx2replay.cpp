@@ -81,6 +81,30 @@ TEST(TextureFormatTest, Rg16UnormUsesBothLittleEndianWordsWithoutByteQuantizatio
     EXPECT_EQ(decodeRg16Unorm(endpoints.data()), (std::array<float, 4>{0, 1, 0, 1}));
 }
 
+TEST(LatteProgramTest, SampledTextureResourcesComeFromTexClausesWithoutLowering)
+{
+    using namespace Core::Gfx::Latte;
+    // CF0 CALL_FS, CF1 TEX clause at word 8 with three slots, CF2 end of program.
+    std::vector<std::uint32_t> words(20);
+    words[1] = 0x13u << 23;
+    words[2] = 4; // clause address in 8-byte units
+    words[3] = (CF_TEX << 23) | (2u << 10);
+    words[5] = (CF_NOP << 23) | (1u << 21);
+    words[8] = 0x13u | (4u << 8); // SAMPLE_LZ, resource 4
+    words[12] = 0x00u | (130u << 8); // uniform block 2 fetch: not a texture
+    words[16] = 0x10u | (4u << 8); // resource 4 again
+    EXPECT_EQ(sampledTextureResources(words), (std::vector<unsigned>{4}));
+    words[16] = 0x10u | (1u << 8);
+    EXPECT_EQ(sampledTextureResources(words), (std::vector<unsigned>{4, 1}));
+    // A subroutine may hold clauses past the end marker, and a missing end marker is malformed.
+    auto call = words;
+    call[5] = (0x12u << 23) | (1u << 21);
+    EXPECT_FALSE(sampledTextureResources(call));
+    auto open = words;
+    open[5] = CF_NOP << 23;
+    EXPECT_FALSE(sampledTextureResources(std::span(open).first(6)));
+}
+
 TEST(LatteProgramTest, SharedDecoderPreservesGroupsLiteralsAndSourceModifiers)
 {
     const std::vector<std::uint32_t> words{2,
