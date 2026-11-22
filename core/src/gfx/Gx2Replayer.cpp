@@ -5432,11 +5432,54 @@ namespace Core::Gfx {
                 }
                 auto depthKey = makeSurfaceKey(surface);
                 depthKey.format = surface.format;
+                if (m_depthBackings.contains(depthKey) && surface.dimension == 5) {
+                    // A depth array rendered layer by layer (shadow cascades): every layer is its
+                    // own depth backing. Resident layers go to the backend as they are.
+                    std::vector<Surface> slices;
+                    std::vector<DepthBacking *> layers;
+                    for (unsigned layer = 0; layer < surface.sliceCount; ++layer)
+                        if (const auto slice = arraySlice(surface, layer))
+                            if (auto *backing = depthBacking(*slice, !residentTextures)) {
+                                slices.push_back(*slice);
+                                layers.push_back(backing);
+                            }
+                    if (!surface.sliceCount || layers.size() != surface.sliceCount) {
+                        supported = false;
+                        unsupportedReason = std::format("depth array view ptr={:08X} {}x{} slices={}+{} of {} fmt={:X}", surface.imagePtr, surface.width,
+                                                        surface.height, surface.firstSlice, surface.sliceCount, surface.depth, surface.format);
+                        break;
+                    }
+                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler],
+                                        [](unsigned, unsigned) { return std::array<float, 4>{}; }});
+                    auto &texture = textures.back();
+                    texture.layers = surface.sliceCount;
+                    texture.unorm8Map = texture.r32Map = surface.compMap;
+                    if (residentTextures && std::ranges::all_of(layers, [](const auto *layer) { return bool(layer->pending); })) {
+                        for (const auto *layer: layers)
+                            texture.renderedLayers.push_back(layer->pending);
+                        texture.renderedDepth = true;
+                        texture.unorm8Pitch = surface.pitch;
+                        continue;
+                    }
+                    auto &packed = ownedFloatTextures.emplace_back();
+                    packed.reserve(std::size_t(surface.width) * surface.height * surface.sliceCount);
+                    for (const auto &slice: slices) {
+                        const auto *layer = depthBacking(slice, true);
+                        for (unsigned y = 0; y < surface.height; ++y)
+                            packed.insert(packed.end(), layer->pixels.data() + std::size_t(y) * slice.pitch,
+                                          layer->pixels.data() + std::size_t(y) * slice.pitch + surface.width);
+                    }
+                    texture.r32 = packed;
+                    continue;
+                }
                 if (m_depthBackings.contains(depthKey)) {
                     auto *depthTexture = depthBacking(surface, !residentTextures);
                     if (!depthTexture) {
                         supported = false;
-                        unsupportedReason = "replayer#2";
+                        unsupportedReason = std::format("depth texture view ptr={:08X} {}x{} pitch={} dim={} depth={} mip={}/{} slice={}/{} fmt={:X} aa={}",
+                                                        surface.imagePtr, surface.width, surface.height, surface.pitch, surface.dimension,
+                                                        surface.depth, surface.firstMip, surface.mipCount, surface.firstSlice, surface.sliceCount,
+                                                        surface.format, surface.aa);
                         break;
                     }
                     textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
