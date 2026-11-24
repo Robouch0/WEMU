@@ -3376,6 +3376,9 @@ namespace Core::Gfx {
         if (selectedColor < 0 && writableColors != 1 && std::has_single_bit(writableColors) && !m_multiWriteEnable)
             selectedColor = int(std::countr_zero(writableColors));
         const auto colorExport = selectedColor < 0 ? 0u : unsigned(selectedColor);
+        const auto alphaTest = alphaTestState();
+        const unsigned alphaFunction = alphaTest.first;
+        const float alphaReference = alphaTest.second;
         if (selectedColor >= 0) {
             m_color = m_colorBuffers[colorExport];
             m_colorTarget = colorExport;
@@ -4305,8 +4308,10 @@ namespace Core::Gfx {
                 if (m_pixelPositionRegister < inputs.size())
                     inputs[m_pixelPositionRegister] = position;
                 const auto inputCount = m_pixelPositionRegister < 32 ? std::max(m_pixelInputCount, m_pixelPositionRegister + 1) : m_pixelInputCount;
-                const auto pixel = LatteVsInterp::runPixel(*pixelProgram, std::span(inputs).first(inputCount), m_psRegs, 64, pixelSample,
-                                                           pixelConstants, pixelGather, pixelFetch, colorExport);
+                auto pixel = LatteVsInterp::runPixel(*pixelProgram, std::span(inputs).first(inputCount), m_psRegs, 64, pixelSample,
+                                                     pixelConstants, pixelGather, pixelFetch, colorExport);
+                if (pixel.colorValid && !pixel.discarded && !depthCompare(pixel.exportAlpha, alphaReference, alphaFunction))
+                    pixel.discarded = true;
                 *output = pixel;
                 if (pixel.discarded)
                     return std::array<std::uint8_t, 4>{};
@@ -5977,6 +5982,7 @@ namespace Core::Gfx {
                     draw.vertexStage.viewport = {m_vp[0], m_vp[1], m_vp[2], m_vp[3], m_vpNear, m_vpFar};
                 }
                 draw.enabledColorTargets = writableColors;
+                std::tie(draw.alphaTest.function, draw.alphaTest.reference) = alphaTestState();
                 draw.cullFront = m_polygonControl & 1;
                 draw.cullBack = m_polygonControl & 2;
                 draw.frontFaceClockwise = m_polygonControl & 4;
@@ -6415,6 +6421,10 @@ namespace Core::Gfx {
         state.colorWriteEnable = m_colorWriteEnable;
         state.multiWriteEnable = m_multiWriteEnable;
         state.polygonControl = m_polygonControl;
+        state.alphaTest = m_alphaTest;
+        state.alphaToMask = m_alphaToMask;
+        state.alphaFunction = m_alphaFunction;
+        state.alphaReference = m_alphaReference;
         state.polygonOffset = m_polygonOffset;
         state.rasterizerEnabled = m_rasterizerEnabled;
         state.zClipEnabled = m_zClipEnabled;
@@ -6466,6 +6476,10 @@ namespace Core::Gfx {
         m_colorWriteEnable = state.colorWriteEnable;
         m_multiWriteEnable = state.multiWriteEnable;
         m_polygonControl = state.polygonControl;
+        m_alphaTest = state.alphaTest;
+        m_alphaToMask = state.alphaToMask;
+        m_alphaFunction = state.alphaFunction;
+        m_alphaReference = state.alphaReference;
         m_polygonOffset = state.polygonOffset;
         m_rasterizerEnabled = state.rasterizerEnabled;
         m_zClipEnabled = state.zClipEnabled;
@@ -6828,6 +6842,8 @@ namespace Core::Gfx {
                     case Gx2Cmd::SetVertexUniformReg:
                     case Gx2Cmd::SetPixelUniformReg:
                     case Gx2Cmd::SetPolygonControl:
+                    case Gx2Cmd::SetAlphaTest:
+                    case Gx2Cmd::SetAlphaToMask:
                     case Gx2Cmd::SetRasterizerClipControl:
                     case Gx2Cmd::SetPolygonOffset:
                     case Gx2Cmd::SetBlendControl:
@@ -6849,6 +6865,14 @@ namespace Core::Gfx {
                     break;
                 case Gx2Cmd::SetContextState:
                     setContextState(cmd.gpr[0]);
+                    break;
+                case Gx2Cmd::SetAlphaTest:
+                    m_alphaTest = cmd.gpr[0] != 0;
+                    m_alphaFunction = cmd.gpr[1] & 7;
+                    m_alphaReference = float(cmd.fpr[0]);
+                    break;
+                case Gx2Cmd::SetAlphaToMask:
+                    m_alphaToMask = cmd.gpr[0] != 0;
                     break;
                 case Gx2Cmd::SetPolygonControl:
                     m_polygonControl = cmd.gpr[0];

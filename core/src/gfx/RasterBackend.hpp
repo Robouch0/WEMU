@@ -189,6 +189,12 @@ namespace Core::Gfx {
                     bool enabled{};
                     float constant{}, slope{}, clamp{};
             } depthBias;
+            // Fixed-function alpha test on the exported color: fragments failing `alpha FUNCTION
+            // reference` are discarded (GX2 compare functions; 7 = always passes).
+            struct AlphaTest {
+                    unsigned function{7};
+                    float reference{};
+            } alphaTest;
     };
 
     // Owns all data/resources needed after renderDeferred returns. Materialization

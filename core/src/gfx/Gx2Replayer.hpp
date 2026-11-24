@@ -501,6 +501,15 @@ namespace Core::Gfx {
             bool m_colorWriteEnable{true};
             bool m_multiWriteEnable{};
             unsigned m_polygonControl{};
+            // Fixed-function alpha test (SX_ALPHA_TEST_CONTROL/SX_ALPHA_REF) and alpha to coverage.
+            bool m_alphaTest{}, m_alphaToMask{};
+            unsigned m_alphaFunction{7};
+            float m_alphaReference{};
+            // The effective test: alpha to coverage on single-sample targets keeps alpha >= 0.5.
+            [[nodiscard]] std::pair<unsigned, float> alphaTestState() const
+            {
+                return m_alphaTest ? std::pair{m_alphaFunction, m_alphaReference} : m_alphaToMask ? std::pair{6u, .5f} : std::pair{7u, 0.f};
+            }
             std::array<float, 5> m_polygonOffset{};
             bool m_rasterizerEnabled{true}, m_zClipEnabled{true}, m_halfZ{}; // GX2Init enables Z clipping
             // Vertex-shader uniform registers (GX2SetVertexUniformReg). MK8's UI places its unit
@@ -590,6 +599,9 @@ namespace Core::Gfx {
                     bool colorWriteEnable{};
                     bool multiWriteEnable{};
                     unsigned polygonControl{};
+                    bool alphaTest{}, alphaToMask{};
+                    unsigned alphaFunction{7};
+                    float alphaReference{};
                     std::array<float, 5> polygonOffset{};
                     bool rasterizerEnabled{true}, zClipEnabled{true}, halfZ{};
                     std::array<float, 256> vsRegs{}, psRegs{};

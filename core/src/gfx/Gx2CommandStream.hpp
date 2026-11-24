@@ -62,6 +62,10 @@ namespace Core::Gfx {
         SetStreamOutBuffer,
         SetStreamOutContext,
         SaveStreamOutContext,
+        // Fixed-function alpha test: gpr[0] enable, gpr[1] compare function, fpr[0] reference.
+        SetAlphaTest,
+        // Alpha to coverage: gpr[0] enable.
+        SetAlphaToMask,
 
     };
 

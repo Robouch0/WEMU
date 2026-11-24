@@ -1254,6 +1254,38 @@ TEST_F(Gx2CaptureTest, TextureCopyMovesCompressedMipLevelsAndCubeFaces)
         }
 }
 
+TEST_F(Gx2CaptureTest, AlphaTestRegistersRecordTheirFunctionAndReference)
+{
+    using namespace Core::Gfx;
+    constexpr std::uint32_t reg = 0x28001000;
+    cpu->m_gpr[3] = reg;
+    cpu->m_gpr[4] = 1;
+    cpu->m_gpr[5] = 6; // GEQUAL
+    cpu->m_fpr[1] = .375;
+    call("GX2InitAlphaTestReg");
+    EXPECT_EQ(cpu->m_memory.read<std::uint32_t>(reg), 6u | (1u << 3));
+    EXPECT_EQ(std::bit_cast<float>(cpu->m_memory.read<std::uint32_t>(reg + 4)), .375f);
+    cpu->m_gpr[3] = reg;
+    call("GX2SetAlphaTestReg");
+    cpu->m_gpr[3] = 0;
+    cpu->m_gpr[4] = 3;
+    cpu->m_fpr[1] = .5;
+    call("GX2SetAlphaTest");
+    cpu->m_gpr[3] = 1;
+    call("GX2SetAlphaToMask");
+    const auto &commands = gx2Stream().commands();
+    ASSERT_GE(commands.size(), 3u);
+    const auto &fromReg = commands[commands.size() - 3], &direct = commands[commands.size() - 2], &mask = commands.back();
+    EXPECT_EQ(fromReg.type, Gx2Cmd::SetAlphaTest);
+    EXPECT_EQ(fromReg.gpr[0], 1u);
+    EXPECT_EQ(fromReg.gpr[1], 6u);
+    EXPECT_EQ(float(fromReg.fpr[0]), .375f);
+    EXPECT_EQ(direct.gpr[0], 0u);
+    EXPECT_EQ(direct.gpr[1], 3u);
+    EXPECT_EQ(mask.type, Gx2Cmd::SetAlphaToMask);
+    EXPECT_EQ(mask.gpr[0], 1u);
+}
+
 TEST_F(Gx2CaptureTest, SurfaceQueriesDescribeLevelsSwizzleAndFormats)
 {
     constexpr std::uint32_t S = 0x28001000;

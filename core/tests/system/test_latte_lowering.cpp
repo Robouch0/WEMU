@@ -3495,6 +3495,45 @@ TEST(VulkanPointsTest, FloatPointsBlendWithoutClampingAndPreserveMasksPaddingAnd
     EXPECT_EQ(readFloatColor(result->rgba.data()), (std::array{1.25f, -.75f, 4.5f, .125f}));
 }
 
+TEST(VulkanPointsTest, AlphaTestDiscardsFragmentsBeforeTheyWrite)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(shader) << shader.error;
+    std::array<RasterDraw::Vertex, 2> points{{{.5f, .5f, {}}, {1.5f, .5f, {}}}};
+    points[0].inputs[0] = {1.f, 0.f, 0.f, .25f};
+    points[1].inputs[0] = {0.f, 1.f, 0.f, .75f};
+    VulkanRasterBackend backend;
+    for (const auto [function, first, second]: {std::tuple{4u, false, true}, std::tuple{1u, true, false}, std::tuple{7u, true, true},
+                                                std::tuple{0u, false, false}}) {
+        SCOPED_TRACE(std::format("function={}", function));
+        std::vector<std::uint8_t> target(2 * 4, 9);
+        RasterDraw draw{shader, points, {}, {}, target, 2, 1, 2, {0, 0, 2, 1}, 15, {}};
+        draw.topology = RasterDraw::Topology::Points;
+        draw.alphaTest = {function, .5f};
+        const auto result = backend.render(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        EXPECT_EQ(result->rgba[0], first ? 255 : 9);
+        EXPECT_EQ(result->rgba[5], second ? 255 : 9);
+    }
+    // Export 0's alpha decides even when only export 1 is written (G-buffer passes cut out by the
+    // albedo's alpha while writing normals): r0 goes to target 0, r1 to target 1.
+    const auto burst = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | (1u << 17) | 0x688u}), {}, true, 1);
+    ASSERT_TRUE(burst) << burst.error;
+    for (auto &point: points)
+        point.inputs[1] = {0.f, 0.f, 1.f, 1.f};
+    std::vector<std::uint8_t> target(2 * 4, 9);
+    RasterDraw draw{burst, points, {}, {}, target, 2, 1, 2, {0, 0, 2, 1}, 15, {}};
+    draw.topology = RasterDraw::Topology::Points;
+    draw.alphaTest = {4, .5f};
+    const auto result = backend.render(draw);
+    ASSERT_TRUE(result) << backend.lastError();
+    EXPECT_EQ(result->rgba[2], 9); // export 0 alpha .25: discarded despite export 1's alpha of 1
+    EXPECT_EQ(result->rgba[6], 255);
+}
+
 TEST(VulkanPointsTest, Rg32FloatTargetsKeepFullPrecisionAndSampleAsTwoChannels)
 {
     using namespace Core::Gfx;

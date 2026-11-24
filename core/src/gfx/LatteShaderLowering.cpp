@@ -528,7 +528,7 @@ namespace Core::Gfx::Latte {
                 body += std::format("r[{}]=gl_FragCoord;\n", positionRegister);
             if (vertexStage)
                 body += "vec4 position=vec4(0.0,0.0,0.0,1.0); vec4 parameters[32]; for(int i=0;i<32;++i) parameters[i]=vec4(0.0);\n";
-            body += "vec4 pv=vec4(0.0); float ps=0.0;\nbool pred=true,laneActive=true,wroteOutput=false,killed=false; bool activeStack[32]; uint "
+            body += "vec4 pv=vec4(0.0); float ps=0.0; float exportAlpha=1.0;\nbool pred=true,laneActive=true,wroteOutput=false,killed=false; bool activeStack[32]; uint "
                     "pc=0u;\n";
             bool exported = false, terminated = false, ignoredColorExports = false;
             bool terminalUnconditionalColor = false;
@@ -973,6 +973,14 @@ namespace Core::Gfx::Latte {
                             throw std::runtime_error(std::format(
                                     "unsupported export target, addressing or burst: cf={} type={} base={} repeated={} words={:08X},{:08X}", cf / 2,
                                     (w0 >> 13) & 3, w0 & 0x1FFF, exported, w0, w1));
+                        // The fixed-function alpha test reads export 0's alpha even when another
+                        // export is the one this specialization writes.
+                        if (!depthExport && target == 0) {
+                            const auto base = (w0 >> 15) & 127, selector = (w1 >> 9) & 7;
+                            if (selector < 4)
+                                wholeQuadWrites.read({base, selector, false, false, false}, depth);
+                            body += std::format("if(laneActive) {{ exportAlpha={}; }}\n", select(std::format("r[{}]", base), selector));
+                        }
                         if (!ignored) {
                             const auto gpr = ((w0 >> 15) & 127) + (depthExport ? 0 : colorExport - target);
                             if (gpr >= 128)

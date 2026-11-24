@@ -916,7 +916,9 @@ namespace {
                                                         "SetStreamOutEnable",
                                                         "SetStreamOutBuffer",
                                                         "SetStreamOutContext",
-                                                        "SaveStreamOutContext"};
+                                                        "SaveStreamOutContext",
+                                                        "SetAlphaTest",
+                                                        "SetAlphaToMask"};
             std::size_t idx = 0;
             for (const auto &c: Core::Gfx::gx2Stream().commands()) {
                 const auto ti = static_cast<std::size_t>(c.type);
@@ -1519,6 +1521,27 @@ namespace {
         return unsigned(arg(1) != 0) | (unsigned(arg(2) != 0) << 1) | (unsigned(arg(0) != 0) << 2) | ((arg(3) & 3) << 3) | ((arg(4) & 7) << 5) |
                ((arg(5) & 7) << 8) | (unsigned(arg(6) != 0) << 11) | (unsigned(arg(7) != 0) << 12) | (unsigned(arg(8) != 0) << 13);
     }
+    // SX_ALPHA_TEST_CONTROL holds the compare function in bits 0-2 and the enable in bit 3; the
+    // reference is SX_ALPHA_REF's float.
+    void captureAlphaTest(Core::Interpreter &cpu, unsigned control, float reference)
+    {
+        Core::Gfx::Gx2Command cmd{Core::Gfx::Gx2Cmd::SetAlphaTest};
+        cmd.gpr[0] = (control >> 3) & 1;
+        cmd.gpr[1] = control & 7;
+        cmd.fpr[0] = reference;
+        cmd.callerLr = cpu.m_lr + Core::Memory::MemoryMap::ApplicationCode;
+        pushCmd(cpu, cmd);
+        cpu.m_gpr[3] = 0;
+    }
+    // DB_ALPHA_TO_MASK: bit 0 enables alpha to coverage.
+    void captureAlphaToMask(Core::Interpreter &cpu, bool enabled)
+    {
+        Core::Gfx::Gx2Command cmd{Core::Gfx::Gx2Cmd::SetAlphaToMask};
+        cmd.gpr[0] = enabled;
+        cmd.callerLr = cpu.m_lr + Core::Memory::MemoryMap::ApplicationCode;
+        pushCmd(cpu, cmd);
+        cpu.m_gpr[3] = 0;
+    }
     void capturePolygonControl(Core::Interpreter &cpu, unsigned word)
     {
         Core::Gfx::Gx2Command cmd{Core::Gfx::Gx2Cmd::SetPolygonControl};
@@ -1594,9 +1617,6 @@ namespace {
             "GX2QueryEndConditionalRender",
             "GX2SampleBottomGPUCycle",
             "GX2SampleTopGPUCycle",
-            "GX2SetAlphaTest",
-            "GX2SetAlphaTestReg",
-            "GX2SetAlphaToMask",
             "GX2SetBlendConstantColorReg",
             "GX2SetBlendControlReg",
             "GX2SetClearDepthStencil",
@@ -2070,6 +2090,24 @@ void RegisterGx2Functions()
                 cpu.m_memory.write<unsigned>(output, (word >> shifts[index]) & masks[index]);
         cpu.m_gpr[3] = 0;
     });
+    Core::syscallHandler.registerSyscall("GX2SetAlphaTest", [](Core::Interpreter &cpu) {
+        captureAlphaTest(cpu, (cpu.m_gpr[4] & 7) | (unsigned(cpu.m_gpr[3] != 0) << 3), float(cpu.m_fpr[1]));
+    });
+    Core::syscallHandler.registerSyscall("GX2InitAlphaTestReg", [](Core::Interpreter &cpu) {
+        cpu.m_memory.write<unsigned>(cpu.m_gpr[3], (cpu.m_gpr[5] & 7) | (unsigned(cpu.m_gpr[4] != 0) << 3));
+        cpu.m_memory.write<unsigned>(cpu.m_gpr[3] + 4, std::bit_cast<unsigned>(float(cpu.m_fpr[1])));
+        cpu.m_gpr[3] = 0;
+    });
+    Core::syscallHandler.registerSyscall("GX2SetAlphaTestReg", [](Core::Interpreter &cpu) {
+        captureAlphaTest(cpu, cpu.m_memory.read<unsigned>(cpu.m_gpr[3]), std::bit_cast<float>(cpu.m_memory.read<unsigned>(cpu.m_gpr[3] + 4)));
+    });
+    Core::syscallHandler.registerSyscall("GX2SetAlphaToMask", [](Core::Interpreter &cpu) { captureAlphaToMask(cpu, cpu.m_gpr[3] != 0); });
+    Core::syscallHandler.registerSyscall("GX2InitAlphaToMaskReg", [](Core::Interpreter &cpu) {
+        cpu.m_memory.write<unsigned>(cpu.m_gpr[3], unsigned(cpu.m_gpr[4] != 0) | ((cpu.m_gpr[5] & 0xFF) << 8));
+        cpu.m_gpr[3] = 0;
+    });
+    Core::syscallHandler.registerSyscall("GX2SetAlphaToMaskReg",
+                                         [](Core::Interpreter &cpu) { captureAlphaToMask(cpu, cpu.m_memory.read<unsigned>(cpu.m_gpr[3]) & 1); });
     Core::syscallHandler.registerSyscall("GX2SetPolygonControlReg",
                                          [](Core::Interpreter &cpu) { capturePolygonControl(cpu, cpu.m_memory.read<unsigned>(cpu.m_gpr[3])); });
     Core::syscallHandler.registerSyscall("GX2SetRasterizerClipControl", [](Core::Interpreter &cpu) {

@@ -5103,12 +5103,28 @@ void main() {
             return reject("Invalid vertex sampler interface");
         const bool biasedDepth = draw.depthBias.enabled && draw.depth.format != DepthFormat::Float32;
         const bool quantizedDepth = direct && draw.depth.test && draw.depth.write && draw.depth.format != DepthFormat::Float32;
-        const auto fragmentVariant = unsigned(biasedDepth) | (quantizedDepth ? draw.depth.format == DepthFormat::UNorm16 ? 2u : 4u : 0u);
-        const auto fragment = cachedModule(draw.shader.sourceHash ? mixKey(mixKey(0x4653, draw.shader.sourceHash), fragmentVariant) : 0, [&] {
+        const bool alphaTested = draw.alphaTest.function != 7 && draw.shader.exportsColor;
+        const auto fragmentVariant = unsigned(biasedDepth) | (quantizedDepth ? draw.depth.format == DepthFormat::UNorm16 ? 2u : 4u : 0u) |
+                                     (alphaTested ? (draw.alphaTest.function + 1) << 3 : 0u);
+        const auto alphaKey = alphaTested ? std::bit_cast<std::uint32_t>(draw.alphaTest.reference) : 0u;
+        const auto fragment = cachedModule(draw.shader.sourceHash ? mixKey(mixKey(mixKey(0x4653, draw.shader.sourceHash), fragmentVariant), alphaKey) : 0, [&] {
             std::string_view fragmentView = draw.shader.source;
             std::string fragmentSource;
-            if (biasedDepth) {
+            if (alphaTested) {
+                // The fixed-function alpha test runs on the exported color before any write.
+                constexpr const char *compare[]{"false", "<", "==", "<=", ">", "!=", ">="};
+                const auto reference = std::format("uintBitsToFloat({}u)", std::bit_cast<std::uint32_t>(draw.alphaTest.reference));
+                const auto test = draw.alphaTest.function == 0
+                                          ? std::string("if(wroteOutput) discard;\n")
+                                          : std::format("if(wroteOutput&&!(exportAlpha{}{})) discard;\n", compare[draw.alphaTest.function], reference);
                 fragmentSource = draw.shader.source;
+                if (const auto end = fragmentSource.rfind("if(!wroteOutput||killed) discard;"); end != std::string::npos)
+                    fragmentSource.insert(end, test);
+                fragmentView = fragmentSource;
+            }
+            if (biasedDepth) {
+                if (fragmentSource.empty())
+                    fragmentSource = draw.shader.source;
                 fragmentSource.insert(fragmentSource.find('\n') + 1,
                                       "layout(push_constant) uniform Bias { layout(offset=112) vec4 value; } bias;\n"
                                       "float biasedDepth() { float slope=max(abs(dFdx(gl_FragCoord.z)),abs(dFdy(gl_FragCoord.z))); "
