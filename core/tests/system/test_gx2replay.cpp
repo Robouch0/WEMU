@@ -61,6 +61,74 @@ TEST(Gx2PayloadTest, CopiesShareWordsUntilOneIsWritten)
     EXPECT_EQ(spliced.payload.begin(), spliced.payload.end());
 }
 
+TEST(Gx2PayloadTest, SplicedListsShareWordsWithoutReferencesAndCopiesOwnThem)
+{
+    auto list = std::make_shared<std::vector<Gx2Command>>();
+    list->push_back(Gx2Command{Gx2Cmd::SetVertexUniformBlock, {0, 12}, {.5f}});
+    list->back().payload = {1, 2, 3};
+    list->push_back(Gx2Command{Gx2Cmd::DrawEx, {4}});
+    const auto *words = std::as_const(list->front()).payload.data();
+    std::shared_ptr<const std::vector<Gx2Command>> recorded = std::move(list);
+    Gx2CommandStream stream, again;
+    for (auto *frame: {&stream, &again}) {
+        frame->append(recorded);
+        frame->append(recorded);
+    }
+    ASSERT_EQ(stream.size(), 4u);
+    const auto &view = stream.commands()[0];
+    EXPECT_EQ(view.type, Gx2Cmd::SetVertexUniformBlock);
+    EXPECT_EQ(view.gpr[1], 12u);
+    EXPECT_EQ(view.fpr[0], .5f);
+    EXPECT_EQ(view.payload.data(), words);
+    EXPECT_TRUE(view.payload.shared());
+    EXPECT_TRUE(stream.commands()[1].payload.empty());
+    // Frames spliced from the same list compare equal by payload identity.
+    EXPECT_TRUE(again.sameContent(stream));
+    // A refresh of a spliced command detaches it and leaves the recording intact.
+    again.mutableCommands()[0].payload.overwrite(1)[0] = 9;
+    EXPECT_EQ(recorded->front().payload, Gx2Payload({1, 2, 3}));
+    EXPECT_EQ(again.commands()[0].payload, Gx2Payload({9}));
+    EXPECT_FALSE(again.sameContent(stream));
+    // Copies and moves of a view own the words: they stay valid once the streams and list are gone.
+    auto copy = stream.commands()[2];
+    auto moved = std::move(again.mutableCommands()[2]);
+    EXPECT_TRUE(again.commands()[2].payload.empty());
+    stream.clear();
+    again.clear();
+    recorded.reset();
+    EXPECT_EQ(std::as_const(copy).payload.data(), words);
+    EXPECT_EQ(copy.payload, Gx2Payload({1, 2, 3}));
+    EXPECT_EQ(moved.payload, Gx2Payload({1, 2, 3}));
+    EXPECT_TRUE(copy.payload.shared()); // copy and moved hold the only two references
+    moved.payload.clear();
+    EXPECT_FALSE(copy.payload.shared());
+}
+
+TEST(Gx2CommandStreamTest, SameContentMatchesTheFrameHash)
+{
+    const auto frame = [](float red, std::uint32_t version) {
+        Gx2CommandStream stream;
+        Gx2Command clear{Gx2Cmd::ClearColor, {}, {red, 0, 0, 1}};
+        clear.payload = {5, 6};
+        stream.push(clear);
+        stream.push(Gx2Command{Gx2Cmd::DrawEx, {3}});
+        stream.bufferSnapshots().push_back({0x1000, 16, Gx2Payload({0, 0, 0, 0}), version});
+        return stream;
+    };
+    EXPECT_TRUE(frame(.5f, 1).sameContent(frame(.5f, 1)));
+    EXPECT_EQ(frame(.5f, 1).contentHash(), frame(.5f, 1).contentHash());
+    EXPECT_FALSE(frame(.25f, 1).sameContent(frame(.5f, 1)));
+    EXPECT_FALSE(frame(.5f, 2).sameContent(frame(.5f, 1)));
+    auto longer = frame(.5f, 1);
+    longer.push(Gx2Command{Gx2Cmd::DrawEx, {3}});
+    EXPECT_FALSE(longer.sameContent(frame(.5f, 1)));
+    // The caller's LR is diagnostic metadata, outside both the hash and the comparison.
+    auto traced = frame(.5f, 1);
+    traced.mutableCommands()[1].callerLr = 0x02000000;
+    EXPECT_TRUE(traced.sameContent(frame(.5f, 1)));
+    EXPECT_EQ(traced.contentHash(), frame(.5f, 1).contentHash());
+}
+
 TEST(TextureFormatTest, R32FloatPreservesRangePrecisionAndSelectors)
 {
     for (const float value: {-2.0f, 0.0f, 0.123456f, 1.0f, 123.5f}) {

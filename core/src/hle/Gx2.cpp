@@ -1,6 +1,7 @@
 #include "Gx2.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <condition_variable>
@@ -293,7 +294,51 @@ namespace {
         return *g_openListsCached;
     }
     using CapturedList = std::vector<Core::Gfx::Gx2Command>;
-    std::unordered_map<std::uint32_t, std::shared_ptr<const CapturedList>> g_displayLists;
+    // Recorded lists by guest buffer address. Titles keep thousands of buffers (MK8: ~22k) and
+    // call a few hundred of them thousands of times per frame, so a direct-mapped cache of
+    // lookups, absent buffers included, sits in front of the map. Every insert and erase goes
+    // through it to keep the cache exact; map nodes keep their address across rehashes.
+    class DisplayListTable {
+        public:
+            using List = std::shared_ptr<const CapturedList>;
+            const List *find(std::uint32_t address)
+            {
+                auto &slot = m_slots[(address >> 5) % m_slots.size()];
+                if (!slot.valid || slot.address != address) {
+                    const auto found = m_lists.find(address);
+                    slot = {address, true, found == m_lists.end() ? nullptr : &found->second};
+                }
+                return slot.list;
+            }
+            void set(std::uint32_t address, List list)
+            {
+                auto &stored = m_lists[address];
+                stored = std::move(list);
+                m_slots[(address >> 5) % m_slots.size()] = {address, true, &stored};
+            }
+            void erase(std::uint32_t address)
+            {
+                m_lists.erase(address);
+                if (auto &slot = m_slots[(address >> 5) % m_slots.size()]; slot.address == address)
+                    slot = {};
+            }
+            void clear()
+            {
+                m_lists.clear();
+                m_slots.fill({});
+            }
+            std::size_t size() const noexcept { return m_lists.size(); }
+
+        private:
+            struct Slot {
+                    std::uint32_t address{};
+                    bool valid{};
+                    const List *list{};
+            };
+            std::unordered_map<std::uint32_t, List> m_lists;
+            std::array<Slot, 1024> m_slots{};
+    };
+    DisplayListTable g_displayLists;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> g_fetchLayouts;
 
     // Fetch shaders loaded from a title's shader archives never pass through GX2InitFetchShaderEx,
@@ -439,7 +484,7 @@ namespace {
         c.type = type;
         for (std::size_t i = 0; i < 8; i++) {
             c.gpr[i] = cpu.m_gpr[3 + i];
-            c.fpr[i] = cpu.m_fpr[1 + i];
+            c.fpr[i] = float(cpu.m_fpr[1 + i]); // single-precision arguments: exact
         }
         c.callerLr = cpu.m_lr + Core::Memory::MemoryMap::ApplicationCode;
         if (type == Core::Gfx::Gx2Cmd::SetFetchShader && c.gpr[0]) {
@@ -964,8 +1009,12 @@ namespace {
         }();
         static std::uint64_t s_lastHash = 0;
         static bool s_haveFrame = false;
-        // The hash only serves frame skipping; it walks every command and payload word.
-        const std::uint64_t hash = noSkip ? 0 : Core::Gfx::gx2Stream().contentHash();
+        // The hash only serves frame skipping; it walks every command and payload word. With
+        // asynchronous replay the last replayed frame is still in host.frame (the replay thread
+        // is idle here), so it is compared directly instead: a changed frame stops at its first
+        // difference rather than costing a full walk of the stream every present.
+        const std::uint64_t hash = noSkip || asyncReplay ? 0 : Core::Gfx::gx2Stream().contentHash();
+        const bool sameFrame = !noSkip && s_haveFrame && (asyncReplay ? Core::Gfx::gx2Stream().sameContent(host.frame) : hash == s_lastHash);
         // WEMU_ASYNC_REPLAY=0 replays inside this call. Otherwise the previous frame, replayed
         // while the guest built this one, is finished and presented here, and this frame goes
         // to the replay thread: presentation trails the guest by one frame. Replay only reads
@@ -985,7 +1034,7 @@ namespace {
         // A remote GamePad attached during a static stretch needs one rebuild to get its first image.
         const bool drcWanted = cpu.m_renderer && cpu.m_renderer->drc_wanted();
         replayer.setDrcCapture(drcWanted);
-        if (noSkip || !s_haveFrame || hash != s_lastHash || (drcWanted && (asyncReplay ? host.drcImage : replayer.drcFramebuffer()).empty())) {
+        if (!sameFrame || (drcWanted && (asyncReplay ? host.drcImage : replayer.drcFramebuffer()).empty())) {
             if (asyncReplay) {
                 host.replayed = true;
                 std::swap(host.frame, Core::Gfx::gx2Stream());
@@ -1406,7 +1455,7 @@ namespace {
         // Keep live lists callable when more buffers are recorded; recording into
         // the same address replaces its previous contents. Session reset clears them.
         const auto list = std::make_shared<const CapturedList>(std::move(open.commands));
-        g_displayLists[buf] = list;
+        g_displayLists.set(buf, list);
         g_dlStats.ends++;
         g_dlStats.recorded += list->size();
         if (list->empty())
@@ -1421,10 +1470,11 @@ namespace {
     void gx2_CallDisplayList(Core::Interpreter &cpu)
     {
         g_dlStats.calls++;
-        if (const auto it = g_displayLists.find(cpu.m_gpr[3]); it != g_displayLists.end()) {
+        if (const auto *found = g_displayLists.find(cpu.m_gpr[3])) {
             // Splicing only appends to the stream or a distinct open recording.
             // It cannot modify this completed list, so avoid a second payload copy.
-            const auto &cmds = *it->second;
+            const auto &list = *found;
+            const auto &cmds = *list;
             g_dlStats.hits++;
             g_dlStats.spliced += cmds.size();
             const auto draws = std::uint64_t(std::ranges::count_if(cmds, [](const auto &c) { return isDrawCmd(c.type); }));
@@ -1434,7 +1484,7 @@ namespace {
                 lists.back().commands.insert(lists.back().commands.end(), cmds.begin(), cmds.end());
             } else {
                 g_dlStats.directDraws += draws;
-                Core::Gfx::gx2Stream().append(cmds);
+                Core::Gfx::gx2Stream().append(list);
             }
         } else {
             g_dlStats.misses++;
@@ -1700,12 +1750,12 @@ void CopyGx2DisplayListState(std::uint32_t destination, std::uint32_t source, st
 {
     if (!bytes || destination == source)
         return;
-    const auto found = g_displayLists.find(source);
-    const auto commands = found == g_displayLists.end() ? nullptr : found->second;
+    const auto *found = g_displayLists.find(source);
+    const auto commands = found ? *found : nullptr;
     g_displayLists.erase(destination);
     if (!commands || bytes < std::uint64_t(kDlBytesPerCmd) * (commands->size() + 1))
         return;
-    g_displayLists[destination] = commands;
+    g_displayLists.set(destination, commands);
     static const bool trace = std::getenv("WEMU_GX2_DL_COPY_TRACE") != nullptr;
     static unsigned reports{};
     if (trace && reports++ < 64)
