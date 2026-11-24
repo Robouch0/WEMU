@@ -6039,9 +6039,13 @@ namespace Core::Gfx {
                         const auto *v = std::getenv("WEMU_NATIVE_VERIFY_FRAME");
                         return v ? std::atoi(v) : -1;
                     }();
-                    static const int verifyDraw = [] {
+                    // One draw, or a range "first-last".
+                    static const std::pair<int, int> verifyDraws = [] {
                         const auto *v = std::getenv("WEMU_NATIVE_VERIFY_DRAW");
-                        return v ? std::atoi(v) : -1;
+                        if (!v)
+                            return std::pair{-1, -1};
+                        const auto *dash = std::strchr(v, '-');
+                        return std::pair{std::atoi(v), dash ? std::atoi(dash + 1) : std::atoi(v)};
                     }();
                     static const auto verifyShader = []() -> std::optional<std::uint32_t> {
                         const auto *value = std::getenv("WEMU_NATIVE_VERIFY_PS_HASH");
@@ -6049,7 +6053,7 @@ namespace Core::Gfx {
                     }();
                     const bool compare = interval && m_presentCount >= verifyFrom && m_nativeDraws % interval == 0 &&
                                          (verifyFrame < 0 || m_presentCount == unsigned(verifyFrame)) &&
-                                         (verifyDraw < 0 || m_stats.draws == unsigned(verifyDraw)) &&
+                                         (verifyDraws.first < 0 || (m_stats.draws >= unsigned(verifyDraws.first) && m_stats.draws <= unsigned(verifyDraws.second))) &&
                                          (!verifyShader || shaderHash(psProgram()) == *verifyShader);
                     ++m_nativeDraws;
                     if (compare) {
@@ -6102,6 +6106,11 @@ namespace Core::Gfx {
                                 }
                             }
                             if (const auto *directory = std::getenv("WEMU_NATIVE_VERIFY_DIR")) {
+                                if (auto *file = std::fopen(std::format("{}/verify_frame{}_draw{}_ps.hex", directory, m_presentCount, m_stats.draws).c_str(), "w")) {
+                                    for (const auto word: psProgram())
+                                        std::fprintf(file, "%08X\n", word);
+                                    std::fclose(file);
+                                }
                                 for (const auto native: {false, true}) {
                                     const auto path = std::format("{}/verify_{}_frame{}_draw{}.ppm", directory, native ? "native" : "reference",
                                                                   m_presentCount, m_stats.draws);
@@ -6143,6 +6152,19 @@ namespace Core::Gfx {
                                     worst = i;
                                 }
                             }
+                            if (const auto *directory = std::getenv("WEMU_NATIVE_VERIFY_DIR"))
+                                for (const auto native: {false, true})
+                                    if (auto *file = std::fopen(std::format("{}/verify_{}_frame{}_draw{}.ppm", directory, native ? "native" : "reference",
+                                                                            m_presentCount, m_stats.draws)
+                                                                        .c_str(),
+                                                                "wb")) {
+                                        std::fprintf(file, "P6\n%u %u\n255\n", m_color.width, m_color.height);
+                                        const auto *pixels = native ? result->rgba.data() : target;
+                                        for (unsigned y = 0; y < m_color.height; ++y)
+                                            for (unsigned x = 0; x < m_color.width; ++x)
+                                                std::fwrite(pixels + (std::size_t(y) * m_color.pitch + x) * 4, 1, 3, file);
+                                        std::fclose(file);
+                                    }
                             ++m_comparedNativeDraws;
                             m_differingNativeDraws += different != 0;
                             Utils::Log::error("[NATIVE_VERIFY] frame={} draw={} ps={:016X} bytes={} different={} over_one={} max_error={} first={}",
@@ -6187,6 +6209,13 @@ namespace Core::Gfx {
                                     };
                                     dump("software", target);
                                     dump("native", result->rgba.data());
+                                    // The shader words, for wemu_shader_lower.
+                                    if (auto *file = std::fopen(std::format("{}/native_verify_{}_{}_ps.hex", dir, m_presentCount, m_stats.draws).c_str(),
+                                                                "w")) {
+                                        for (const auto word: psProgram())
+                                            std::fprintf(file, "%08X\n", word);
+                                        std::fclose(file);
+                                    }
                                 }
                             }
                         }
@@ -6386,9 +6415,9 @@ namespace Core::Gfx {
                     }
                     const auto &texture = m_pixelTextures[binding.resource];
                     const auto &sampler = m_pixelSamplers[binding.sampler];
-                    Utils::Log::error("[NATIVETEX] resource={} sampler={} size={}x{} dim={} fmt={:X} mip={}/{} slice={} aa={} "
+                    Utils::Log::error("[NATIVETEX] resource={} sampler={} image={:08X} size={}x{} dim={} fmt={:X} mip={}/{} slice={} aa={} "
                                       "feedback={} tile={} pitch={} image_bytes={} regs={:08X},{:08X},{:08X}",
-                                      binding.resource, binding.sampler, texture.width, texture.height, texture.dimension, texture.format,
+                                      binding.resource, binding.sampler, texture.imagePtr, texture.width, texture.height, texture.dimension, texture.format,
                                       texture.firstMip, texture.mipCount, texture.firstSlice, texture.aa,
                                       makeSurfaceKey(texture) == makeSurfaceKey(m_color), texture.tileMode, texture.pitch, texture.imageSize,
                                       sampler.regs[0], sampler.regs[1], sampler.regs[2]);
