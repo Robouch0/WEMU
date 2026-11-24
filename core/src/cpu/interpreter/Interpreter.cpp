@@ -923,6 +923,7 @@ Core::Interpreter::SyscallFn Core::Interpreter::syscallFor(const std::string &na
 {
     if (m_syscallCacheVersion != syscallHandler.version) {
         m_syscallCache.clear();
+        m_symbolSyscalls.clear();
         m_syscallCacheVersion = syscallHandler.version;
     }
     const auto [it, inserted] = m_syscallCache.try_emplace(&name, nullptr);
@@ -931,6 +932,17 @@ Core::Interpreter::SyscallFn Core::Interpreter::syscallFor(const std::string &na
         it->second = found != syscallHandler.syscallTable.end() ? found->second : nullptr;
     }
     return it->second;
+}
+
+Core::Interpreter::SyscallFn Core::Interpreter::syscallForSymbol(std::size_t index, const std::string &name)
+{
+    if (m_syscallCacheVersion == syscallHandler.version && index < m_symbolSyscalls.size() && m_symbolSyscalls[index].name == &name)
+        return m_symbolSyscalls[index].handler;
+    const auto handler = syscallFor(name); // also drops both caches after a registration
+    if (index >= m_symbolSyscalls.size())
+        m_symbolSyscalls.resize(index + 1);
+    m_symbolSyscalls[index] = {&name, handler};
+    return handler;
 }
 
 bool Core::Interpreter::handleBlockException(const Core::Exception &e)

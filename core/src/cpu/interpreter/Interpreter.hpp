@@ -334,7 +334,15 @@ namespace Core {
             // name address until a registration changes the table.
             using SyscallFn = void (*)(Interpreter &);
             [[nodiscard]] SyscallFn syscallFor(const std::string &name);
+            // syscallFor by symbol index, without hashing: SC dispatches tens of thousands of
+            // imports per frame.
+            [[nodiscard]] SyscallFn syscallForSymbol(std::size_t index, const std::string &name);
             std::unordered_map<const std::string *, SyscallFn> m_syscallCache;
+            struct SymbolSyscall {
+                    const std::string *name{};
+                    SyscallFn handler{};
+            };
+            std::vector<SymbolSyscall> m_symbolSyscalls;
             std::uint64_t m_syscallCacheVersion{~std::uint64_t{0}};
     };
 

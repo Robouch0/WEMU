@@ -50,7 +50,7 @@ namespace Core::Instruction {
         const Core::Symbol &sym = cpu.m_binary.symbols[instr.bd];
 
         cpu.m_hle_redirected = false;
-        if (const auto handler = cpu.syscallFor(sym.name)) {
+        if (const auto handler = cpu.syscallForSymbol(instr.bd, sym.name)) {
             // Deliberately not Log::info: the trace flag must work regardless of compile-time log level.
             static const std::uint32_t traceOnlyLr = []() -> std::uint32_t {
                 const char *env = std::getenv("WEMU_TRACE_HLE_LR");
