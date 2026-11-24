@@ -826,8 +826,10 @@ namespace Core::Gfx {
         touchBacking(makeSurfaceKey(s));
         auto &backing = m_viewBackings[makeSurfaceKey(s)];
         const std::size_t bytes = static_cast<std::size_t>(s.pitch) * s.height * colorElementBytes(colorFormat(s.format));
-        if (backing.size() != bytes)
+        if (backing.size() != bytes) {
             backing.assign(bytes, 0);
+            ++m_backingLayout;
+        }
         return backing;
     }
 
@@ -1263,7 +1265,10 @@ namespace Core::Gfx {
             const bool guestOnly = !entry->hasRenderedSources && entry->writtenSurfaceCount == m_cpuWrittenSurfaces.size() &&
                                    !overlaps(surface.imagePtr, surface.imageSize, m_color.imagePtr, colorBytes) &&
                                    !overlaps(surface.mipImagePtr, surface.mipImageSize, m_color.imagePtr, colorBytes);
-            if (!guestOnly) {
+            // Nothing was rendered and the color target is the same since the last pass: the
+            // per-view lookups below would find the same versions (cube maps have 6 per mip).
+            if (!guestOnly && (entry->checkedSurfaceWrites != m_surfaceWrites || entry->checkedColor != m_color.imagePtr ||
+                               entry->checkedColorBytes != colorBytes)) {
                 std::uint64_t current = 0;
                 bool rendered = false;
                 for (const auto &[pointer, size]: entry->sliceRanges) {
@@ -1278,6 +1283,9 @@ namespace Core::Gfx {
                     return false;
                 entry->hasRenderedSources = rendered;
                 entry->writtenSurfaceCount = m_cpuWrittenSurfaces.size();
+                entry->checkedSurfaceWrites = m_surfaceWrites;
+                entry->checkedColor = m_color.imagePtr;
+                entry->checkedColorBytes = colorBytes;
             }
             if (entry->validatedFrame == m_presentCount)
                 return true;
@@ -1522,33 +1530,41 @@ namespace Core::Gfx {
         if (!surface.width || !surface.height || surface.width > 4096 || surface.height > 4096 || !surface.sliceCount || surface.sliceCount > 256 ||
             decodedBytes + surface.imageSize > budget || !useViewBacking())
             return {};
+        // Alias checks only depend on the backing layout and the CPU-written images, so their
+        // outcome holds across presents until either changes.
+        const auto aliasesChecked = [&](const auto &entry) {
+            return entry.checkedBackings == m_backingLayout && entry.checkedCpuWrites == m_cpuWritten.size();
+        };
         for (const auto &entry: m_arraySnapshots)
-            if (entry->validatedFrame == m_presentCount && entry->checkedBackings == m_viewBackings.size() &&
-                entry->checkedCpuWrites == m_cpuWritten.size() && entry->surface == surface)
+            if (entry->validatedFrame == m_presentCount && aliasesChecked(*entry) && entry->surface == surface)
                 return entry;
         for (const auto &rejection: m_arrayRejections)
-            if (rejection.frame == m_presentCount && rejection.backings == m_viewBackings.size() && rejection.cpuWrites == m_cpuWritten.size() &&
-                rejection.surface == surface)
+            if (rejection.backings == m_backingLayout && rejection.cpuWrites == m_cpuWritten.size() && rejection.surface == surface)
                 return {};
         const auto reject = [&]() -> std::shared_ptr<ArraySnapshot> {
-            const ArrayRejection rejection{surface, m_presentCount, m_viewBackings.size(), m_cpuWritten.size()};
-            const auto stale = std::ranges::find_if(m_arrayRejections,
-                                                    [&](const auto &entry) { return entry.frame != m_presentCount || entry.surface == surface; });
+            const ArrayRejection rejection{surface, m_backingLayout, m_cpuWritten.size()};
+            const auto stale = std::ranges::find_if(m_arrayRejections, [&](const auto &entry) {
+                return entry.backings != m_backingLayout || entry.cpuWrites != m_cpuWritten.size() || entry.surface == surface;
+            });
             if (stale != m_arrayRejections.end())
                 *stale = rejection;
             else
                 m_arrayRejections.push_back(rejection);
             return {};
         };
+        const bool checked =
+                std::ranges::any_of(m_arraySnapshots, [&](const auto &entry) { return entry->surface == surface && aliasesChecked(*entry); });
         const auto sourceEnd = std::uint64_t(surface.imagePtr) + surface.imageSize;
-        for (const auto &[key, backing]: m_viewBackings)
-            if (std::uint64_t(key.imagePtr) < sourceEnd && std::uint64_t(surface.imagePtr) < std::uint64_t(key.imagePtr) + backing.size())
-                return reject();
+        if (!checked) {
+            for (const auto &[key, backing]: m_viewBackings)
+                if (std::uint64_t(key.imagePtr) < sourceEnd && std::uint64_t(surface.imagePtr) < std::uint64_t(key.imagePtr) + backing.size())
+                    return reject();
+        }
         std::vector<Surface> slices;
         for (unsigned layer = 0; layer < surface.sliceCount; ++layer) {
             const auto selected = arraySlice(surface, layer);
             // Rendered aliases must use versioned snapshots, not a raw-memory cache.
-            if (!selected || findViewBacking(*selected) || m_cpuWritten.contains(selected->imagePtr))
+            if (!selected || (!checked && (findViewBacking(*selected) || m_cpuWritten.contains(selected->imagePtr))))
                 return reject();
             slices.push_back(*selected);
         }
@@ -1568,14 +1584,14 @@ namespace Core::Gfx {
                 validated(entry->writes, surface.imagePtr, surface.imageSize, true);
             }
             entry->validatedFrame = m_presentCount;
-            entry->checkedBackings = m_viewBackings.size();
+            entry->checkedBackings = m_backingLayout;
             entry->checkedCpuWrites = m_cpuWritten.size();
             return entry;
         }
         auto result = std::make_shared<ArraySnapshot>();
         result->surface = surface;
         result->validatedFrame = m_presentCount;
-        result->checkedBackings = m_viewBackings.size();
+        result->checkedBackings = m_backingLayout;
         result->checkedCpuWrites = m_cpuWritten.size();
         validated(result->writes, surface.imagePtr, surface.imageSize, false);
         result->source.assign(begin, begin + surface.imageSize);
@@ -1602,8 +1618,9 @@ namespace Core::Gfx {
     bool Gx2Replayer::unchangedSinceValidation(WriteValidation &validation, std::uint32_t address, std::size_t bytes, std::uint64_t stagger) const
     {
         // A store racing the first watch, or a writable view kept across frames, is caught by
-        // a full comparison at least every 16 frames (staggered across entries).
-        constexpr std::uint32_t recheck = 16;
+        // a full comparison at least every 64 frames (staggered across entries). Every 16 frames,
+        // these rechecks compared ~8 MB of unchanged textures per present in MK8 races.
+        constexpr std::uint32_t recheck = 64;
         if (!validation.trusted || !validation.generation || (m_presentCount + stagger) % recheck == 0 ||
             m_presentCount - validation.comparedFrame > recheck)
             return false;
@@ -2252,6 +2269,7 @@ namespace Core::Gfx {
         w.surface = s;
         w.frame = m_presentCount + 1;
         w.writes++;
+        ++m_surfaceWrites;
         // Every element receives the same fully written bytes: encode one, then replicate rows.
         const auto format = colorFormat(s.format);
         const auto elementBytes = colorElementBytes(format);
@@ -2524,8 +2542,18 @@ namespace Core::Gfx {
         return {px[0], px[1], px[2], px[3]};
     }
 
-    std::uint64_t Gx2Replayer::rangeHash(std::uint32_t address, std::size_t size, const std::uint8_t *bytes)
+    std::uint64_t Gx2Replayer::rangeHash(std::uint32_t address, std::size_t size, const std::uint8_t *bytes, std::uint64_t version)
     {
+        if (version && size <= 0xFFFFFFFFu) {
+            if (m_versionHashes.size() >= 65536)
+                m_versionHashes.clear();
+            auto &[seen, hash] = m_versionHashes[std::uint64_t(address) << 32 | size];
+            if (seen != version) {
+                seen = version;
+                hash = contentHash(bytes, size);
+            }
+            return hash;
+        }
         if (m_rangeHashFrame != m_presentCount || m_rangeHashEpoch != m_streamOutWriteEpoch) {
             m_rangeHashes.clear();
             m_rangeHashFrame = m_presentCount;
@@ -2539,16 +2567,21 @@ namespace Core::Gfx {
         return slot->second;
     }
 
-    const std::uint8_t *Gx2Replayer::bufferBytes(std::uint32_t address, std::size_t bytes) const
+    const std::uint8_t *Gx2Replayer::bufferBytes(std::uint32_t address, std::size_t bytes, std::uint64_t *version) const
     {
         flushStreamOut(address, bytes);
+        if (version)
+            *version = 0;
         const auto found = std::upper_bound(m_bufferSnapshots.begin(), m_bufferSnapshots.end(), address,
                                             [](std::uint32_t value, const Gx2BufferSnapshot &snapshot) { return value < snapshot.address; });
         if (found != m_bufferSnapshots.begin()) {
             const auto &snapshot = *std::prev(found);
             const auto offset = std::uint64_t(address) - snapshot.address;
-            if (offset < snapshot.bytes && bytes <= snapshot.bytes - offset)
+            if (offset < snapshot.bytes && bytes <= snapshot.bytes - offset) {
+                if (version)
+                    *version = snapshot.hash;
                 return reinterpret_cast<const std::uint8_t *>(snapshot.data.data()) + offset;
+            }
         }
         return m_mem ? m_mem->hostPtr(address, bytes) : nullptr;
     }
@@ -4360,6 +4393,7 @@ namespace Core::Gfx {
             written.surface = m_color;
             written.frame = m_presentCount + 1;
             ++written.writes;
+            ++m_surfaceWrites;
         }
         // Textures sampled by this draw still see the previous backing version; later ones must not.
         struct BackingWrite {
@@ -5102,6 +5136,8 @@ namespace Core::Gfx {
         // bytes match a previous conversion reuses its arrays (and the backend its upload).
         std::uint64_t directKey = 0;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> directSources;
+        std::vector<std::uint64_t> directVersions; // each source's snapshot version (0: read from guest memory)
+        std::uint64_t indexVersion = 0;
         std::vector<std::uint32_t> directLayout; // per read element: its binding's state, source and offset in it
         bool cacheDirect = false;
         if (directVertices && idx.size() >= 64) {
@@ -5150,13 +5186,14 @@ namespace Core::Gfx {
                 // derive them from those words alone), so the raw bytes identify the list.
                 if (indexed) {
                     const std::size_t indexBytes = std::size_t(count) * ((cmd.gpr[2] & 0xF) == 9 || (cmd.gpr[2] & 0xF) == 1 ? 4 : 2);
-                    const auto *bytes = bufferBytes(cmd.gpr[3], indexBytes);
-                    mix(bytes ? rangeHash(cmd.gpr[3], indexBytes, bytes) : contentHash(idx.data(), idx.size() * sizeof(idx[0])));
+                    const auto *bytes = bufferBytes(cmd.gpr[3], indexBytes, &indexVersion);
+                    mix(bytes ? rangeHash(cmd.gpr[3], indexBytes, bytes, indexVersion) : contentHash(idx.data(), idx.size() * sizeof(idx[0])));
                 }
+                directVersions.reserve(directSources.size());
                 for (const auto &[address, size]: directSources) {
-                    const auto *bytes = bufferBytes(address, size);
+                    const auto *bytes = bufferBytes(address, size, &directVersions.emplace_back());
                     mix(size);
-                    mix(bytes ? rangeHash(address, size, bytes) : 0);
+                    mix(bytes ? rangeHash(address, size, bytes, directVersions.back()) : 0);
                 }
                 // Admission counts sightings per draw site (its addresses), not per content:
                 // animated geometry has new content every frame but is still drawn twice by
@@ -5175,8 +5212,10 @@ namespace Core::Gfx {
                     auto &entry = found->second;
                     // The same index words read earlier this frame decoded to the same list.
                     const std::array<std::uint32_t, 4> indexDraw{cmd.gpr[1], cmd.gpr[2], cmd.gpr[3], cmd.gpr[4]};
-                    const bool sameIndexList = indexed && entry.validatedFrame == m_presentCount && entry.streamOutEpoch == m_streamOutWriteEpoch &&
-                                               entry.indexDraw == indexDraw && entry.sourceIndices.size() == idx.size();
+                    // Or in an earlier frame, when they come from the same snapshot version.
+                    const bool sameIndexList = indexed && entry.indexDraw == indexDraw && entry.sourceIndices.size() == idx.size() &&
+                                               ((entry.validatedFrame == m_presentCount && entry.streamOutEpoch == m_streamOutWriteEpoch) ||
+                                                (indexVersion && entry.indexVersion == indexVersion));
                     const bool inputsMatch = entry.mode == mode && entry.attributeStride == attributeStride && entry.semantics == m_vertexSemantics &&
                                              entry.fetchLayout == m_fetchLayout && entry.layout == directLayout &&
                                              (sameIndexList || std::ranges::equal(entry.sourceIndices, idx)) &&
@@ -5185,10 +5224,17 @@ namespace Core::Gfx {
                     bool bytesMatch = inputsMatch && entry.validatedFrame == m_presentCount && entry.streamOutEpoch == m_streamOutWriteEpoch &&
                                       std::ranges::equal(entry.sources, directSources,
                                                          [](const auto &cached, const auto &range) { return cached.first == range.first; });
+                    // Or they are read from the snapshot version they were compared with.
                     for (std::size_t i = 0; inputsMatch && !bytesMatch && i < directSources.size(); ++i) {
                         const auto &bytes = entry.sources[i].second;
+                        if (bytes.size() != directSources[i].second)
+                            break;
+                        if (directVersions[i] && entry.sources[i].first == directSources[i].first && entry.sourceVersions[i] == directVersions[i]) {
+                            bytesMatch = i + 1 == directSources.size();
+                            continue;
+                        }
                         const auto *current = bufferBytes(directSources[i].first, bytes.size());
-                        if (bytes.size() != directSources[i].second || !current || std::memcmp(current, bytes.data(), bytes.size()) != 0)
+                        if (!current || std::memcmp(current, bytes.data(), bytes.size()) != 0)
                             break;
                         bytesMatch = i + 1 == directSources.size();
                     }
@@ -5196,6 +5242,8 @@ namespace Core::Gfx {
                     if (bytesMatch) {
                         for (std::size_t i = 0; i < directSources.size(); ++i)
                             entry.sources[i].first = directSources[i].first;
+                        entry.sourceVersions = directVersions;
+                        entry.indexVersion = indexVersion;
                         entry.indexDraw = indexDraw;
                         entry.validatedFrame = m_presentCount;
                         entry.streamOutEpoch = m_streamOutWriteEpoch;
@@ -5285,6 +5333,8 @@ namespace Core::Gfx {
                     const auto *bytes = bufferBytes(address, size);
                     entry.sources.emplace_back(address, std::vector<std::uint8_t>(bytes, bytes + size));
                 }
+                entry.sourceVersions = directVersions;
+                entry.indexVersion = indexVersion;
                 entry.vertices = directArrays =
                         std::make_shared<const DirectVertices>(DirectVertices{std::move(directAttributes), std::move(directIndices)});
                 // Moved from: the views below read directArrays instead.

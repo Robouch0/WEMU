@@ -241,7 +241,9 @@ namespace Core::Gfx {
                     bool valid{};
             };
             AttributeFetch prepareAttributeFetch() const;
-            const std::uint8_t *bufferBytes(std::uint32_t address, std::size_t bytes = 1) const;
+            // version: the submitted snapshot's identity (Gx2BufferSnapshot::hash) when the range
+            // is read from one, else 0. Equal versions mean equal bytes.
+            const std::uint8_t *bufferBytes(std::uint32_t address, std::size_t bytes = 1, std::uint64_t *version = nullptr) const;
             std::vector<Gx2BufferSnapshot> m_bufferSnapshots;
             // Compact inputs and triangle indices of a draw with a GPU vertex program.
             struct DirectVertices {
@@ -257,6 +259,8 @@ namespace Core::Gfx {
                     std::array<Attrib, 8> attribs{};
                     unsigned attributeStride{}, mode{};
                     std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> sources; // guest ranges read
+                    std::vector<std::uint64_t> sourceVersions; // their snapshot versions when compared (0: none)
+                    std::uint64_t indexVersion{}; // snapshot version of the index words behind sourceIndices
                     // Draw words that select the index list: count, index type, index address, base vertex.
                     std::array<std::uint32_t, 4> indexDraw{};
                     std::shared_ptr<const DirectVertices> vertices;
@@ -269,9 +273,12 @@ namespace Core::Gfx {
             std::unordered_map<std::uint64_t, std::uint8_t> m_directVertexSeen; // key -> sightings, then changes
             // Content hashes of guest ranges read this frame, by address and size. A frame's bytes
             // stay fixed while it replays, except where stream output writes them, so split-screen
-            // and shadow passes that draw the same buffers again reuse the first hash.
-            std::uint64_t rangeHash(std::uint32_t address, std::size_t size, const std::uint8_t *bytes);
+            // and shadow passes that draw the same buffers again reuse the first hash. Ranges read
+            // from a submitted snapshot also keep their hash across frames while its version holds:
+            // static geometry is then hashed once instead of every frame.
+            std::uint64_t rangeHash(std::uint32_t address, std::size_t size, const std::uint8_t *bytes, std::uint64_t version = 0);
             std::unordered_map<std::uint64_t, std::uint64_t> m_rangeHashes;
+            std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> m_versionHashes; // range -> version, hash
             std::uint32_t m_rangeHashFrame{~0u};
             std::uint64_t m_rangeHashEpoch{};
             std::uint64_t m_directVertexBytes{}, m_directVertexClock{};
@@ -370,18 +377,19 @@ namespace Core::Gfx {
                     Surface surface;
                     std::vector<std::uint8_t> source, rgba;
                     std::uint32_t validatedFrame{~0u}; // source compared against guest memory during this present
-                    // Alias checks passed with this many view backings and CPU-written images; both
-                    // only grow, so equal counts in the same present skip the checks.
-                    std::size_t checkedBackings{}, checkedCpuWrites{};
+                    // Alias checks passed at this backing layout and count of CPU-written images
+                    // (which only grows): while both hold, later presents skip the checks.
+                    std::uint64_t checkedBackings{};
+                    std::size_t checkedCpuWrites{};
                     WriteValidation writes;
             };
             std::vector<std::shared_ptr<ArraySnapshot>> m_arraySnapshots;
             // Arrays found to alias rendered or CPU-written surfaces, under the same validity as a
-            // snapshot's fast path: every draw sampling them would otherwise rescan all backings.
+            // snapshot's alias checks: every draw sampling them would otherwise rescan all backings.
             struct ArrayRejection {
                     Surface surface;
-                    std::uint32_t frame{};
-                    std::size_t backings{}, cpuWrites{};
+                    std::uint64_t backings{};
+                    std::size_t cpuWrites{};
             };
             std::vector<ArrayRejection> m_arrayRejections;
             // Raw canonical bytes of an array whose layers all live in view backings, packed layer
@@ -415,6 +423,9 @@ namespace Core::Gfx {
                     std::vector<std::vector<std::uint8_t>> blockTexels;
                     bool blocksOnly{}, hasRenderedSources{};
                     std::size_t writtenSurfaceCount{};
+                    // Rendered-source checks passed at this m_surfaceWrites and bound color target.
+                    std::uint64_t checkedSurfaceWrites{~0ull}, checkedColorBytes{};
+                    std::uint32_t checkedColor{};
                     WriteValidation baseWrites, mipWrites;
                     std::size_t bytes() const
                     {
@@ -650,8 +661,12 @@ namespace Core::Gfx {
                     std::uint32_t writes{0};
             };
             std::unordered_map<std::uint32_t, WrittenSurface> m_cpuWrittenSurfaces;
+            std::uint64_t m_surfaceWrites{}; // advances with every WrittenSurface::writes
             std::unordered_set<std::uint64_t> m_surfaceAliasTraced;
             mutable std::unordered_map<SurfaceKey, std::vector<std::uint8_t>, SurfaceKeyHash> m_viewBackings;
+            // Bumped when a view backing is added or resized (backings are never removed): the
+            // guest ranges they cover are unchanged while it holds.
+            std::uint64_t m_backingLayout{};
             // Content version of each view backing, bumped by every write path (draws, clears,
             // resolved GPU versions). Textures read from a backing share one upload per version.
             struct BackingOwner {
