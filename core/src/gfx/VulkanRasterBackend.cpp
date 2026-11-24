@@ -199,11 +199,17 @@ namespace Core::Gfx {
                    : format == ColorFormat::R11G11B10Float ? VK_FORMAT_B10G11R11_UFLOAT_PACK32
                    : format == ColorFormat::RG32Float      ? VK_FORMAT_R32G32_SFLOAT
                    : format == ColorFormat::R32Float       ? VK_FORMAT_R32_SFLOAT
+                   : format == ColorFormat::R16Float       ? VK_FORMAT_R16_SFLOAT
+                   : format == ColorFormat::RG16Float      ? VK_FORMAT_R16G16_SFLOAT
+                   : format == ColorFormat::RGBA16Float    ? VK_FORMAT_R16G16B16A16_SFLOAT
                                                            : VK_FORMAT_R8G8B8A8_UNORM;
         }
         unsigned imageElementBytes(VkFormat format)
         {
-            return format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16u : format == VK_FORMAT_R32G32_SFLOAT ? 8u : 4u;
+            return format == VK_FORMAT_R32G32B32A32_SFLOAT                                            ? 16u
+                   : format == VK_FORMAT_R32G32_SFLOAT || format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u
+                   : format == VK_FORMAT_R16_SFLOAT                                               ? 2u
+                                                                                                  : 4u;
         }
         VkFormat blockVkFormat(TextureBlockFormat format)
         {
@@ -1248,6 +1254,8 @@ void main() {
                                                    : format == VK_FORMAT_R8G8_UNORM          ? 2
                                                    : format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16
                                                    : format == VK_FORMAT_R32G32_SFLOAT       ? 8
+                                                   : format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8
+                                                   : format == VK_FORMAT_R16_SFLOAT          ? 2
                                                                                              : 4;
                             return std::size_t(width) * bytes;
                         }
@@ -4899,7 +4907,7 @@ void main() {
                 (compressed &&
                  (compressedFormat == VK_FORMAT_UNDEFINED || array || texture.rendered || !texture.unorm8.empty() || !texture.rgba32.empty() ||
                   !texture.r32.empty() || !texture.r32Bytes.empty() || !texture.rgba32Bytes.empty() || !texture.rg32Bytes.empty() ||
-                  !texture.r11g11b10Bytes.empty() ||
+                  !texture.halfBytes.empty() || !texture.r11g11b10Bytes.empty() ||
                   texture.blocks.size() !=
                           std::uint64_t((texture.width + 3) / 4) * ((texture.height + 3) / 4) * blockElementBytes(compressedFormat))))
                 return reject("Invalid compressed base texture snapshot");
@@ -4908,7 +4916,7 @@ void main() {
             if (!texture.layers || texture.layers > 256 || (!array && texture.layers != 1) ||
                 (array && (texture.rendered || (texture.unorm8.empty() && texture.rgba32.empty() && texture.r32.empty() && texture.r32Bytes.empty() &&
                                                 texture.r11g11b10Bytes.empty() && texture.rgba32Bytes.empty() && texture.rg32Bytes.empty() &&
-                                                texture.renderedLayers.empty()))))
+                                                texture.halfBytes.empty() && texture.renderedLayers.empty()))))
                 return reject("Unsupported array texture snapshot");
             // Several levels (2D, array or cube) must stay resident; one level may also be packed
             // from CPU versions, which needs every layer's row pitch.
@@ -4943,6 +4951,12 @@ void main() {
             if (!texture.r32.empty() && (!texture.unorm8.empty() || !texture.rgba32.empty() ||
                                          texture.r32.size() != std::uint64_t(texture.width) * texture.height * texture.layers))
                 return reject("Invalid R32 texture snapshot");
+            if (!texture.halfBytes.empty() &&
+                (!halfFloatFormat(texture.halfFormat) || !texture.unorm8.empty() || !texture.rgba32.empty() || !texture.r32.empty() ||
+                 !texture.r32Bytes.empty() || !texture.rgba32Bytes.empty() || !texture.rg32Bytes.empty() || !texture.r11g11b10Bytes.empty() ||
+                 texture.halfPitch < texture.width ||
+                 std::uint64_t(texture.halfPitch) * texture.height * texture.layers * colorElementBytes(texture.halfFormat) > texture.halfBytes.size()))
+                return reject("Invalid half-float texture snapshot");
             if (!texture.rg32Bytes.empty() &&
                 (!texture.unorm8.empty() || !texture.rgba32.empty() || !texture.r32.empty() || !texture.r32Bytes.empty() ||
                  !texture.rgba32Bytes.empty() || !texture.r11g11b10Bytes.empty() || texture.rg32Pitch < texture.width ||
@@ -5281,6 +5295,11 @@ void main() {
                     texture.rg32Bytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
                     texture.rg32Pitch = texture.unorm8Pitch;
                     texture.unorm8 = {};
+                } else if (halfFloatFormat(texture.renderedFormat)) {
+                    texture.halfBytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
+                    texture.halfPitch = texture.unorm8Pitch;
+                    texture.halfFormat = texture.renderedFormat;
+                    texture.unorm8 = {};
                 } else if (texture.renderedFormat == ColorFormat::R32Float) {
                     texture.r32Bytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
                     texture.r32Pitch = texture.unorm8Pitch;
@@ -5350,6 +5369,11 @@ void main() {
                     texture.rg32Bytes = packed;
                     texture.rg32Pitch = texture.width;
                     texture.unorm8 = {};
+                } else if (halfFloatFormat(texture.renderedFormat)) {
+                    texture.halfBytes = packed;
+                    texture.halfPitch = texture.width;
+                    texture.halfFormat = texture.renderedFormat;
+                    texture.unorm8 = {};
                 } else if (texture.renderedFormat == ColorFormat::R32Float) {
                     texture.r32Bytes = packed;
                     texture.r32Pitch = texture.width;
@@ -5379,6 +5403,7 @@ void main() {
                                        : !texture.r32.empty() || !texture.r32Bytes.empty() ? VK_FORMAT_R32_SFLOAT
                                        : !texture.r11g11b10Bytes.empty()                   ? VK_FORMAT_B10G11R11_UFLOAT_PACK32
                                        : !texture.rg32Bytes.empty()                        ? VK_FORMAT_R32G32_SFLOAT
+                                       : !texture.halfBytes.empty()                        ? colorVkFormat(texture.halfFormat)
                                        : texture.unorm8.empty()                            ? VK_FORMAT_R32G32B32A32_SFLOAT
                                        : texture.unorm8Channels == 1                       ? VK_FORMAT_R8_UNORM
                                        : texture.unorm8Channels == 2                       ? VK_FORMAT_R8G8_UNORM
@@ -5455,7 +5480,7 @@ void main() {
                 continue;
             }
             if (((resident || residentArray) && !texture.renderedDepth && texture.renderedFormat != ColorFormat::RGBA8) ||
-                !texture.rgba32Bytes.empty() || !texture.rg32Bytes.empty() || !texture.r11g11b10Bytes.empty()) {
+                !texture.rgba32Bytes.empty() || !texture.rg32Bytes.empty() || !texture.halfBytes.empty() || !texture.r11g11b10Bytes.empty()) {
                 const auto channel = [&](unsigned c) {
                     constexpr VkComponentSwizzle channels[]{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,
                                                             VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE};
@@ -5466,9 +5491,11 @@ void main() {
                 const bool packed = textureFormat == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
                 uploaded.snapshot = packed                         ? std::as_bytes(texture.r11g11b10Bytes)
                                     : !texture.rg32Bytes.empty() ? std::as_bytes(texture.rg32Bytes)
+                                    : !texture.halfBytes.empty() ? std::as_bytes(texture.halfBytes)
                                                                  : std::as_bytes(texture.rgba32Bytes);
                 uploaded.sourcePitch = packed                         ? std::size_t(texture.r11g11b10Pitch) * 4
                                        : !texture.rg32Bytes.empty() ? std::size_t(texture.rg32Pitch) * 8
+                                       : !texture.halfBytes.empty() ? std::size_t(texture.halfPitch) * colorElementBytes(texture.halfFormat)
                                                                     : std::size_t(texture.rgba32Pitch) * 16;
                 textures.push_back(std::move(uploaded));
                 continue;

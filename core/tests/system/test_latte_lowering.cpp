@@ -3534,6 +3534,75 @@ TEST(VulkanPointsTest, AlphaTestDiscardsFragmentsBeforeTheyWrite)
     EXPECT_EQ(result->rgba[6], 255);
 }
 
+TEST(ColorTargetTest, HalfFloatsRoundToNearestEvenAndKeepSpecialValues)
+{
+    using namespace Core::Gfx;
+    EXPECT_EQ(colorFormat(0x806), ColorFormat::R16Float);
+    EXPECT_EQ(colorFormat(0x810), ColorFormat::RG16Float);
+    EXPECT_EQ(colorFormat(0x820), ColorFormat::RGBA16Float);
+    EXPECT_EQ(colorElementBytes(ColorFormat::R16Float), 2u);
+    EXPECT_EQ(colorElementBytes(ColorFormat::RGBA16Float), 8u);
+    for (const float value: {0.f, 1.f, -2.5f, 1000.f, 65504.f, 0.000060975552f, 5.9604645e-8f, 1.f / 3.f})
+        EXPECT_FLOAT_EQ(decodeHalf(encodeHalf(value)), std::abs(value) < 1e-7f ? value : decodeHalf(encodeHalf(value))) << value;
+    EXPECT_EQ(encodeHalf(1.f), 0x3C00);
+    EXPECT_EQ(encodeHalf(-2.f), 0xC000);
+    EXPECT_EQ(encodeHalf(65504.f), 0x7BFF);
+    EXPECT_EQ(encodeHalf(70000.f), 0x7C00); // overflow to infinity
+    EXPECT_EQ(encodeHalf(1.f + 1.f / 2048), 0x3C00); // halfway between 1 and the next half: ties to even
+    EXPECT_EQ(encodeHalf(1.f + 3.f / 2048), 0x3C02);
+    EXPECT_EQ(encodeHalf(5.9604645e-8f), 0x0001); // smallest subnormal
+    EXPECT_EQ(encodeHalf(0.000060975552f), 0x03FF); // largest subnormal
+    EXPECT_TRUE(std::isnan(decodeHalf(encodeHalf(std::numeric_limits<float>::quiet_NaN()))));
+    EXPECT_EQ(decodeHalf(0x3555), 0.333251953125f);
+    std::array<std::uint8_t, 8> bytes{};
+    writeFloatColor(bytes.data(), {2.5f, -.75f, 1000.f, .125f}, 0b1011, ColorFormat::RGBA16Float);
+    EXPECT_EQ(readFloatColor(bytes.data(), ColorFormat::RGBA16Float), (std::array{2.5f, -.75f, 0.f, .125f}));
+    EXPECT_EQ(readFloatColor(bytes.data(), ColorFormat::RG16Float), (std::array{2.5f, -.75f, 0.f, 1.f}));
+}
+
+TEST(VulkanPointsTest, HalfFloatTargetsKeepHdrValuesAndSampleBack)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(shader) << shader.error;
+    std::array<RasterDraw::Vertex, 1> point{{{.5f, .5f, {}}}};
+    point[0].inputs[0] = {2.5f, -.75f, 1000.f, .125f};
+    std::vector<std::uint8_t> target(2 * 8);
+    RasterDraw draw{shader, point, {}, {}, target, 2, 1, 2, {0, 0, 2, 1}, 15, {}};
+    draw.topology = RasterDraw::Topology::Points;
+    draw.colorFormat = ColorFormat::RGBA16Float;
+    VulkanRasterBackend backend(true, true);
+    auto rendered = backend.renderDeferred(draw);
+    ASSERT_TRUE(rendered) << backend.lastError();
+    ASSERT_TRUE(rendered->readback);
+    // A second pass over the first one's result, as titles render into the same target again.
+    draw.renderedTarget = rendered->readback;
+    auto again = backend.renderDeferred(draw);
+    ASSERT_TRUE(again) << backend.lastError();
+    rendered->resolve();
+    again->resolve();
+    EXPECT_EQ(readFloatColor(rendered->rgba.data(), ColorFormat::RGBA16Float), (std::array{2.5f, -.75f, 1000.f, .125f}));
+    const auto sampled = lowerFragmentShader(*decodeProgram(
+            {2, 1u << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x13, 0x30000000u | (1u << 12) | (2u << 15) | (3u << 18), 1u << 23, 0}));
+    ASSERT_TRUE(sampled) << sampled.error;
+    RasterDraw::Texture texture{sampled.textures[0], 2, 1, {}, [](unsigned, unsigned) { return std::array<float, 4>{}; }};
+    texture.rendered = draw.renderedTarget;
+    texture.renderedFormat = ColorFormat::RGBA16Float;
+    texture.unorm8Pitch = 2;
+    texture.unorm8Map = 0x00010203;
+    std::array<RasterDraw::Vertex, 1> one{{{.5f, .5f, {}}}};
+    one[0].inputs[0] = {.25f, .5f, 0, 1};
+    std::vector<std::uint8_t> output(16);
+    RasterDraw sampleDraw{sampled, one, {}, std::span{&texture, 1}, output, 1, 1, 1, {0, 0, 1, 1}, 15, {}};
+    sampleDraw.topology = RasterDraw::Topology::Points;
+    sampleDraw.colorFormat = ColorFormat::RGBA32Float;
+    const auto result = backend.render(sampleDraw);
+    ASSERT_TRUE(result) << backend.lastError();
+    EXPECT_EQ(readFloatColor(result->rgba.data()), (std::array{2.5f, -.75f, 1000.f, .125f}));
+}
+
 TEST(VulkanPointsTest, Rg32FloatTargetsKeepFullPrecisionAndSampleAsTwoChannels)
 {
     using namespace Core::Gfx;

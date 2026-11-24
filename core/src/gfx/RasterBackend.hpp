@@ -85,6 +85,11 @@ namespace Core::Gfx {
                     // Little-endian RG32 float texels (B 0, A 1 before component mapping), pitch in texels.
                     std::span<const std::uint8_t> rg32Bytes;
                     unsigned rg32Pitch{};
+                    // Little-endian half-float texels in halfFormat (missing channels read 0, alpha 1),
+                    // pitch in texels.
+                    std::span<const std::uint8_t> halfBytes;
+                    unsigned halfPitch{};
+                    ColorFormat halfFormat{ColorFormat::RGBA16Float};
                     // Original guest resource, independent of the base-only upload.
                     // Zero mip count means unknown, so it cannot prove LOD invariance.
                     unsigned sourceMipCount{}, sourceFirstMip{};

@@ -5405,6 +5405,10 @@ namespace Core::Gfx {
                         } else if (colorFormat(surface.format) == ColorFormat::RG32Float) {
                             texture.rg32Bytes = *layers;
                             texture.rg32Pitch = surface.width;
+                        } else if (halfFloatFormat(colorFormat(surface.format))) {
+                            texture.halfBytes = *layers;
+                            texture.halfPitch = surface.width;
+                            texture.halfFormat = colorFormat(surface.format);
                         } else if (colorFormat(surface.format) == ColorFormat::R32Float) {
                             texture.r32Bytes = *layers;
                             texture.r32Pitch = surface.width;
@@ -5688,6 +5692,10 @@ namespace Core::Gfx {
                         } else if (colorFormat(surface.format) == ColorFormat::RG32Float) {
                             textures.back().rg32Bytes = *backing;
                             textures.back().rg32Pitch = surface.pitch;
+                        } else if (halfFloatFormat(colorFormat(surface.format))) {
+                            textures.back().halfBytes = *backing;
+                            textures.back().halfPitch = surface.pitch;
+                            textures.back().halfFormat = colorFormat(surface.format);
                         } else if (colorFormat(surface.format) == ColorFormat::R32Float) {
                             textures.back().r32Bytes = *backing;
                             textures.back().r32Pitch = surface.pitch;
