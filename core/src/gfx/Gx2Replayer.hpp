@@ -183,6 +183,9 @@ namespace Core::Gfx {
                     std::vector<std::uint8_t> stencil;
                     std::shared_ptr<RasterReadback> pendingStencil;
                     std::optional<std::uint8_t> stencilClear;
+                    // Color was drawn over this memory since the last depth write: texture reads use
+                    // the color. Kept rather than erased, as queued draws may still read the pixels.
+                    bool aliasedByColor{};
                     // Identity of the current pixels for the backend's upload cache (snapshotOwner).
                     // Dropped whenever pixels change, so an unchanged depth texture skips re-upload
                     // and byte comparison.
@@ -197,6 +200,8 @@ namespace Core::Gfx {
                     DepthFormat format{DepthFormat::Float32};
             };
             // applyClear = false leaves a pending clear in DepthBacking::clear (pixels are stale).
+            void dropDepthAliases(const Surface &color);
+            [[nodiscard]] bool liveDepthBacking(const SurfaceKey &key) const;
             DepthBacking *depthBacking(const Surface &s, bool resolve = true, bool applyClear = true) const;
             // Current versions of an array view's layers when at least one was rendered as its own
             // surface (a pending GPU version); layers never rendered come from guest memory.

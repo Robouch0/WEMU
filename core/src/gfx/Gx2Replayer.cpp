@@ -791,6 +791,7 @@ namespace Core::Gfx {
             return;
         // A clear still pending is replaced, never written.
         if (auto *backing = depthBacking(s, false, false)) {
+            backing->aliasedByColor = false;
             if (flags & 1) {
                 backing->pending.reset();
                 backing->clear = quantizeDepth(depth, backing->format);
@@ -990,7 +991,7 @@ namespace Core::Gfx {
             auto key = makeSurfaceKey(*view);
             if (depthLayers) {
                 key.format = view->format;
-                auto *backing = m_depthBackings.contains(key) ? depthBacking(*view, false) : nullptr;
+                auto *backing = liveDepthBacking(key) ? depthBacking(*view, false) : nullptr;
                 if (!backing)
                     return {};
                 if (backing->pending) {
@@ -1899,7 +1900,7 @@ namespace Core::Gfx {
         auto depthKey = makeSurfaceKey(s);
         depthKey.format = s.format;
         const std::vector<float> *depthPixels = depthFeedback;
-        if (!depthPixels && m_depthBackings.contains(depthKey))
+        if (!depthPixels && liveDepthBacking(depthKey))
             if (const auto *backing = depthBacking(s))
                 depthPixels = &backing->pixels;
         const auto format = colorFormat(s.format);
@@ -2215,8 +2216,34 @@ namespace Core::Gfx {
         return parseSurface(cmd.gpr[0]);
     }
 
+    // A depth buffer's memory reused as a color target (MK8 blurs its shadow maps through one)
+    // holds the color from then on: its depth backing is stale until depth is written there again,
+    // and texture reads must see the color instead. A depth buffer this draw tests against stays
+    // current; one merely left bound (as during MK8's blur) does not.
+    void Gx2Replayer::dropDepthAliases(const Surface &color)
+    {
+        if (m_depthBackings.empty() || !color.imagePtr)
+            return;
+        const std::uint64_t begin = color.imagePtr;
+        const std::uint64_t end = begin + std::uint64_t(color.pitch) * color.height * colorElementBytes(colorFormat(color.format));
+        for (auto it = m_depthBackings.begin(); it != m_depthBackings.end();) {
+            const std::uint64_t base = it->first.imagePtr;
+            const std::uint64_t bytes = std::uint64_t(it->first.pitch) * it->first.height * depthElementBytes(it->second.format);
+            if (base < end && begin < base + bytes && !(m_depthTest && it->first.imagePtr == m_depth.imagePtr))
+                it->second.aliasedByColor = true;
+            ++it;
+        }
+    }
+
+    bool Gx2Replayer::liveDepthBacking(const SurfaceKey &key) const
+    {
+        const auto found = m_depthBackings.find(key);
+        return found != m_depthBackings.end() && !found->second.aliasedByColor;
+    }
+
     void Gx2Replayer::clearSurface(const Surface &original, const float rgba[4])
     {
+        dropDepthAliases(original);
         const auto s = attachmentSurface(original);
         if (!s.imagePtr)
             return;
@@ -2370,7 +2397,7 @@ namespace Core::Gfx {
         // UNORM formats reach sample() for every texel unless a depth backing serves them.
         auto depthKey = makeSurfaceKey(s);
         depthKey.format = s.format;
-        if (m_depthBackings.contains(depthKey))
+        if (liveDepthBacking(depthKey))
             return false;
         const auto first = values.size();
         values.resize(first + std::size_t(width) * height * 4);
@@ -3368,6 +3395,8 @@ namespace Core::Gfx {
             m_stats.skipNoTarget++;
             return;
         }
+        if (writableColors)
+            dropDepthAliases(m_color);
         std::uint8_t *target = nullptr;
         std::shared_ptr<RasterReadback> renderedTarget;
         if (useViewBacking()) {
@@ -3388,6 +3417,8 @@ namespace Core::Gfx {
         // A pending clear goes to native draws as a value (cleared on the GPU, not uploaded);
         // CPU readers below apply it first (prepareSoftwareInputs).
         auto *drawDepth = m_depthTest ? depthBacking(m_depth, false, false) : nullptr;
+        if (drawDepth && m_depthWrite)
+            drawDepth->aliasedByColor = false;
         auto *drawStencil = m_stencilTest ? depthBacking(m_depth, false, false) : nullptr;
         // Software raster and copied-back native results write drawDepth->pixels during this call.
         struct DepthWrites {
@@ -5451,7 +5482,7 @@ namespace Core::Gfx {
                 }
                 auto depthKey = makeSurfaceKey(surface);
                 depthKey.format = surface.format;
-                if (m_depthBackings.contains(depthKey) && surface.dimension == 5) {
+                if (liveDepthBacking(depthKey) && surface.dimension == 5) {
                     // A depth array rendered layer by layer (shadow cascades): every layer is its
                     // own depth backing. Resident layers go to the backend as they are.
                     std::vector<Surface> slices;
@@ -5491,7 +5522,7 @@ namespace Core::Gfx {
                     texture.r32 = packed;
                     continue;
                 }
-                if (m_depthBackings.contains(depthKey)) {
+                if (liveDepthBacking(depthKey)) {
                     auto *depthTexture = depthBacking(surface, !residentTextures);
                     if (!depthTexture) {
                         supported = false;
