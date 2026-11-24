@@ -8,13 +8,23 @@
 #include <cstring>
 
 namespace Core::Gfx {
-    enum class ColorFormat { RGBA8, RGBA32Float, R11G11B10Float };
-    constexpr unsigned colorElementBytes(ColorFormat format) { return format == ColorFormat::RGBA32Float ? 16u : 4u; }
+    enum class ColorFormat { RGBA8, RGBA32Float, R11G11B10Float, RG32Float, R32Float };
+    constexpr unsigned colorElementBytes(ColorFormat format)
+    {
+        return format == ColorFormat::RGBA32Float ? 16u : format == ColorFormat::RG32Float ? 8u : 4u;
+    }
     // 0x820 (R16G16B16A16_FLOAT) stays RGBA8: MK8 renders its environment probe in that format, and
     // keeping its HDR range overexposed every reflection compared with the console's output.
     constexpr ColorFormat colorFormat(unsigned gx2Format)
     {
-        return gx2Format == 0x823 ? ColorFormat::RGBA32Float : gx2Format == 0x816 ? ColorFormat::R11G11B10Float : ColorFormat::RGBA8;
+        // 0x81E (R32G32_FLOAT) and 0x80E (R32_FLOAT, also a depth format) keep full precision: MK8
+        // renders and blurs shadow depths through them, and eight bits per channel turned its
+        // shadow edges into bands and saw teeth.
+        return gx2Format == 0x823   ? ColorFormat::RGBA32Float
+               : gx2Format == 0x816 ? ColorFormat::R11G11B10Float
+               : gx2Format == 0x81E ? ColorFormat::RG32Float
+               : gx2Format == 0x80E ? ColorFormat::R32Float
+                                    : ColorFormat::RGBA8;
     }
     // Unsigned five-bit exponent, bias 15; R/G have six fraction bits, B has five.
     inline float decodeUnsignedFloat(unsigned bits, unsigned fractionBits)
@@ -82,8 +92,8 @@ namespace Core::Gfx {
                     std::uint32_t(bytes[0]) | (std::uint32_t(bytes[1]) << 8) | (std::uint32_t(bytes[2]) << 16) | (std::uint32_t(bytes[3]) << 24);
             return {decodeUnsignedFloat(bits & 0x7FF, 6), decodeUnsignedFloat((bits >> 11) & 0x7FF, 6), decodeUnsignedFloat(bits >> 22, 5), 1.f};
         }
-        std::array<float, 4> value;
-        std::memcpy(value.data(), bytes, sizeof(value));
+        std::array<float, 4> value{0, 0, 0, 1};
+        std::memcpy(value.data(), bytes, (format == ColorFormat::R32Float ? 1 : format == ColorFormat::RG32Float ? 2 : 4) * sizeof(float));
         return value;
     }
     inline void writeFloatColor(std::uint8_t *bytes, const std::array<float, 4> &value, unsigned mask, ColorFormat format = ColorFormat::RGBA32Float)
@@ -98,7 +108,7 @@ namespace Core::Gfx {
                 bytes[b] = bits >> (b * 8);
             return;
         }
-        for (unsigned c = 0; c < 4; ++c)
+        for (unsigned c = 0; c < (format == ColorFormat::R32Float ? 1u : format == ColorFormat::RG32Float ? 2u : 4u); ++c)
             if (mask & (1u << c))
                 std::memcpy(bytes + c * sizeof(float), &value[c], sizeof(float));
     }

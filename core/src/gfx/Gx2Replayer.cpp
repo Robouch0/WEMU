@@ -1938,7 +1938,7 @@ namespace Core::Gfx {
                 }
                 return mapped;
             }
-            if (format != ColorFormat::RGBA8 && s.width && s.height && m_mem) {
+            if (format != ColorFormat::RGBA8 && !depthPixels && s.width && s.height && m_mem) {
                 std::array<float, 4> raw{};
                 const auto offset = floatBacking ? (std::size_t(y) * s.pitch + x) * elementBytes
                                                  : tiledElementOffset(x, y, s.pitch, elementBytes * 8, s.tileMode, s.swizzle);
@@ -5366,6 +5366,13 @@ namespace Core::Gfx {
                         } else if (colorFormat(surface.format) == ColorFormat::RGBA32Float) {
                             texture.rgba32Bytes = *layers;
                             texture.rgba32Pitch = surface.width;
+                        } else if (colorFormat(surface.format) == ColorFormat::RG32Float) {
+                            texture.rg32Bytes = *layers;
+                            texture.rg32Pitch = surface.width;
+                        } else if (colorFormat(surface.format) == ColorFormat::R32Float) {
+                            texture.r32Bytes = *layers;
+                            texture.r32Pitch = surface.width;
+                            texture.r32Map = surface.compMap;
                         } else {
                             texture.unorm8 = *layers;
                             texture.unorm8Pitch = surface.width;
@@ -5642,6 +5649,13 @@ namespace Core::Gfx {
                         if (surface.format == 0x816) {
                             textures.back().r11g11b10Bytes = *backing;
                             textures.back().r11g11b10Pitch = surface.pitch;
+                        } else if (colorFormat(surface.format) == ColorFormat::RG32Float) {
+                            textures.back().rg32Bytes = *backing;
+                            textures.back().rg32Pitch = surface.pitch;
+                        } else if (colorFormat(surface.format) == ColorFormat::R32Float) {
+                            textures.back().r32Bytes = *backing;
+                            textures.back().r32Pitch = surface.pitch;
+                            textures.back().r32Map = surface.compMap;
                         } else {
                             textures.back().rgba32Bytes = *backing;
                             textures.back().rgba32Pitch = surface.pitch;

@@ -82,6 +82,9 @@ namespace Core::Gfx {
                     bool renderedDepth{};
                     std::span<const std::uint8_t> rgba32Bytes;
                     unsigned rgba32Pitch{};
+                    // Little-endian RG32 float texels (B 0, A 1 before component mapping), pitch in texels.
+                    std::span<const std::uint8_t> rg32Bytes;
+                    unsigned rg32Pitch{};
                     // Original guest resource, independent of the base-only upload.
                     // Zero mip count means unknown, so it cannot prove LOD invariance.
                     unsigned sourceMipCount{}, sourceFirstMip{};

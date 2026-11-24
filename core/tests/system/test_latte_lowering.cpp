@@ -3495,6 +3495,68 @@ TEST(VulkanPointsTest, FloatPointsBlendWithoutClampingAndPreserveMasksPaddingAnd
     EXPECT_EQ(readFloatColor(result->rgba.data()), (std::array{1.25f, -.75f, 4.5f, .125f}));
 }
 
+TEST(VulkanPointsTest, Rg32FloatTargetsKeepFullPrecisionAndSampleAsTwoChannels)
+{
+    using namespace Core::Gfx;
+    // Shadow depths need more than eight bits: GX2 0x81E is R32G32_FLOAT.
+    EXPECT_EQ(colorFormat(0x81E), ColorFormat::RG32Float);
+    EXPECT_EQ(colorElementBytes(ColorFormat::RG32Float), 8u);
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(shader) << shader.error;
+    std::array<RasterDraw::Vertex, 4> points{{{1.5f, .5f, {}}, {1.5f, .5f, {}}, {3.5f, 1.5f, {}}, {-.5f, .5f, {}}}};
+    for (auto &v: points)
+        v.inputs[0] = {2.f, -.5f, .25f, 1.f};
+    std::vector<std::uint8_t> target(6 * 2 * 8);
+    for (unsigned i = 0; i < 12; ++i)
+        writeFloatColor(target.data() + i * 8, {.3333333f, 12345.678f, .75f, .125f}, 15, ColorFormat::RG32Float);
+    RasterDraw draw{shader, points, {}, {}, target, 4, 2, 6, {1, 0, 2, 2}, 7, {true, 1, 1, 0, 1, 1, 0, {}}};
+    draw.topology = RasterDraw::Topology::Points;
+    draw.colorFormat = ColorFormat::RG32Float;
+    VulkanRasterBackend backend(true, true);
+    auto first = backend.renderDeferred(draw);
+    ASSERT_TRUE(first) << backend.lastError();
+    ASSERT_TRUE(first->readback);
+    draw.renderedTarget = first->readback;
+    auto second = backend.renderDeferred(draw);
+    ASSERT_TRUE(second) << backend.lastError();
+    first->resolve();
+    second->resolve();
+    // Additive blending in full float precision (two points hit texel 1 per draw); only R and G exist.
+    const auto add = [](std::array<float, 4> value, unsigned times) {
+        for (unsigned i = 0; i < times; ++i)
+            value = {value[0] + 2.f, value[1] - .5f, 0.f, 1.f};
+        return value;
+    };
+    const std::array<float, 4> initial{.3333333f, 12345.678f, 0.f, 1.f};
+    for (unsigned i = 0; i < 12; ++i) {
+        const auto a = readFloatColor(first->rgba.data() + i * 8, ColorFormat::RG32Float);
+        const auto b = readFloatColor(second->rgba.data() + i * 8, ColorFormat::RG32Float);
+        EXPECT_EQ(a, i == 1 ? add(initial, 2) : initial);
+        EXPECT_EQ(b, i == 1 ? add(initial, 4) : initial);
+    }
+    // Sampled as a texture: R and G, then B 0 and A 1, here swapped by the component map.
+    const auto sampled = lowerFragmentShader(*decodeProgram(
+            {2, 1u << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x13, 0x30000000u | (1u << 12) | (2u << 15) | (3u << 18), 1u << 23, 0}));
+    ASSERT_TRUE(sampled) << sampled.error;
+    RasterDraw::Texture texture{sampled.textures[0], 4, 2, {}, [](unsigned, unsigned) { return std::array<float, 4>{}; }};
+    texture.rendered = draw.renderedTarget;
+    texture.renderedFormat = ColorFormat::RG32Float;
+    texture.unorm8Pitch = 6;
+    texture.unorm8Map = 0x03010002;
+    std::array<RasterDraw::Vertex, 1> one{{{.5f, .5f, {}}}};
+    one[0].inputs[0] = {.375f, .25f, 0, 1};
+    std::vector<std::uint8_t> output(16);
+    RasterDraw sampleDraw{sampled, one, {}, std::span{&texture, 1}, output, 1, 1, 1, {0, 0, 1, 1}, 15, {}};
+    sampleDraw.topology = RasterDraw::Topology::Points;
+    sampleDraw.colorFormat = ColorFormat::RGBA32Float;
+    const auto result = backend.render(sampleDraw);
+    ASSERT_TRUE(result) << backend.lastError();
+    const auto texel = add(initial, 2);
+    EXPECT_EQ(readFloatColor(result->rgba.data()), (std::array{1.f, texel[1], texel[0], 0.f}));
+}
+
 TEST(LatteLoweringTest, FragmentKcacheWindowsUseBanksAndOffsetsWhileConstantFileStaysIndependent)
 {
     using namespace Core::Gfx;
