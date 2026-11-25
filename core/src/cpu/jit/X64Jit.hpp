@@ -41,6 +41,9 @@ namespace Core::Jit {
             std::uint8_t *ramBias{}; // r12: host address of guest address 0 in main RAM
             const void *slowPages{}; // r14: Memory's slow-page bitmap
             std::uint8_t *stackHost{}; // host address of Memory::STACK_BASE
+            std::uint8_t *lockedCache{}; // host address of core 0's locked cache; the others follow
+            const std::uint64_t *codePages{}; // Memory's decoded-code page bits
+            std::atomic<std::uint32_t> *pageWrites{}; // Memory's per-page write counters
             std::uint64_t scratch{}; // spill slot of slow paths
             ExitReason reason{};
             std::uint32_t exitPc{};

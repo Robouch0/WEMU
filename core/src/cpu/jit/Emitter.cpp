@@ -213,12 +213,14 @@ namespace Core::Jit {
 
         bool terminated = false;
         for (m_index = 0; m_index < m_count; ++m_index) {
+            m_instructionOffsets.push_back(getSize());
             m_pc = pc + m_index * kInstructionBytes;
             m_current = instrs[m_index];
             m_crLive = m_crInEdx;
             m_crInEdx = false;
             const EncodedInstruction ei(m_current.raw);
             const InstructionID id = m_current.id;
+            m_stackBased = ei.ra == 1; // every load and store form takes its base from RA
             const std::uint32_t mask = m_layout.nativeMask;
             // A native branch ends the block itself: it chains to the next block on every path.
             if ((mask & FamilyBranch) && emitBranch(ei, id)) {
@@ -244,6 +246,7 @@ namespace Core::Jit {
         if (!terminated)
             exitTo(pc + m_count * kInstructionBytes);
 
+        m_coldOffset = getSize();
         L(budget);
         mov(dword[r15 + CTX(exitPc)], pc);
         mov(dword[r15 + CTX(reason)], code(ExitReason::Budget));
@@ -443,6 +446,7 @@ namespace Core::Jit {
                     break;
             }
         };
+        stackFirst(bytes, done, access);
         lea(edx, ptr[rcx + minus(Memory::ApplicationCode)]);
         cmp(edx, m_layout.ramBytes - bytes);
         ja(other, T_NEAR);
@@ -450,13 +454,16 @@ namespace Core::Jit {
         L(done);
         Xbyak::Label &fault = exitBefore();
         cold([this, &other, &done, &fault, access, bytes, signExtend] {
-            Xbyak::Label helper;
+            Xbyak::Label helper, notStack;
             L(other);
             lea(edx, ptr[rcx + minus(Memory::STACK_BASE)]);
             cmp(edx, Memory::STACK_SIZE - bytes);
-            ja(helper, T_NEAR);
+            ja(notStack, T_NEAR);
             mov(r8, qword[r15 + CTX(stackHost)]);
             access(r8 + rdx);
+            jmp(done, T_NEAR);
+            L(notStack);
+            lockedCache(bytes, helper, access);
             jmp(done, T_NEAR);
             L(helper);
             mov(dword[r15 + CTX(scratch)], ecx);
@@ -471,6 +478,45 @@ namespace Core::Jit {
             mov(ecx, dword[r15 + CTX(scratch)]);
             jmp(done, T_NEAR);
         });
+    }
+
+    void Emitter::stackFirst(const unsigned bytes, Xbyak::Label &done, const std::function<void(const Xbyak::RegExp &)> &access)
+    {
+        // Accesses based on r1 (the stack pointer: frames, saved registers, locals) almost always
+        // hit the stack, which the main-RAM check sends out of line: test it first, inline.
+        if (!m_stackBased)
+            return;
+        Xbyak::Label &notStack = newLabel();
+        lea(edx, ptr[rcx + minus(Memory::STACK_BASE)]);
+        cmp(edx, Memory::STACK_SIZE - bytes);
+        ja(notStack);
+        mov(r8, qword[r15 + CTX(stackHost)]);
+        access(r8 + rdx);
+        jmp(done, T_NEAR);
+        L(notStack);
+    }
+
+    void Emitter::lockedCache(const unsigned bytes, Xbyak::Label &miss, const std::function<void(const Xbyak::RegExp &)> &access)
+    {
+        // The cores' caches sit kLockedCacheStride apart in guest space and back to back on the
+        // host: guest offset (core, byte) -> host core * LOCKED_CACHE_SIZE + byte.
+        constexpr std::uint32_t stride = Memory::LOCKED_CACHE_BASES[1] - Memory::LOCKED_CACHE_BASES[0];
+        static_assert(Memory::LOCKED_CACHE_BASES[2] - Memory::LOCKED_CACHE_BASES[1] == stride && (stride & (stride - 1)) == 0);
+        constexpr unsigned strideShift = std::countr_zero(stride);
+        constexpr unsigned sizeShift = std::countr_zero(Memory::LOCKED_CACHE_SIZE);
+        static_assert((1u << sizeShift) == Memory::LOCKED_CACHE_SIZE);
+        lea(edx, ptr[rcx + minus(Memory::LOCKED_CACHE_BASES[0])]);
+        cmp(edx, (Memory::LOCKED_CACHE_BASES.size() - 1) * stride + Memory::LOCKED_CACHE_SIZE - bytes);
+        ja(miss, T_NEAR);
+        mov(r8d, edx);
+        and_(r8d, stride - 1);
+        cmp(r8d, Memory::LOCKED_CACHE_SIZE - bytes);
+        ja(miss, T_NEAR);
+        shr(edx, strideShift);
+        shl(edx, sizeShift);
+        add(edx, r8d);
+        mov(r8, qword[r15 + CTX(lockedCache)]);
+        access(r8 + rdx);
     }
 
     void Emitter::store(const unsigned bytes, const std::function<void()> &tail, const bool replayOnCodeWrite)
@@ -493,6 +539,7 @@ namespace Core::Jit {
                     break;
             }
         };
+        stackFirst(bytes, done, access);
         lea(edx, ptr[rcx + minus(Memory::ApplicationCode)]);
         cmp(edx, m_layout.ramBytes - bytes);
         ja(slow, T_NEAR);
@@ -517,13 +564,41 @@ namespace Core::Jit {
         Xbyak::Label &fault = exitBefore();
         Xbyak::Label &after = replayOnCodeWrite ? fault : exitAfter();
         cold([this, &slow, &done, &fault, &after, access, bytes, tail, replayOnCodeWrite] {
-            Xbyak::Label helper;
+            Xbyak::Label helper, notRam, notStack;
             L(slow);
+            // A watched page without decoded code: store, then advance its write counter like
+            // Memory::noteStore. Code pages and page-crossing stores take the helper. edx still
+            // holds the RAM offset.
+            cmp(edx, m_layout.ramBytes - bytes);
+            ja(notRam, T_NEAR);
+            mov(r8d, edx);
+            shr(r8d, Memory::kCodePageShift);
+            if (bytes > 1) {
+                mov(r9d, edx);
+                and_(r9d, (1u << Memory::kCodePageShift) - 1);
+                cmp(r9d, (1u << Memory::kCodePageShift) - bytes);
+                ja(helper, T_NEAR);
+            }
+            mov(r9, qword[r15 + CTX(codePages)]);
+            mov(r10d, r8d);
+            shr(r10d, 6);
+            mov(r9, qword[r9 + r10 * 8]);
+            bt(r9, r8);
+            jc(helper, T_NEAR);
+            access(r12 + rcx);
+            mov(r9, qword[r15 + CTX(pageWrites)]);
+            lock();
+            add(dword[r9 + r8 * 4], 1);
+            jmp(done, T_NEAR);
+            L(notRam);
             lea(edx, ptr[rcx + minus(Memory::STACK_BASE)]);
             cmp(edx, Memory::STACK_SIZE - bytes);
-            ja(helper, T_NEAR);
+            ja(notStack, T_NEAR);
             mov(r8, qword[r15 + CTX(stackHost)]);
             access(r8 + rdx);
+            jmp(done, T_NEAR);
+            L(notStack);
+            lockedCache(bytes, helper, access);
             jmp(done, T_NEAR);
             L(helper);
             mov(dword[r15 + CTX(scratch)], ecx);

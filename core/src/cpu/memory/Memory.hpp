@@ -233,6 +233,12 @@ namespace Core {
             // One bit per main-RAM page holding decoded code or watched data. Generated code stores
             // directly only into clear pages and sends the others through write().
             [[nodiscard]] const std::atomic<std::uint64_t> *slowPages() const noexcept { return m_slowPages; }
+            // For generated code that tracks stores itself (as noteStore does): a slow page whose
+            // code bit is clear only needs its write counter advanced after the store.
+            [[nodiscard]] const std::uint64_t *codePageBits() const noexcept { return m_codePages.data(); }
+            [[nodiscard]] std::atomic<std::uint32_t> *pageWriteCounters() noexcept { return m_tracking->pageWrites.data(); }
+            // The cores' locked caches, LOCKED_CACHE_SIZE bytes each, back to back.
+            [[nodiscard]] std::uint8_t *lockedCacheData() noexcept { return reinterpret_cast<std::uint8_t *>(m_lockedCache.data()); }
             [[nodiscard]] bool codeWritten() const noexcept { return m_codeWritten; }
             [[nodiscard]] std::uint64_t codeEpoch() const noexcept { return m_codeEpoch; }
             void clearCodeWritten() noexcept { m_codeWritten = false; }

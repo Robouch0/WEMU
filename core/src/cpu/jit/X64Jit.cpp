@@ -136,6 +136,9 @@ namespace Core::Jit {
                 context.ramBias = reinterpret_cast<std::uint8_t *>(ramBias); // NOLINT(performance-no-int-to-ptr)
                 context.stackHost = cpu.m_memory.hostPtr(Memory::STACK_BASE, Memory::STACK_SIZE);
                 context.slowPages = cpu.m_memory.slowPages();
+                context.lockedCache = cpu.m_memory.lockedCacheData();
+                context.codePages = cpu.m_memory.codePageBits();
+                context.pageWrites = cpu.m_memory.pageWriteCounters();
                 layout.cpu = offset(&cpu);
                 layout.pc = offset(&cpu.m_pc);
                 layout.nextPc = offset(&cpu.m_nextPc);
@@ -338,15 +341,20 @@ namespace Core::Jit {
         *slot = {0};
         if (!d.buffer.writable(d.cursor, kBlockReserve))
             return false;
-        std::size_t size = 0;
+        std::size_t size = 0, coldOffset = 0;
         std::uint32_t calloutCount = 0;
         std::vector<Link> links;
+        std::vector<std::size_t> offsets;
         try {
             Emitter e(d.cursor, kBlockReserve, d.layout, d.stubs);
             e.emitBlock(pc, instrs, stores, slot);
             size = e.getSize();
             links = e.links();
             calloutCount = e.callouts();
+            if (d.perfMap) {
+                offsets = e.instructionOffsets();
+                coldOffset = e.coldOffset();
+            }
             d.stats.instructions += instrs.size();
             d.stats.callouts += e.callouts();
         } catch (const Xbyak::Error &error) {
@@ -362,7 +370,20 @@ namespace Core::Jit {
             block.memoryWords.push_back(std::byteswap(instr.raw));
             block.ids.push_back(instr.id);
         }
-        d.name(block.code, size, std::format("ppc_{:08x}", pc + Memory::ApplicationCode));
+        if (d.perfMap && !offsets.empty()) {
+            // One symbol per guest instruction (block, instruction pc, mnemonic), then the block's
+            // out-of-line code, so samples resolve to the instructions that cost them.
+            const auto guestPc = pc + Memory::ApplicationCode;
+            for (std::size_t i = 0; i < offsets.size(); ++i) {
+                const auto end = i + 1 < offsets.size() ? offsets[i + 1] : coldOffset;
+                if (end > offsets[i])
+                    d.name(block.code + offsets[i], end - offsets[i],
+                           std::format("ppc_{:08x}+{:08x}_{}", guestPc, guestPc + i * kInstructionBytes, instructionIDToString(instrs[i].id)));
+            }
+            d.name(block.code + coldOffset, size - coldOffset, std::format("ppc_{:08x}_cold", guestPc));
+        } else {
+            d.name(block.code, size, std::format("ppc_{:08x}", pc + Memory::ApplicationCode));
+        }
         d.install(pc, block.code);
         Impl::Block &stored = d.blocks.insert_or_assign(pc, std::move(block)).first->second;
         // Link this block's exits to compiled targets (itself included), and the jumps that

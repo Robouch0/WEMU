@@ -119,7 +119,7 @@ class X64JitTest : public InstructionTest {
 
         struct Outcome {
                 GuestState state;
-                std::vector<std::uint8_t> data, stack, codeData;
+                std::vector<std::uint8_t> data, stack, codeData, lockedCache;
                 std::uint64_t retired{};
                 bool running{}, failed{};
         };
@@ -201,12 +201,24 @@ class X64JitTest : public InstructionTest {
             return out;
         }
 
+        // Every core's locked cache, in Memory's host order.
+        std::vector<std::uint8_t> lockedCacheBytes() const
+        {
+            std::vector<std::uint8_t> out;
+            for (const auto base: Core::Memory::LOCKED_CACHE_BASES) {
+                const auto core = bytes(base, Core::Memory::LOCKED_CACHE_SIZE);
+                out.insert(out.end(), core.begin(), core.end());
+            }
+            return out;
+        }
+
         Outcome capture(const std::uint64_t retired) const
         {
             return {GuestState::capture(*cpu),
                     bytes(kData, kDataBytes),
                     bytes(kStack, kWindowBytes),
                     bytes(kCodeData, kWindowBytes / 4),
+                    lockedCacheBytes(),
                     retired,
                     cpu->m_running,
                     cpu->m_failed};
@@ -218,6 +230,9 @@ class X64JitTest : public InstructionTest {
             std::memcpy(cpu->m_memory.hostPtr(kData, kDataBytes), o.data.data(), kDataBytes);
             std::memcpy(cpu->m_memory.hostPtr(kStack, kWindowBytes), o.stack.data(), kWindowBytes);
             std::memcpy(cpu->m_memory.hostPtr(kCodeData, kWindowBytes / 4), o.codeData.data(), kWindowBytes / 4);
+            for (std::size_t core = 0; core < Core::Memory::LOCKED_CACHE_BASES.size(); ++core)
+                std::memcpy(cpu->m_memory.hostPtr(Core::Memory::LOCKED_CACHE_BASES[core], Core::Memory::LOCKED_CACHE_SIZE),
+                            o.lockedCache.data() + core * Core::Memory::LOCKED_CACHE_SIZE, Core::Memory::LOCKED_CACHE_SIZE);
             cpu->m_memory.clearCodeWritten();
             cpu->m_running = o.running;
             cpu->m_failed = o.failed;
@@ -245,12 +260,13 @@ class X64JitTest : public InstructionTest {
 
             const bool same = expected.state == actual.state && expected.retired == actual.retired && expected.running == actual.running &&
                               expected.failed == actual.failed && expected.data == actual.data && expected.stack == actual.stack &&
-                              expected.codeData == actual.codeData;
+                              expected.codeData == actual.codeData && expected.lockedCache == actual.lockedCache;
             EXPECT_TRUE(same) << std::format("block 0x{:08X} ({} words): {}, retired {} vs {}, running {} vs {}, memory {}/{}/{}", words[0],
                                              words.size(), expected.state.diff(actual.state), expected.retired, actual.retired, expected.running,
                                              actual.running, expected.data == actual.data ? "same" : "DIFF",
                                              expected.stack == actual.stack ? "same" : "DIFF",
-                                             expected.codeData == actual.codeData ? "same" : "DIFF");
+                                             expected.codeData == actual.codeData ? "same" : "DIFF") +
+                                         (expected.lockedCache == actual.lockedCache ? "" : ", locked cache DIFF");
             restore(start);
         }
 

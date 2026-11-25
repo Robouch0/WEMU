@@ -93,6 +93,10 @@ namespace Core::Jit {
             [[nodiscard]] std::vector<Link> links() const;
             // Instructions of the block left to their call-out.
             [[nodiscard]] std::uint32_t callouts() const { return m_callouts; }
+            // Code offset where each guest instruction starts (WEMU_JIT_PERF_MAP); out-of-line
+            // code follows the last instruction's exit.
+            [[nodiscard]] const std::vector<std::size_t> &instructionOffsets() const { return m_instructionOffsets; }
+            [[nodiscard]] std::size_t coldOffset() const { return m_coldOffset; }
 
         private:
             // Per-family native emitters; false leaves the instruction to its call-out. A branch
@@ -148,6 +152,11 @@ namespace Core::Jit {
             // ecx = (RA|0) + D or (RA|0) + RB; update forms always add RA.
             void effectiveAddress(const EncodedInstruction &i, bool indexed, bool update);
             void store(unsigned bytes, const std::function<void()> &tail = {}, bool replayOnCodeWrite = false);
+            // Out-of-line access of `bytes` at a locked-cache address in ecx through `access`; jumps
+            // to `miss` otherwise. Clobbers edx and r8.
+            void lockedCache(unsigned bytes, Xbyak::Label &miss, const std::function<void(const Xbyak::RegExp &)> &access);
+            // With m_stackBased, an inline stack-range access that jumps to `done`; clobbers edx, r8.
+            void stackFirst(unsigned bytes, Xbyak::Label &done, const std::function<void(const Xbyak::RegExp &)> &access);
 
             // Block ends: spin-yield bookkeeping, then a linkable jump to a constant pc, or an inline
             // lookup of the pc in eax.
@@ -171,11 +180,14 @@ namespace Core::Jit {
                     const Xbyak::Label *jump, *fallback;
             };
             std::vector<PendingLink> m_pendingLinks;
+            std::vector<std::size_t> m_instructionOffsets;
+            std::size_t m_coldOffset{};
             std::uint32_t m_blockPc{}, m_pc{}, m_index{}, m_count{}, m_callouts{};
             GuestInstruction m_current{};
             // CR in edx: set by integer compares and record forms (their last write), so a bc right
             // after them tests the register instead of reloading CR.
             bool m_crRecorded{}, m_crInEdx{}, m_crLive{};
             bool m_stores{};
+            bool m_stackBased{}; // the current access's base register is r1
     };
 } // namespace Core::Jit
