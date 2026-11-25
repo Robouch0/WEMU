@@ -28,7 +28,7 @@ namespace Core::Gfx {
                             produced.push_back(range);
                 };
                 rememberBindings();
-                for (const auto &command: stream.commands()) {
+                stream.forEachBufferCommand([&](const Gx2Command &command) {
                     if (command.type == Gx2Cmd::SetContextState) {
                         if (m_context)
                             m_contexts[m_context] = m_state;
@@ -64,7 +64,7 @@ namespace Core::Gfx {
                                                    std::uint64_t(command.gpr[3]) + std::uint64_t(count) * (type == 1 || type == 9 ? 4 : 2));
                         }
                     }
-                }
+                });
                 std::sort(requested.begin(), requested.end());
                 std::vector<Range> ranges;
                 for (const auto &[begin, end]: requested) {

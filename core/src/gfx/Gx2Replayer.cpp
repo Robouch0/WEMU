@@ -6900,7 +6900,7 @@ namespace Core::Gfx {
                               written.format & 0x3F, written.tileMode, view.width, view.height, view.pitch, view.format & 0x3F, view.tileMode);
         };
         bool presented = false, drcPresented = false;
-        for (const auto &cmd: stream.commands()) {
+        for (const auto &cmd: stream.sequence()) {
             // Pure register/snapshot bindings can run ahead of skinning. Guest memory reads
             // and writes synchronize overlapping outputs; other commands form conservative
             // barriers, including clears, texture bindings, presentation and graphics draws.
@@ -6912,7 +6912,7 @@ namespace Core::Gfx {
                         break;
                     case Gx2Cmd::SetVertexUniformBlock:
                     case Gx2Cmd::SetPixelUniformBlock:
-                        flushStreamOut(cmd.gpr[2], std::uint64_t(cmd.payload.size()) * 4);
+                        flushStreamOut(cmd.gpr[2], std::uint64_t(stream.uniformBlock(cmd).size()) * 4);
                         break;
                     case Gx2Cmd::SetStreamOutContext:
                     case Gx2Cmd::SaveStreamOutContext:
@@ -7269,9 +7269,10 @@ namespace Core::Gfx {
                     // this swap a 1.0f identity row reads back as the denormal 4.6e-41 and every
                     // transform collapses to the origin.
                     // Blocks are rebound for nearly every draw: swap into the bank's existing storage.
-                    if (cmd.gpr[0] < m_vsBlocks.size() && !cmd.payload.empty()) {
+                    // Their words come from the frame-end snapshot of the bound range.
+                    if (const auto &payload = stream.uniformBlock(cmd); cmd.gpr[0] < m_vsBlocks.size() && !payload.empty()) {
                         auto &block = m_vsBlocks[cmd.gpr[0]];
-                        block.resize(cmd.payload.size());
+                        block.resize(payload.size());
                         const auto address = cmd.gpr[2];
                         const auto bytes = std::uint64_t(block.size()) * 4;
                         const bool produced = std::any_of(m_streamOutWrites.begin(), m_streamOutWrites.end(), [&](const auto &range) {
@@ -7281,13 +7282,13 @@ namespace Core::Gfx {
                             for (unsigned i = 0; i < block.size(); ++i)
                                 block[i] = std::byteswap(m_mem->read<std::uint32_t>(address + i * 4));
                         else
-                            std::ranges::transform(cmd.payload, block.begin(), [](std::uint32_t word) { return std::byteswap(word); });
+                            std::ranges::transform(payload, block.begin(), [](std::uint32_t word) { return std::byteswap(word); });
                     }
                     break;
                 case Gx2Cmd::SetPixelUniformBlock:
-                    if (cmd.gpr[0] < m_psBlocks.size() && !cmd.payload.empty()) {
+                    if (const auto &payload = stream.uniformBlock(cmd); cmd.gpr[0] < m_psBlocks.size() && !payload.empty()) {
                         auto &block = m_psBlocks[cmd.gpr[0]];
-                        block.resize(cmd.payload.size());
+                        block.resize(payload.size());
                         const auto address = cmd.gpr[2];
                         const auto bytes = std::uint64_t(block.size()) * 4;
                         const bool produced = std::any_of(m_streamOutWrites.begin(), m_streamOutWrites.end(), [&](const auto &range) {
@@ -7297,7 +7298,7 @@ namespace Core::Gfx {
                             for (unsigned i = 0; i < block.size(); ++i)
                                 block[i] = std::byteswap(m_mem->read<std::uint32_t>(address + i * 4));
                         else
-                            std::ranges::transform(cmd.payload, block.begin(), [](std::uint32_t word) { return std::byteswap(word); });
+                            std::ranges::transform(payload, block.begin(), [](std::uint32_t word) { return std::byteswap(word); });
                         if (m_trace)
                             Utils::Log::error("[GX2TRACE] setPsBlock loc={} bytes={} words={}", cmd.gpr[0], cmd.gpr[1], block.size());
                     }

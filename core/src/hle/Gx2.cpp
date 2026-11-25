@@ -293,7 +293,7 @@ namespace {
         }
         return *g_openListsCached;
     }
-    using CapturedList = std::vector<Core::Gfx::Gx2Command>;
+    using CapturedList = Core::Gfx::Gx2CommandList;
     // Recorded lists by guest buffer address. Titles keep thousands of buffers (MK8: ~22k) and
     // call a few hundred of them thousands of times per frame, so a direct-mapped cache of
     // lookups, absent buffers included, sits in front of the map. Every insert and erase goes
@@ -542,15 +542,24 @@ namespace {
         }
         // Titles rebind the same small structs every frame (textures, samplers, targets): a capture
         // equal to the last one from the same call and address shares its words instead of
-        // allocating. Payloads are copy-on-write, so sharing them is safe.
+        // allocating. Payloads are copy-on-write, so sharing them is safe. A direct-mapped table:
+        // a colliding call and address only costs one allocation.
         constexpr std::uint32_t kSharedPayloadWords = 64;
-        static std::unordered_map<std::uint64_t, Core::Gfx::Gx2Payload> lastPayloads;
+        struct SharedPayload {
+                std::uint64_t key{~std::uint64_t{0}};
+                Core::Gfx::Gx2Payload payload;
+        };
+        static std::array<SharedPayload, 4096> lastPayloads;
         const bool shareable = words && words <= kSharedPayloadWords && type != Core::Gfx::Gx2Cmd::ClearBuffersEx;
         const auto *shareSource = ptr && shareable ? std::as_const(cpu.m_memory).hostPtr(ptr, std::size_t(words) * 4) : nullptr;
         if (shareSource) {
-            if (lastPayloads.size() >= 4096)
-                lastPayloads.clear();
-            auto &last = lastPayloads[(std::uint64_t(type) << 32) | ptr];
+            const auto key = (std::uint64_t(type) << 32) | ptr;
+            auto &entry = lastPayloads[((key ^ (key >> 29)) * 0x9E3779B97F4A7C15ull) >> 52];
+            if (entry.key != key) {
+                entry.key = key;
+                entry.payload.clear();
+            }
+            auto &last = entry.payload;
             const auto &lastWords = last.words(); // const access: never detaches shared words
             bool same = lastWords.size() == words;
             for (std::uint32_t i = 0; same && i < words; i++) {
@@ -674,66 +683,60 @@ namespace {
             frameHost.bufferSnapshots->capture(Core::Gfx::gx2Stream(), cpu.m_memory);
         }
         // Uniform BLOCKS are bound before the game fills them (the GPU reads at submission), so
-        // their call-time payload snapshot is premature — refresh from memory now, at frame end.
-        static const bool regProbe = std::getenv("WEMU_GX2_REG_PROBE") != nullptr;
-        // Every refresh reads memory at this same point, so commands binding the same block
-        // (address and size) share one snapshot: draws rebind a few blocks hundreds of times.
-        static std::unordered_map<std::uint64_t, Core::Gfx::Gx2Payload> refreshed;
-        for (auto &c: Core::Gfx::gx2Stream().mutableCommands()) {
-            // Probe (WEMU_GX2_REG_PROBE): if a reg upload's source memory holds different data at
-            // frame end than it did at call time, the title fills the buffer after binding (would
-            // need frame-end snapshots for regs too). Logs first few diffs.
-            if ((c.type == Core::Gfx::Gx2Cmd::SetVertexUniformReg || c.type == Core::Gfx::Gx2Cmd::SetPixelUniformReg) && !c.payload.empty()) {
-                if (!regProbe)
-                    continue;
-                static int regDiffs = 0;
-                if (regDiffs < 8) {
-                    try {
-                        for (std::uint32_t i = 0; i < c.payload.size(); i++) {
-                            const auto now = cpu.m_memory.read<std::uint32_t>(c.gpr[2] + i * 4);
-                            if (now != c.payload[i]) {
-                                regDiffs++;
-                                Utils::Log::error("[GX2PROBE] reg upload off={} ptr=0x{:08X} changed after call: word{} {:08X}->{:08X}", c.gpr[0],
-                                                  c.gpr[2], i, c.payload[i], now);
-                                break;
-                            }
-                        }
-                    } catch (const Core::MemoryException &e) {
-                        Utils::Log::debug("[GX2PROBE] Cannot inspect guest memory: {}", e.what());
-                    }
-                }
-                continue;
-            }
-            if (c.type != Core::Gfx::Gx2Cmd::SetVertexUniformBlock && c.type != Core::Gfx::Gx2Cmd::SetPixelUniformBlock)
-                continue;
+        // their call-time payload snapshot is premature — snapshot each bound range from memory
+        // now, at frame end, once: draws rebind a few blocks hundreds of times. Replay reads the
+        // blocks from these snapshots (Gx2CommandStream::uniformBlock).
+        auto &frameStream = Core::Gfx::gx2Stream();
+        auto &uniforms = frameStream.uniformSnapshots();
+        uniforms.clear();
+        frameStream.forEachUniformBlock([&](const Core::Gfx::Gx2Command &c) {
             const std::uint32_t words = std::min<std::uint32_t>(c.gpr[1] / 4, 0x1000);
             if (!c.gpr[2] || !words)
-                continue;
+                return;
+            const auto [slot, inserted] = uniforms.try_emplace(Core::Gfx::uniformBlockKey(c));
+            if (!inserted)
+                return;
             if (const auto *source = std::as_const(cpu.m_memory).hostPtr(c.gpr[2], std::size_t(words) * 4)) {
-                const auto key = (std::uint64_t(c.gpr[2]) << 32) | words;
-                if (const auto found = refreshed.find(key); found != refreshed.end()) {
-                    c.payload = found->second;
-                    continue;
-                }
-                // Blocks spliced from display lists share their recorded words: detach once.
-                auto &payload = c.payload.overwrite(words);
+                auto &payload = slot->second.overwrite(words);
                 for (std::uint32_t i = 0; i < words; i++) {
                     std::uint32_t word;
                     std::memcpy(&word, source + std::size_t(i) * 4, 4);
                     payload[i] = std::byteswap(word);
                 }
-                refreshed.emplace(key, c.payload);
-                continue;
+                return;
             }
-            c.payload.clear();
             try {
                 for (std::uint32_t i = 0; i < words; i++)
-                    c.payload.push_back(cpu.m_memory.read<std::uint32_t>(c.gpr[2] + i * 4));
+                    slot->second.push_back(cpu.m_memory.read<std::uint32_t>(c.gpr[2] + i * 4));
             } catch (const Core::MemoryException &) {
-                c.payload.clear();
+                slot->second.clear();
             }
-        }
-        refreshed.clear(); // The stream owns this frame's snapshots now.
+        });
+        // Probe (WEMU_GX2_REG_PROBE): if a reg upload's source memory holds different data at
+        // frame end than it did at call time, the title fills the buffer after binding (would
+        // need frame-end snapshots for regs too). Logs first few diffs.
+        static const bool regProbe = std::getenv("WEMU_GX2_REG_PROBE") != nullptr;
+        if (regProbe)
+            for (const auto &c: frameStream.sequence()) {
+                if ((c.type != Core::Gfx::Gx2Cmd::SetVertexUniformReg && c.type != Core::Gfx::Gx2Cmd::SetPixelUniformReg) || c.payload.empty())
+                    continue;
+                static int regDiffs = 0;
+                if (regDiffs >= 8)
+                    break;
+                try {
+                    for (std::uint32_t i = 0; i < c.payload.size(); i++) {
+                        const auto now = cpu.m_memory.read<std::uint32_t>(c.gpr[2] + i * 4);
+                        if (now != c.payload[i]) {
+                            regDiffs++;
+                            Utils::Log::error("[GX2PROBE] reg upload off={} ptr=0x{:08X} changed after call: word{} {:08X}->{:08X}", c.gpr[0],
+                                              c.gpr[2], i, c.payload[i], now);
+                            break;
+                        }
+                    }
+                } catch (const Core::MemoryException &e) {
+                    Utils::Log::debug("[GX2PROBE] Cannot inspect guest memory: {}", e.what());
+                }
+            }
         auto &host = hostReplayState();
         if (!host.replayer)
             host.replayer = std::make_unique<Core::Gfx::Gx2Replayer>();
@@ -1457,12 +1460,12 @@ namespace {
         const auto list = std::make_shared<const CapturedList>(std::move(open.commands));
         g_displayLists.set(buf, list);
         g_dlStats.ends++;
-        g_dlStats.recorded += list->size();
-        if (list->empty())
+        g_dlStats.recorded += list->commands.size();
+        if (list->commands.empty())
             g_dlStats.emptyLists++;
         if ((g_dlStats.ends % 2000) == 0)
             dlReport();
-        cpu.m_gpr[3] = kDlBytesPerCmd * (static_cast<std::uint32_t>(list->size()) + 1);
+        cpu.m_gpr[3] = kDlBytesPerCmd * (static_cast<std::uint32_t>(list->commands.size()) + 1);
     }
 
     // GX2CallDisplayList(void *buffer, u32 size) / GX2DirectCallDisplayList: splice the recorded
@@ -1474,10 +1477,10 @@ namespace {
             // Splicing only appends to the stream or a distinct open recording.
             // It cannot modify this completed list, so avoid a second payload copy.
             const auto &list = *found;
-            const auto &cmds = *list;
+            const auto &cmds = list->commands;
             g_dlStats.hits++;
             g_dlStats.spliced += cmds.size();
-            const auto draws = std::uint64_t(std::ranges::count_if(cmds, [](const auto &c) { return isDrawCmd(c.type); }));
+            const std::uint64_t draws = list->draws;
             g_dlStats.splicedDraws += draws;
             if (auto &lists = openLists(cpu); !lists.empty()) {
                 g_dlStats.recDraws += draws;
@@ -1753,14 +1756,14 @@ void CopyGx2DisplayListState(std::uint32_t destination, std::uint32_t source, st
     const auto *found = g_displayLists.find(source);
     const auto commands = found ? *found : nullptr;
     g_displayLists.erase(destination);
-    if (!commands || bytes < std::uint64_t(kDlBytesPerCmd) * (commands->size() + 1))
+    if (!commands || bytes < std::uint64_t(kDlBytesPerCmd) * (commands->commands.size() + 1))
         return;
     g_displayLists.set(destination, commands);
     static const bool trace = std::getenv("WEMU_GX2_DL_COPY_TRACE") != nullptr;
     static unsigned reports{};
     if (trace && reports++ < 64)
         Utils::Log::error("[GX2DL_COPY] frame={} source={:08X} destination={:08X} bytes={} commands={}", g_swapCount, source, destination, bytes,
-                          commands->size());
+                          commands->commands.size());
 }
 
 void Core::Gx2::onBufferAllocatorReturn(Interpreter &cpu)

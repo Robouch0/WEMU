@@ -61,47 +61,81 @@ TEST(Gx2PayloadTest, CopiesShareWordsUntilOneIsWritten)
     EXPECT_EQ(spliced.payload.begin(), spliced.payload.end());
 }
 
-TEST(Gx2PayloadTest, SplicedListsShareWordsWithoutReferencesAndCopiesOwnThem)
+TEST(Gx2CommandStreamTest, SplicedListsAreReferencedInOrderAndFlattenedOnDemand)
 {
-    auto list = std::make_shared<std::vector<Gx2Command>>();
-    list->push_back(Gx2Command{Gx2Cmd::SetVertexUniformBlock, {0, 12}, {.5f}});
-    list->back().payload = {1, 2, 3};
-    list->push_back(Gx2Command{Gx2Cmd::DrawEx, {4}});
-    const auto *words = std::as_const(list->front()).payload.data();
-    std::shared_ptr<const std::vector<Gx2Command>> recorded = std::move(list);
+    std::vector<Gx2Command> recorded{Gx2Command{Gx2Cmd::SetVertexUniformBlock, {0, 12, 0x1000}, {.5f}}, Gx2Command{Gx2Cmd::DrawEx, {4}}};
+    recorded[0].payload = {1, 2, 3};
+    const auto list = std::make_shared<const Gx2CommandList>(std::move(recorded));
+    EXPECT_EQ(list->uniformBlocks, std::vector<std::uint32_t>{0});
+    EXPECT_EQ(list->draws, 1u);
+    const auto build = [&](Gx2CommandStream &stream) {
+        stream.push(Gx2Command{Gx2Cmd::ClearColor});
+        stream.append(list);
+        stream.push(Gx2Command{Gx2Cmd::SetPixelUniformBlock, {1, 4, 0x2000}});
+        stream.append(list);
+    };
     Gx2CommandStream stream, again;
-    for (auto *frame: {&stream, &again}) {
-        frame->append(recorded);
-        frame->append(recorded);
-    }
-    ASSERT_EQ(stream.size(), 4u);
-    const auto &view = stream.commands()[0];
-    EXPECT_EQ(view.type, Gx2Cmd::SetVertexUniformBlock);
-    EXPECT_EQ(view.gpr[1], 12u);
-    EXPECT_EQ(view.fpr[0], .5f);
-    EXPECT_EQ(view.payload.data(), words);
-    EXPECT_TRUE(view.payload.shared());
-    EXPECT_TRUE(stream.commands()[1].payload.empty());
-    // Frames spliced from the same list compare equal by payload identity.
-    EXPECT_TRUE(again.sameContent(stream));
-    // A refresh of a spliced command detaches it and leaves the recording intact.
-    again.mutableCommands()[0].payload.overwrite(1)[0] = 9;
-    EXPECT_EQ(recorded->front().payload, Gx2Payload({1, 2, 3}));
-    EXPECT_EQ(again.commands()[0].payload, Gx2Payload({9}));
-    EXPECT_FALSE(again.sameContent(stream));
-    // Copies and moves of a view own the words: they stay valid once the streams and list are gone.
-    auto copy = stream.commands()[2];
-    auto moved = std::move(again.mutableCommands()[2]);
-    EXPECT_TRUE(again.commands()[2].payload.empty());
+    build(stream);
+    build(again);
+    ASSERT_EQ(stream.size(), 6u);
+    std::vector<Gx2Cmd> types;
+    for (const auto &command: stream.sequence())
+        types.push_back(command.type);
+    EXPECT_EQ(types, (std::vector{Gx2Cmd::ClearColor, Gx2Cmd::SetVertexUniformBlock, Gx2Cmd::DrawEx, Gx2Cmd::SetPixelUniformBlock,
+                                  Gx2Cmd::SetVertexUniformBlock, Gx2Cmd::DrawEx}));
+    // The list's commands are walked in place, not copied.
+    auto at = stream.sequence().begin();
+    ++at;
+    EXPECT_EQ(&*at, &list->commands[0]);
+    unsigned bindings = 0;
+    stream.forEachUniformBlock([&](const Gx2Command &) { ++bindings; });
+    EXPECT_EQ(bindings, 3u);
+    EXPECT_TRUE(stream.sameContent(again));
+    // Frame-end snapshots stand in for a binding's call-time words.
+    EXPECT_EQ(stream.uniformBlock(list->commands[0]), Gx2Payload({1, 2, 3}));
+    stream.uniformSnapshots()[uniformBlockKey(list->commands[0])] = Gx2Payload({7, 8, 9});
+    EXPECT_EQ(stream.uniformBlock(list->commands[0]), Gx2Payload({7, 8, 9}));
+    EXPECT_FALSE(stream.sameContent(again));
+    EXPECT_NE(stream.contentHash(), again.contentHash());
+    again.uniformSnapshots()[uniformBlockKey(list->commands[0])] = Gx2Payload({7, 8, 9});
+    EXPECT_TRUE(stream.sameContent(again));
+    EXPECT_EQ(stream.contentHash(), again.contentHash());
+    // A flat view copies the spliced commands (sharing their words) and stays in order.
+    const auto &flat = again.commands();
+    ASSERT_EQ(flat.size(), 6u);
+    EXPECT_EQ(flat[4].type, Gx2Cmd::SetVertexUniformBlock);
+    EXPECT_EQ(std::as_const(flat[4]).payload.data(), std::as_const(list->commands[0]).payload.data());
+    EXPECT_TRUE(stream.sameContent(again));
+    // Writing a copy detaches it and leaves the recording intact.
+    again.mutableCommands()[1].payload.overwrite(1)[0] = 9;
+    EXPECT_EQ(list->commands[0].payload, Gx2Payload({1, 2, 3}));
+    EXPECT_FALSE(stream.sameContent(again));
+    again.push(Gx2Command{Gx2Cmd::DrawEx});
+    EXPECT_EQ(again.size(), 7u);
     stream.clear();
-    again.clear();
-    recorded.reset();
-    EXPECT_EQ(std::as_const(copy).payload.data(), words);
-    EXPECT_EQ(copy.payload, Gx2Payload({1, 2, 3}));
-    EXPECT_EQ(moved.payload, Gx2Payload({1, 2, 3}));
-    EXPECT_TRUE(copy.payload.shared()); // copy and moved hold the only two references
-    moved.payload.clear();
-    EXPECT_FALSE(copy.payload.shared());
+    EXPECT_TRUE(stream.empty());
+    EXPECT_EQ(stream.sequence().begin(), stream.sequence().end());
+}
+
+TEST(Gx2CommandStreamTest, BufferCommandsKeepSubmissionOrderAcrossSplicedLists)
+{
+    const auto list = std::make_shared<const Gx2CommandList>(
+            std::vector{Gx2Command{Gx2Cmd::SetAttribBuffer}, Gx2Command{Gx2Cmd::DrawEx}, Gx2Command{Gx2Cmd::DrawIndexedEx}});
+    EXPECT_EQ(list->bufferCommands, (std::vector<std::uint32_t>{0, 2}));
+    Gx2CommandStream stream;
+    stream.push(Gx2Command{Gx2Cmd::SetContextState});
+    stream.push(Gx2Command{Gx2Cmd::ClearColor});
+    stream.append(list);
+    stream.push(Gx2Command{Gx2Cmd::SetStreamOutBuffer});
+    const auto visited = [&] {
+        std::vector<Gx2Cmd> types;
+        stream.forEachBufferCommand([&](const Gx2Command &command) { types.push_back(command.type); });
+        return types;
+    };
+    const std::vector expected{Gx2Cmd::SetContextState, Gx2Cmd::SetAttribBuffer, Gx2Cmd::DrawIndexedEx, Gx2Cmd::SetStreamOutBuffer};
+    EXPECT_EQ(visited(), expected);
+    EXPECT_EQ(stream.commands().size(), 6u); // flattened
+    EXPECT_EQ(visited(), expected);
 }
 
 TEST(Gx2CommandStreamTest, SameContentMatchesTheFrameHash)
