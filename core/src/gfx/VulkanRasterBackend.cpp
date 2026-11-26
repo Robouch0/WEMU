@@ -4842,8 +4842,10 @@ void main() {
             return reject("Invalid compact vertex attributes");
         const auto vertices = vertexCount(draw);
         const auto drawnVertices = draw.indices.empty() ? vertices : draw.indices.size();
-        if ((!draw.indices.empty() && (draw.topology != RasterDraw::Topology::Triangles || draw.indices.size() > std::size_t{262144} * 3 ||
-                                       std::any_of(draw.indices.begin(), draw.indices.end(), [&](auto i) { return i >= vertices; }))) ||
+        if ((!draw.indices.empty() &&
+             (draw.topology != RasterDraw::Topology::Triangles || draw.indices.size() > std::size_t{262144} * 3 ||
+              (draw.indexBound ? draw.indexBound > vertices
+                               : std::any_of(draw.indices.begin(), draw.indices.end(), [&](auto i) { return i >= vertices; })))) ||
             (draw.topology == RasterDraw::Topology::Triangles && drawnVertices % 3) || vertices > 262144 || draw.constants.size() > 1024 ||
             draw.uniforms.size() != draw.shader.uniforms.size() * 4 || draw.uniforms.size() > 2048 ||
             draw.textures.size() != draw.shader.textures.size() + (draw.vertexStage.shader ? draw.vertexStage.shader->textures.size() : 0) ||

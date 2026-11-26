@@ -162,6 +162,8 @@ namespace Core::Gfx {
             // Triangle-list indices into vertices; empty draws vertices in order. Shared corners are
             // then built and uploaded once per draw.
             std::span<const std::uint32_t> indices;
+            // When not 0, every index is below it (known by whoever built `indices`).
+            std::uint32_t indexBound{};
             ColorFormat colorFormat{ColorFormat::RGBA8};
             struct VertexStage {
                     std::shared_ptr<const Latte::VertexShader> shader;

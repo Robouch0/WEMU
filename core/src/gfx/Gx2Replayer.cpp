@@ -675,18 +675,12 @@ namespace Core::Gfx {
 
     std::size_t Gx2Replayer::SurfaceKeyHash::operator()(const SurfaceKey &k) const noexcept
     {
-        std::uint64_t h = 1469598103934665603ull;
-        const auto mix = [&h](std::uint32_t v) {
-            h ^= v;
-            h *= 1099511628211ull;
-        };
-        mix(k.imagePtr);
-        mix(k.width);
-        mix(k.height);
-        mix(k.pitch);
-        mix(k.format);
-        mix(k.tileMode);
-        mix(k.swizzle);
+        // Looked up several times per draw: independent multiplies instead of a serial FNV chain.
+        const auto a = (std::uint64_t(k.imagePtr) << 32 | k.width) * 0x9E3779B97F4A7C15ull;
+        const auto b = (std::uint64_t(k.height) << 32 | k.pitch) * 0xC2B2AE3D27D4EB4Full;
+        const auto c = (std::uint64_t(k.format) << 32 | k.tileMode) * 0x165667B19E3779F9ull;
+        auto h = a ^ std::rotl(b, 21) ^ std::rotl(c, 42) ^ std::uint64_t(k.swizzle) * 0xFF51AFD7ED558CCDull;
+        h ^= h >> 32;
         return static_cast<std::size_t>(h);
     }
 
@@ -1269,11 +1263,20 @@ namespace Core::Gfx {
             // per-view lookups below would find the same versions (cube maps have 6 per mip).
             if (!guestOnly && (entry->checkedSurfaceWrites != m_surfaceWrites || entry->checkedColor != m_color.imagePtr ||
                                entry->checkedColorBytes != colorBytes)) {
+                if (entry->sliceWrittenCount != m_cpuWrittenSurfaces.size()) {
+                    entry->sliceWritten.resize(entry->sliceRanges.size());
+                    for (std::size_t i = 0; i < entry->sliceRanges.size(); ++i) {
+                        const auto written = m_cpuWrittenSurfaces.find(entry->sliceRanges[i].first);
+                        entry->sliceWritten[i] = written == m_cpuWrittenSurfaces.end() ? nullptr : &written->second;
+                    }
+                    entry->sliceWrittenCount = m_cpuWrittenSurfaces.size();
+                }
                 std::uint64_t current = 0;
                 bool rendered = false;
-                for (const auto &[pointer, size]: entry->sliceRanges) {
-                    if (const auto written = m_cpuWrittenSurfaces.find(pointer); written != m_cpuWrittenSurfaces.end()) {
-                        current = (current ^ written->second.writes ^ pointer) * 1099511628211ull;
+                for (std::size_t i = 0; i < entry->sliceRanges.size(); ++i) {
+                    const auto &[pointer, size] = entry->sliceRanges[i];
+                    if (const auto *written = entry->sliceWritten[i]) {
+                        current = (current ^ written->writes ^ pointer) * 1099511628211ull;
                         rendered = true;
                     }
                     if (overlaps(pointer, size, m_color.imagePtr, colorBytes))
@@ -2545,14 +2548,11 @@ namespace Core::Gfx {
     std::uint64_t Gx2Replayer::rangeHash(std::uint32_t address, std::size_t size, const std::uint8_t *bytes, std::uint64_t version)
     {
         if (version && size <= 0xFFFFFFFFu) {
-            if (m_versionHashes.size() >= 65536)
-                m_versionHashes.clear();
-            auto &[seen, hash] = m_versionHashes[std::uint64_t(address) << 32 | size];
-            if (seen != version) {
-                seen = version;
-                hash = contentHash(bytes, size);
-            }
-            return hash;
+            const auto range = std::uint64_t(address) << 32 | size;
+            auto &slot = m_versionHashes[((range ^ (range >> 29)) * 0x9E3779B97F4A7C15ull) >> (64 - kVersionHashBits)];
+            if (slot.range != range || slot.version != version)
+                slot = {range, version, contentHash(bytes, size)};
+            return slot.hash;
         }
         if (m_rangeHashFrame != m_presentCount || m_rangeHashEpoch != m_streamOutWriteEpoch) {
             m_rangeHashes.clear();
@@ -5335,8 +5335,10 @@ namespace Core::Gfx {
                 }
                 entry.sourceVersions = directVersions;
                 entry.indexVersion = indexVersion;
+                // Reused draws then skip the backend's scan of every index against the vertices.
+                const auto indexBound = directIndices.empty() ? 0u : *std::ranges::max_element(directIndices) + 1;
                 entry.vertices = directArrays =
-                        std::make_shared<const DirectVertices>(DirectVertices{std::move(directAttributes), std::move(directIndices)});
+                        std::make_shared<const DirectVertices>(DirectVertices{std::move(directAttributes), std::move(directIndices), indexBound});
                 // Moved from: the views below read directArrays instead.
                 directAttributes.clear();
                 directIndices.clear();
@@ -6052,6 +6054,7 @@ namespace Core::Gfx {
                 draw.topology = mode == 1 ? RasterDraw::Topology::Points : RasterDraw::Topology::Triangles;
                 if (mode != 1)
                     draw.indices = directArrays ? directIndexView : std::span<const std::uint32_t>(indices);
+                draw.indexBound = directArrays ? directArrays->indexBound : 0;
                 draw.renderedTarget = renderedTarget;
                 // The result replaces m_pendingReadbacks for m_color; verification re-reads the old version.
                 draw.supersedesTarget = !m_nativeVerifyEvery;

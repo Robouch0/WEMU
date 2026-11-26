@@ -249,6 +249,7 @@ namespace Core::Gfx {
             struct DirectVertices {
                     std::vector<std::array<float, 4>> attributes;
                     std::vector<std::uint32_t> indices;
+                    std::uint32_t indexBound{}; // RasterDraw::indexBound of `indices` (0: not computed)
             };
             // DirectVertices reused across draws and frames while the indices, fetch state and
             // guest vertex bytes they were converted from are unchanged.
@@ -278,7 +279,12 @@ namespace Core::Gfx {
             // static geometry is then hashed once instead of every frame.
             std::uint64_t rangeHash(std::uint32_t address, std::size_t size, const std::uint8_t *bytes, std::uint64_t version = 0);
             std::unordered_map<std::uint64_t, std::uint64_t> m_rangeHashes;
-            std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> m_versionHashes; // range -> version, hash
+            // Direct-mapped by range: a colliding range only costs its hash again.
+            struct VersionHash {
+                    std::uint64_t range{~std::uint64_t{0}}, version{}, hash{};
+            };
+            static constexpr unsigned kVersionHashBits = 14;
+            std::vector<VersionHash> m_versionHashes = std::vector<VersionHash>(std::size_t{1} << kVersionHashBits);
             std::uint32_t m_rangeHashFrame{~0u};
             std::uint64_t m_rangeHashEpoch{};
             std::uint64_t m_directVertexBytes{}, m_directVertexClock{};
@@ -414,6 +420,7 @@ namespace Core::Gfx {
             std::optional<Surface> arraySlice(const Surface &surface, unsigned relative) const;
             Surface attachmentSurface(const Surface &surface) const;
             std::optional<Surface> mipSurface(const Surface &surface, unsigned level) const;
+            struct WrittenSurface;
             struct MipSnapshot {
                     Surface surface;
                     unsigned levelCount{}, validatedFrame{};
@@ -425,6 +432,10 @@ namespace Core::Gfx {
                     std::size_t writtenSurfaceCount{};
                     // Rendered-source checks passed at this m_surfaceWrites and bound color target.
                     std::uint64_t checkedSurfaceWrites{~0ull}, checkedColorBytes{};
+                    // Each slice range's write record (or none), resolved while the table of
+                    // written surfaces has this many entries; records are never removed.
+                    std::vector<const WrittenSurface *> sliceWritten;
+                    std::size_t sliceWrittenCount{~std::size_t{0}};
                     std::uint32_t checkedColor{};
                     WriteValidation baseWrites, mipWrites;
                     std::size_t bytes() const
