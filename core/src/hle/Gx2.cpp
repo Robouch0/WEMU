@@ -278,6 +278,16 @@ namespace {
             std::uint32_t buffer{0};
             std::uint32_t capacity{0};
             std::vector<Core::Gfx::Gx2Command> commands;
+            // Lists called while recording are referenced: their runs interleave with ours.
+            std::vector<Core::Gfx::Gx2CommandRun> runs;
+            std::vector<std::shared_ptr<const Core::Gfx::Gx2CommandList>> calls;
+            std::size_t runStart{}; // our commands not in `runs` yet start here
+            void closeRun()
+            {
+                if (commands.size() > runStart)
+                    runs.push_back({nullptr, runStart, commands.size()});
+                runStart = commands.size();
+            }
     };
     std::unordered_map<std::uint32_t, std::vector<OpenDisplayList>> g_openLists; // by OSThread
     // Every captured call asks for its thread's lists; the thread rarely changes between calls.
@@ -303,7 +313,7 @@ namespace {
             using List = std::shared_ptr<const CapturedList>;
             const List *find(std::uint32_t address)
             {
-                auto &slot = m_slots[(address >> 5) % m_slots.size()];
+                auto &slot = m_slots[index(address)];
                 if (!slot.valid || slot.address != address) {
                     const auto found = m_lists.find(address);
                     slot = {address, true, found == m_lists.end() ? nullptr : &found->second};
@@ -314,13 +324,15 @@ namespace {
             {
                 auto &stored = m_lists[address];
                 stored = std::move(list);
-                m_slots[(address >> 5) % m_slots.size()] = {address, true, &stored};
+                m_slots[index(address)] = {address, true, &stored};
             }
             void erase(std::uint32_t address)
             {
+                // Most erases (memory copied over a buffer) find nothing: answer them from the cache.
+                if (!find(address))
+                    return;
                 m_lists.erase(address);
-                if (auto &slot = m_slots[(address >> 5) % m_slots.size()]; slot.address == address)
-                    slot = {};
+                m_slots[index(address)] = {address, true, nullptr};
             }
             void clear()
             {
@@ -335,8 +347,11 @@ namespace {
                     bool valid{};
                     const List *list{};
             };
+            // Buffers are often page aligned: mix every address bit into the slot.
+            static std::size_t index(std::uint32_t address) noexcept { return (address * 0x9E3779B1u) >> (32 - kSlotBits); }
+            static constexpr unsigned kSlotBits = 12;
             std::unordered_map<std::uint32_t, List> m_lists;
-            std::array<Slot, 1024> m_slots{};
+            std::array<Slot, std::size_t{1} << kSlotBits> m_slots{};
     };
     DisplayListTable g_displayLists;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> g_fetchLayouts;
@@ -462,16 +477,16 @@ namespace {
                      (unsigned long long) g_dlStats.directDraws);
     }
 
-    void pushCmd(const Core::Interpreter &cpu, const Core::Gfx::Gx2Command &c)
+    void pushCmd(const Core::Interpreter &cpu, Core::Gfx::Gx2Command c)
     {
         if (auto &lists = openLists(cpu); !lists.empty()) {
             if (isDrawCmd(c.type))
                 g_dlStats.recDraws++;
-            lists.back().commands.push_back(c);
+            lists.back().commands.push_back(std::move(c));
         } else {
             if (isDrawCmd(c.type))
                 g_dlStats.directDraws++;
-            Core::Gfx::gx2Stream().push(c);
+            Core::Gfx::gx2Stream().push(std::move(c));
         }
     }
 
@@ -632,7 +647,7 @@ namespace {
                 }
             }
         }
-        pushCmd(cpu, c); // into the open display list when recording, else straight into the frame
+        pushCmd(cpu, std::move(c)); // into the open display list when recording, else straight into the frame
     }
 
     // One distinct function-pointer per command type (templates instantiate separate symbols).
@@ -1457,15 +1472,17 @@ namespace {
         // Recorded lists are guest-owned GPU state, not disposable cache entries.
         // Keep live lists callable when more buffers are recorded; recording into
         // the same address replaces its previous contents. Session reset clears them.
-        const auto list = std::make_shared<const CapturedList>(std::move(open.commands));
+        if (!open.calls.empty())
+            open.closeRun();
+        const auto list = std::make_shared<const CapturedList>(std::move(open.commands), std::move(open.runs), std::move(open.calls));
         g_displayLists.set(buf, list);
         g_dlStats.ends++;
-        g_dlStats.recorded += list->commands.size();
-        if (list->commands.empty())
+        g_dlStats.recorded += list->size;
+        if (!list->size)
             g_dlStats.emptyLists++;
         if ((g_dlStats.ends % 2000) == 0)
             dlReport();
-        cpu.m_gpr[3] = kDlBytesPerCmd * (static_cast<std::uint32_t>(list->commands.size()) + 1);
+        cpu.m_gpr[3] = kDlBytesPerCmd * (static_cast<std::uint32_t>(list->size) + 1);
     }
 
     // GX2CallDisplayList(void *buffer, u32 size) / GX2DirectCallDisplayList: splice the recorded
@@ -1474,17 +1491,21 @@ namespace {
     {
         g_dlStats.calls++;
         if (const auto *found = g_displayLists.find(cpu.m_gpr[3])) {
-            // Splicing only appends to the stream or a distinct open recording.
-            // It cannot modify this completed list, so avoid a second payload copy.
+            // Splicing references the completed (immutable) list, into the stream or a distinct
+            // open recording.
             const auto &list = *found;
-            const auto &cmds = list->commands;
             g_dlStats.hits++;
-            g_dlStats.spliced += cmds.size();
+            g_dlStats.spliced += list->size;
             const std::uint64_t draws = list->draws;
             g_dlStats.splicedDraws += draws;
             if (auto &lists = openLists(cpu); !lists.empty()) {
                 g_dlStats.recDraws += draws;
-                lists.back().commands.insert(lists.back().commands.end(), cmds.begin(), cmds.end());
+                auto &open = lists.back();
+                if (list->size) {
+                    open.closeRun();
+                    open.runs.insert(open.runs.end(), list->runs.begin(), list->runs.end());
+                    open.calls.push_back(list);
+                }
             } else {
                 g_dlStats.directDraws += draws;
                 Core::Gfx::gx2Stream().append(list);
@@ -1756,14 +1777,14 @@ void CopyGx2DisplayListState(std::uint32_t destination, std::uint32_t source, st
     const auto *found = g_displayLists.find(source);
     const auto commands = found ? *found : nullptr;
     g_displayLists.erase(destination);
-    if (!commands || bytes < std::uint64_t(kDlBytesPerCmd) * (commands->commands.size() + 1))
+    if (!commands || bytes < std::uint64_t(kDlBytesPerCmd) * (commands->size + 1))
         return;
     g_displayLists.set(destination, commands);
     static const bool trace = std::getenv("WEMU_GX2_DL_COPY_TRACE") != nullptr;
     static unsigned reports{};
     if (trace && reports++ < 64)
         Utils::Log::error("[GX2DL_COPY] frame={} source={:08X} destination={:08X} bytes={} commands={}", g_swapCount, source, destination, bytes,
-                          commands->commands.size());
+                          commands->size);
 }
 
 void Core::Gx2::onBufferAllocatorReturn(Interpreter &cpu)

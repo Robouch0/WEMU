@@ -138,6 +138,34 @@ TEST(Gx2CommandStreamTest, BufferCommandsKeepSubmissionOrderAcrossSplicedLists)
     EXPECT_EQ(visited(), expected);
 }
 
+TEST(Gx2CommandStreamTest, ListsCalledWhileRecordingAreReferencedInOrder)
+{
+    std::vector<Gx2Command> innerCommands{Gx2Command{Gx2Cmd::SetVertexUniformBlock, {0, 16, 0x3000}}, Gx2Command{Gx2Cmd::DrawIndexedEx, {7}}};
+    const auto inner = std::make_shared<const Gx2CommandList>(std::move(innerCommands));
+    // outer: own command 0, the call, own command 1 (as GX2EndDisplayList builds it).
+    std::vector<Gx2Command> own{Gx2Command{Gx2Cmd::SetAttribBuffer, {1}}, Gx2Command{Gx2Cmd::DrawEx, {2}}};
+    std::vector<Gx2CommandRun> runs{{nullptr, 0, 1}};
+    runs.insert(runs.end(), inner->runs.begin(), inner->runs.end());
+    runs.push_back({nullptr, 1, 2});
+    const auto outer = std::make_shared<const Gx2CommandList>(std::move(own), std::move(runs), std::vector{inner});
+    EXPECT_EQ(outer->size, 4u);
+    EXPECT_EQ(outer->draws, 2u);
+    Gx2CommandStream stream;
+    stream.append(outer);
+    stream.append(inner);
+    std::vector<std::uint32_t> order;
+    for (const auto &command: stream.sequence())
+        order.push_back(command.gpr[0]);
+    EXPECT_EQ(order, (std::vector<std::uint32_t>{1, 0, 7, 2, 0, 7}));
+    std::vector<Gx2Cmd> buffers;
+    stream.forEachBufferCommand([&](const Gx2Command &command) { buffers.push_back(command.type); });
+    EXPECT_EQ(buffers, (std::vector{Gx2Cmd::SetAttribBuffer, Gx2Cmd::DrawIndexedEx, Gx2Cmd::DrawIndexedEx}));
+    unsigned blocks = 0;
+    stream.forEachUniformBlock([&](const Gx2Command &) { ++blocks; });
+    EXPECT_EQ(blocks, 2u); // once through outer's call, once spliced directly
+    EXPECT_EQ(stream.commands().size(), 6u);
+}
+
 TEST(Gx2CommandStreamTest, SameContentMatchesTheFrameHash)
 {
     const auto frame = [](float red, std::uint32_t version) {

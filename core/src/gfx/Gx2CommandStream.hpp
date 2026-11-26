@@ -164,22 +164,58 @@ namespace Core::Gfx {
         return (std::uint64_t(command.gpr[2]) << 32) | std::min<std::uint32_t>(command.gpr[1] / 4, 0x1000);
     }
 
-    // A completed display list, immutable once recorded, with what frame-end passes need from it
-    // so that calls to it do not rescan its commands.
+    struct Gx2CommandList;
+    // Commands [begin, end) of `list`'s own commands, in submission order. While a list is being
+    // recorded, and in a frame stream, nullptr stands for the recording's (stream's) own commands.
+    struct Gx2CommandRun {
+            const Gx2CommandList *list{};
+            std::size_t begin{}, end{};
+            bool operator==(const Gx2CommandRun &) const = default;
+    };
+
+    // A completed display list, immutable once recorded. Lists it called while being recorded are
+    // referenced, not copied: `runs` interleaves its own commands with the runs of those lists,
+    // which `calls` keeps alive. It also notes what frame-end passes need, so that calls to it do
+    // not rescan its commands.
     struct Gx2CommandList {
-            explicit Gx2CommandList(std::vector<Gx2Command> recorded) : commands(std::move(recorded))
+            explicit Gx2CommandList(std::vector<Gx2Command> recorded, std::vector<Gx2CommandRun> order = {},
+                                    std::vector<std::shared_ptr<const Gx2CommandList>> called = {}) :
+                commands(std::move(recorded)), runs(std::move(order)), calls(std::move(called))
             {
+                if (runs.empty() && calls.empty() && !commands.empty())
+                    runs.push_back({nullptr, 0, commands.size()});
+                for (auto &run: runs) {
+                    if (!run.list)
+                        run.list = this;
+                    size += run.end - run.begin;
+                    for (std::size_t i = run.begin; i < run.end; ++i)
+                        draws += run.list->commands[i].type == Gx2Cmd::DrawEx || run.list->commands[i].type == Gx2Cmd::DrawIndexedEx;
+                }
                 for (std::size_t i = 0; i < commands.size(); ++i) {
                     if (isUniformBlock(commands[i].type))
                         uniformBlocks.push_back(static_cast<std::uint32_t>(i));
                     if (isBufferCommand(commands[i].type))
                         bufferCommands.push_back(static_cast<std::uint32_t>(i));
-                    draws += commands[i].type == Gx2Cmd::DrawEx || commands[i].type == Gx2Cmd::DrawIndexedEx;
                 }
             }
-            std::vector<Gx2Command> commands;
-            std::vector<std::uint32_t> uniformBlocks; // indices of its uniform-block bindings
-            std::vector<std::uint32_t> bufferCommands; // indices of its isBufferCommand commands
+            Gx2CommandList(const Gx2CommandList &) = delete; // runs point into this list
+            Gx2CommandList &operator=(const Gx2CommandList &) = delete;
+            // Every uniform-block binding it submits, called lists included (possibly repeated).
+            template<typename Visit>
+            void forEachUniformBlock(Visit &&visit) const
+            {
+                for (const auto index: uniformBlocks)
+                    visit(commands[index]);
+                for (const auto &called: calls)
+                    called->forEachUniformBlock(visit);
+            }
+
+            std::vector<Gx2Command> commands; // its own commands
+            std::vector<Gx2CommandRun> runs;
+            std::vector<std::shared_ptr<const Gx2CommandList>> calls;
+            std::vector<std::uint32_t> uniformBlocks; // indices of its own uniform-block bindings
+            std::vector<std::uint32_t> bufferCommands; // indices of its own isBufferCommand commands, ascending
+            std::size_t size{}; // commands submitted, called lists included
             std::uint32_t draws{};
     };
 
@@ -196,11 +232,7 @@ namespace Core::Gfx {
     // first: they serve tests and diagnostics, not the per-frame paths.
     class Gx2CommandStream {
         private:
-            // A run of the stream: commands [begin, end) of a spliced list, or of m_commands.
-            struct Segment {
-                    const Gx2CommandList *list{};
-                    std::size_t begin{}, end{};
-            };
+            using Segment = Gx2CommandRun; // list == nullptr: m_commands
 
         public:
             class Iterator {
@@ -261,9 +293,10 @@ namespace Core::Gfx {
                     Iterator end() const { return {}; }
             };
 
-            void push(const Gx2Command &cmd)
+            void push(const Gx2Command &cmd) { push(Gx2Command(cmd)); }
+            void push(Gx2Command &&cmd)
             {
-                m_commands.push_back(cmd);
+                m_commands.push_back(std::move(cmd));
                 if (!m_lists.empty())
                     extendDirect(m_commands.size() - 1);
             }
@@ -275,7 +308,7 @@ namespace Core::Gfx {
             // Splice a recorded list by reference; the stream keeps it alive.
             void append(const std::shared_ptr<const Gx2CommandList> &list)
             {
-                if (!list || list->commands.empty())
+                if (!list || !list->size)
                     return;
                 if (m_lists.empty()) {
                     m_segments.clear();
@@ -283,8 +316,10 @@ namespace Core::Gfx {
                         m_segments.push_back({nullptr, 0, m_commands.size()});
                 }
                 m_lists.push_back(list);
-                m_segments.push_back({list.get(), 0, list->commands.size()});
-                m_listCommands += list->commands.size();
+                for (const auto &run: list->runs)
+                    if (run.end > run.begin)
+                        m_segments.push_back(run);
+                m_listCommands += list->size;
             }
             void clear() noexcept
             {
@@ -329,8 +364,7 @@ namespace Core::Gfx {
                     if (isUniformBlock(command.type))
                         visit(command);
                 for (const auto &list: m_lists)
-                    for (const auto index: list->uniformBlocks)
-                        visit(list->commands[index]);
+                    list->forEachUniformBlock(visit);
             }
 
             // The isBufferCommand commands in submission order, without walking spliced lists'
@@ -352,8 +386,9 @@ namespace Core::Gfx {
                         direct(segment.begin, segment.end);
                         continue;
                     }
-                    for (const auto index: segment.list->bufferCommands)
-                        visit(segment.list->commands[index]);
+                    const auto &indices = segment.list->bufferCommands;
+                    for (auto at = std::lower_bound(indices.begin(), indices.end(), segment.begin); at != indices.end() && *at < segment.end; ++at)
+                        visit(segment.list->commands[*at]);
                 }
             }
 
@@ -424,7 +459,7 @@ namespace Core::Gfx {
                     })) {
                     for (std::size_t i = 0; i < m_segments.size(); ++i) {
                         const auto &a = m_segments[i], &b = other.m_segments[i];
-                        if (a.list && a.list == b.list)
+                        if (a.list && a == b)
                             continue;
                         const auto *x = (a.list ? a.list->commands.data() : m_commands.data()) + a.begin;
                         const auto *y = (b.list ? b.list->commands.data() : other.m_commands.data()) + b.begin;
