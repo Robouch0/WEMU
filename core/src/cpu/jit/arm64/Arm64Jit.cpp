@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <string>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -36,6 +37,68 @@ namespace Core::Jit {
         constexpr std::size_t kCodeBytes = std::size_t{112} << 20;
         // Upper bound of one block's code (at most 64 instructions); a compile needs this much room.
         constexpr std::size_t kBlockReserve = std::size_t{64} * 1024;
+        // Blocks are placed in 1 MiB chunks: hot code packed upwards from the chunk start, the
+        // out-of-line code downwards from its end. Instruction delivery, not the instruction count,
+        // bounds the generated code, so dense hot code is what matters; B.cond and CBZ/CBNZ between
+        // a block's two parts stay within their +-1 MiB reach.
+        constexpr std::size_t kChunkBytes = std::size_t{1} << 20;
+
+        // PC-relative branch fields (the generated code holds instructions only, no literals).
+        struct BranchField {
+                unsigned shift, bits;
+        };
+        std::optional<BranchField> branchField(const std::uint32_t word)
+        {
+            if ((word & 0x7C000000u) == 0x14000000u)
+                return BranchField{0, 26}; // B, BL
+            if ((word & 0xFF000010u) == 0x54000000u || (word & 0x7E000000u) == 0x34000000u)
+                return BranchField{5, 19}; // B.cond, CBZ, CBNZ
+            if ((word & 0x7E000000u) == 0x36000000u)
+                return BranchField{5, 14}; // TBZ, TBNZ
+            return std::nullopt;
+        }
+        // ADR/ADRP and LDR (literal): never emitted; a block holding one is not placed.
+        bool literalForm(const std::uint32_t word) { return (word & 0x1F000000u) == 0x10000000u || (word & 0x3B000000u) == 0x18000000u; }
+
+        // Copies a block emitted at `from` ([0, split) hot, [split, size) out of line) to `hot` and
+        // `cold`, re-encoding PC-relative branches and moving the link sites with it.
+        bool place(const std::uint8_t *from, const std::size_t size, const std::size_t split, std::uint8_t *hot, std::uint8_t *cold,
+                   std::vector<Link> &links)
+        {
+            const auto moved = [&](const std::uint8_t *address) -> std::uint8_t * {
+                if (address >= from && address < from + split)
+                    return hot + (address - from);
+                if (address >= from + split && address < from + size)
+                    return cold + (address - from - split);
+                return const_cast<std::uint8_t *>(address); // stubs, other blocks
+            };
+            std::memcpy(hot, from, split);
+            std::memcpy(cold, from + split, size - split);
+            for (std::size_t o = 0; o < size; o += 4) {
+                std::uint32_t word;
+                std::memcpy(&word, from + o, 4);
+                if (literalForm(word))
+                    return false;
+                const auto field = branchField(word);
+                if (!field)
+                    continue;
+                const std::uint32_t mask = (1u << field->bits) - 1;
+                const std::int64_t half = std::int64_t{1} << (field->bits - 1);
+                const std::int64_t encoded = static_cast<std::int64_t>((word >> field->shift) & mask);
+                const std::int64_t displacement = (encoded ^ half) - half;
+                std::uint8_t *source = moved(from + o);
+                const std::int64_t distance = (moved(from + o + displacement * 4) - source) / 4;
+                if (distance < -half || distance >= half)
+                    return false;
+                word = (word & ~(mask << field->shift)) | (static_cast<std::uint32_t>(distance) & mask) << field->shift;
+                std::memcpy(source, &word, 4);
+            }
+            for (Link &link: links) {
+                link.jump = moved(link.jump);
+                link.fallback = moved(link.fallback);
+            }
+            return true;
+        }
         constexpr std::size_t kStubReserve = 4096;
         constexpr std::size_t kBlockSlots = std::size_t{1} << 18;
         constexpr std::size_t kInstructionCount = std::size(INSTRUCTIONARRAY);
@@ -120,7 +183,33 @@ namespace Core::Jit {
             std::unique_ptr<BlockSlot[]> slots{new BlockSlot[kBlockSlots]};
             std::size_t slotCount{};
             std::uint8_t *codeStart{};
-            std::uint8_t *cursor{};
+            std::uint8_t *cursor{}; // next hot code
+            std::uint8_t *coldTop{}; // the current chunk's out-of-line code starts at or above this
+            std::uint8_t *scratch{}; // blocks are emitted here (the buffer's last kBlockReserve bytes), then placed
+
+            [[nodiscard]] std::uint8_t *chunkEnd(const std::uint8_t *at) const
+            {
+                const auto offset = static_cast<std::size_t>(at - buffer.code());
+                return buffer.code() + (offset / kChunkBytes + 1) * kChunkBytes;
+            }
+            // Room for a placed block of `hot` + `cold` bytes in the current chunk, else in the next one;
+            // false: the buffer is full. The last chunk stops at the scratch area.
+            bool reserve(std::size_t hot, std::size_t cold)
+            {
+                const auto fits = [&] {
+                    const auto top = reinterpret_cast<std::uintptr_t>(coldTop) - cold;
+                    return coldTop >= cursor && static_cast<std::size_t>(coldTop - cursor) >= hot + cold + 16 &&
+                           top - (top & 15) >= reinterpret_cast<std::uintptr_t>(cursor) + hot;
+                };
+                if (fits())
+                    return true;
+                std::uint8_t *next = chunkEnd(cursor);
+                if (next >= scratch)
+                    return false;
+                cursor = next;
+                coldTop = std::min(next + kChunkBytes, scratch);
+                return fits();
+            }
             GuestLayout layout{};
             std::uint64_t seenEpoch{~std::uint64_t{0}};
             std::size_t seenHooks{~std::size_t{0}};
@@ -170,6 +259,8 @@ namespace Core::Jit {
                     Emitter e(buffer.code(), kStubReserve, layout, stubs);
                     e.emitStubs(stubs, table.get());
                     codeStart = cursor = buffer.code() + ((e.size() + 63) & ~std::size_t{63});
+                    scratch = buffer.code() + kCodeBytes - kBlockReserve;
+                    coldTop = chunkEnd(codeStart);
                     name(buffer.code(), e.size(), "wemu_jit_stubs");
                 } catch (const A64::Error &error) {
                     Utils::Log::error("[ARM64JIT] cannot emit stubs: {}", error.what());
@@ -247,6 +338,7 @@ namespace Core::Jit {
                 unlinked.clear();
                 slotCount = 0;
                 cursor = codeStart;
+                coldTop = chunkEnd(codeStart);
                 resetTable();
                 ++stats.flushes;
             }
@@ -336,7 +428,7 @@ namespace Core::Jit {
         if (instrs.empty() || (pc & 3))
             return false;
         const auto started = std::chrono::steady_clock::now();
-        if (d.slotCount == kBlockSlots || static_cast<std::size_t>(d.buffer.code() + d.buffer.bytes() - d.cursor) < kBlockReserve)
+        if (d.slotCount == kBlockSlots)
             d.flush();
         BlockSlot *slot = &d.slots[d.slotCount];
         *slot = {0};
@@ -346,25 +438,47 @@ namespace Core::Jit {
         std::vector<std::size_t> offsets;
         CodeBuffer::writable();
         try {
-            Emitter e(d.cursor, kBlockReserve, d.layout, d.stubs);
+            Emitter e(d.scratch, kBlockReserve, d.layout, d.stubs);
             e.emitBlock(pc, instrs, stores, slot);
             size = e.size();
             links = e.links();
             calloutCount = e.callouts();
-            if (d.perfMap) {
-                offsets = e.instructionOffsets();
-                coldOffset = e.coldOffset();
-            }
-            d.stats.instructions += instrs.size();
-            d.stats.callouts += e.callouts();
+            offsets = e.instructionOffsets();
+            coldOffset = e.coldOffset();
         } catch (const A64::Error &error) {
             Utils::Log::error("[ARM64JIT] cannot compile block at 0x{:08X}: {}", pc + Memory::ApplicationCode, error.what());
             size = 0;
         }
-        CodeBuffer::executable(d.cursor, size ? size : 4);
+        // Blocks are placed by their emitted size; a full buffer is flushed and the block emitted
+        // again, since its code refers to its slot.
+        if (size && !d.reserve((coldOffset + 15) & ~std::size_t{15}, size - coldOffset)) {
+            CodeBuffer::executable(d.scratch, 4);
+            if (d.slotCount == 0)
+                return false;
+            d.flush();
+            return compile(pc, instrs, stores);
+        }
+        if (size) {
+            d.stats.instructions += instrs.size();
+            d.stats.callouts += calloutCount;
+        }
+        // The hot part goes to the cursor, the out-of-line part to the top of the chunk's free space;
+        // every branch that crosses between them or leaves the block is re-aimed.
+        std::uint8_t *const hot = d.cursor;
+        std::uint8_t *const cold = d.coldTop - (size - coldOffset);
+        if (size && !place(d.scratch, size, coldOffset, hot, cold, links)) {
+            Utils::Log::error("[ARM64JIT] cannot place block at 0x{:08X}", pc + Memory::ApplicationCode);
+            size = 0;
+        }
+        if (size) {
+            CodeBuffer::executable(hot, coldOffset);
+            CodeBuffer::executable(cold, size - coldOffset);
+        } else {
+            CodeBuffer::executable(hot, 4);
+        }
         if (!size)
             return false;
-        Impl::Block block{{}, {}, d.cursor, slot, stores};
+        Impl::Block block{{}, {}, hot, slot, stores};
         block.callouts = calloutCount;
         block.memoryWords.reserve(instrs.size());
         block.ids.reserve(instrs.size());
@@ -380,7 +494,7 @@ namespace Core::Jit {
                     d.name(block.code + offsets[i], end - offsets[i],
                            std::format("ppc_{:08x}+{:08x}_{}", guestPc, guestPc + i * kInstructionBytes, instructionIDToString(instrs[i].id)));
             }
-            d.name(block.code + coldOffset, size - coldOffset, std::format("ppc_{:08x}_cold", guestPc));
+            d.name(cold, size - coldOffset, std::format("ppc_{:08x}_cold", guestPc));
         } else {
             d.name(block.code, size, std::format("ppc_{:08x}", pc + Memory::ApplicationCode));
         }
@@ -401,7 +515,8 @@ namespace Core::Jit {
         d.relink(pc, stored, jumps);
         d.patch(jumps);
         ++d.slotCount;
-        d.cursor += (size + 15) & ~std::size_t{15};
+        d.cursor += (coldOffset + 15) & ~std::size_t{15};
+        d.coldTop = cold - (reinterpret_cast<std::uintptr_t>(cold) & 15);
         d.stats.codeBytes += size;
         ++d.stats.compiled;
         d.stats.compileNanoseconds +=
