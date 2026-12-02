@@ -26,6 +26,7 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 
+#include "gfx/PipelineCacheStore.hpp"
 #include "gfx/SpirvCompiler.hpp"
 #include "gfx/VulkanPortability.hpp"
 #include "utils/FrameProfiler.hpp"
@@ -431,6 +432,7 @@ namespace Core::Gfx {
                 VkDevice device{};
                 VkQueue queue{};
                 VkPipelineCache pipelineCache{};
+                VkPhysicalDeviceProperties deviceProperties{};
                 std::uint32_t family{};
                 std::string deviceName;
                 bool discrete{}; // separate VRAM: host-visible memory sits across PCIe
@@ -685,8 +687,11 @@ namespace Core::Gfx {
                         vkDestroyPipelineLayout(device, depthQuantizeLayout, nullptr);
                     if (depthQuantizeSetLayout)
                         vkDestroyDescriptorSetLayout(device, depthQuantizeSetLayout, nullptr);
-                    if (pipelineCache)
+                    if (pipelineCache) {
+                        if (PipelineCacheStore::kEnabled && pipelineCreations)
+                            storePipelineCache();
                         vkDestroyPipelineCache(device, pipelineCache, nullptr);
+                    }
                     if (device)
                         vkDestroyDevice(device, nullptr);
                     if (instance)
@@ -770,8 +775,30 @@ namespace Core::Gfx {
                     check(vkCreateDevice(physical, &di, nullptr, &device), "create device");
                     vkGetDeviceQueue(device, family, 0, &queue);
 
+                    deviceProperties = props;
+                    const auto seed = PipelineCacheStore::load(SpirvCompiler::defaultCacheDirectory(), deviceProperties);
                     VkPipelineCacheCreateInfo cache{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-                    check(vkCreatePipelineCache(device, &cache, nullptr, &pipelineCache), "create pipeline cache");
+                    cache.initialDataSize = seed.size();
+                    cache.pInitialData = seed.empty() ? nullptr : seed.data();
+                    if (seed.empty() || vkCreatePipelineCache(device, &cache, nullptr, &pipelineCache) != VK_SUCCESS) {
+                        cache.initialDataSize = 0;
+                        cache.pInitialData = nullptr;
+                        check(vkCreatePipelineCache(device, &cache, nullptr, &pipelineCache), "create pipeline cache");
+                    }
+                }
+                void storePipelineCache() noexcept
+                {
+                    std::size_t bytes = 0;
+                    if (vkGetPipelineCacheData(device, pipelineCache, &bytes, nullptr) != VK_SUCCESS || !bytes)
+                        return;
+                    try {
+                        std::vector<std::uint8_t> data(bytes);
+                        if (vkGetPipelineCacheData(device, pipelineCache, &bytes, data.data()) != VK_SUCCESS)
+                            return;
+                        data.resize(bytes);
+                        PipelineCacheStore::store(SpirvCompiler::defaultCacheDirectory(), deviceProperties, data);
+                    } catch (...) {
+                    }
                 }
                 void initializeDepthQuantizer()
                 {
