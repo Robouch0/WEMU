@@ -14,6 +14,7 @@
 #include <exception>
 #include <format>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -5125,25 +5126,32 @@ void main() {
             return reject("Missing canonical stencil storage");
 
         const auto *vertexShader = draw.vertexStage.shader.get();
-        const auto vertex = cachedModule(vertexShader ? vertexShader->sourceHash ? mixKey(0x5653, vertexShader->sourceHash) : 0 : 0x5650,
-                                         [&]() -> std::shared_ptr<const SpirvModule> {
-                                             if (!vertexShader)
-                                                 return m_impl->compiler.compile(ShaderStage::Vertex, vertexSource);
-                                             if (vertexShader->textures.empty())
-                                                 return m_impl->compiler.compile(ShaderStage::Vertex, vertexShader->source);
-                                             // Vertex samplers follow the 16 pixel bindings.
-                                             auto patched = vertexShader->source;
-                                             for (const auto &binding: vertexShader->textures) {
-                                                 const auto old = "binding=" + std::to_string(binding.binding) + ")";
-                                                 const auto pos = patched.find(old);
-                                                 if (pos == std::string::npos)
-                                                     return nullptr;
-                                                 patched.replace(pos, old.size(), "binding=" + std::to_string(binding.binding + 17) + ")");
-                                             }
-                                             return m_impl->compiler.compile(ShaderStage::Vertex, patched);
-                                         });
+        // A vertex module missing from the cache is compiled on a helper thread while this one gets the
+        // fragment module, so a draw with two new shaders waits for the longer compile, not both. The
+        // outcome is the same either way: only the modules cache fills in a different order.
+        const auto vertexKey = vertexShader ? vertexShader->sourceHash ? mixKey(0x5653, vertexShader->sourceHash) : 0 : 0x5650;
+        const auto buildVertex = [&]() -> std::shared_ptr<const SpirvModule> {
+            if (!vertexShader)
+                return m_impl->compiler.compile(ShaderStage::Vertex, vertexSource);
+            if (vertexShader->textures.empty())
+                return m_impl->compiler.compile(ShaderStage::Vertex, vertexShader->source);
+            // Vertex samplers follow the 16 pixel bindings.
+            auto patched = vertexShader->source;
+            for (const auto &binding: vertexShader->textures) {
+                const auto old = "binding=" + std::to_string(binding.binding) + ")";
+                const auto pos = patched.find(old);
+                if (pos == std::string::npos)
+                    return nullptr;
+                patched.replace(pos, old.size(), "binding=" + std::to_string(binding.binding + 17) + ")");
+            }
+            return m_impl->compiler.compile(ShaderStage::Vertex, patched);
+        };
+        std::shared_ptr<const SpirvModule> vertex;
+        if (const auto found = vertexKey ? m_impl->modules.find(vertexKey) : m_impl->modules.end(); found != m_impl->modules.end())
+            vertex = found->second;
+        std::future<std::shared_ptr<const SpirvModule>> vertexBuild;
         if (!vertex)
-            return reject("Invalid vertex sampler interface");
+            vertexBuild = std::async(std::launch::async, buildVertex);
         const bool biasedDepth = draw.depthBias.enabled && draw.depth.format != DepthFormat::Float32;
         const bool quantizedDepth = direct && draw.depth.test && draw.depth.write && draw.depth.format != DepthFormat::Float32;
         const bool alphaTested = draw.alphaTest.function != 7 && draw.shader.exportsColor;
@@ -5211,6 +5219,16 @@ void main() {
             }
             return m_impl->compiler.compile(ShaderStage::Fragment, fragmentView);
         });
+        if (vertexBuild.valid()) {
+            vertex = vertexBuild.get();
+            if (vertex && vertexKey) {
+                if (m_impl->modules.size() >= 8192)
+                    m_impl->modules.clear();
+                m_impl->modules.emplace(vertexKey, vertex);
+            }
+        }
+        if (!vertex)
+            return reject("Invalid vertex sampler interface");
         if (!*vertex || !*fragment) {
             m_impl->error = !*vertex ? vertex->error : fragment->error;
             return std::nullopt;

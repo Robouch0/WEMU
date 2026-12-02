@@ -348,16 +348,24 @@ namespace Core::Gfx {
         // Hot path: every native draw looks its shaders up here, so a hit hashes the source once
         // and allocates nothing.
         auto &cache = m_cache[std::size_t(stage)];
-        if (const auto found = cache.find(source); found != cache.end())
-            return found->second;
+        {
+            const std::lock_guard lock(m_mutex);
+            if (const auto found = cache.find(source); found != cache.end())
+                return found->second;
+        }
         auto result = std::make_shared<SpirvModule>();
         if (source.empty() || source.size() > std::size_t{4} * 1024 * 1024 || source.find('\0') != std::string_view::npos) {
             result->error = "Invalid or oversized shader source";
             return result;
         }
-        const auto remember = [&](std::shared_ptr<const SpirvModule> module) {
+        // Compilation runs unlocked; a module another thread cached meanwhile wins, so every caller
+        // of one source gets the same module (and id).
+        const auto remember = [&](std::shared_ptr<const SpirvModule> module) -> std::shared_ptr<const SpirvModule> {
+            const std::lock_guard lock(m_mutex);
+            if (const auto found = cache.find(source); found != cache.end())
+                return found->second;
             const auto bytesCached = source.size() + module->words.size() * sizeof(std::uint32_t);
-            if (cachedModules() >= 4096 || m_cacheBytes + bytesCached > std::size_t{256} * 1024 * 1024) {
+            if (cachedModulesLocked() >= 4096 || m_cacheBytes + bytesCached > std::size_t{256} * 1024 * 1024) {
                 for (auto &stageCache: m_cache)
                     stageCache.clear();
                 m_cacheBytes = 0;
@@ -367,7 +375,7 @@ namespace Core::Gfx {
             return module;
         };
         if (auto cached = loadCached(stage, source)) {
-            ++m_diskHits;
+            m_diskHits.fetch_add(1, std::memory_order_relaxed);
             return remember(std::move(cached));
         }
         if (!available()) {

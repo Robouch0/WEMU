@@ -1,8 +1,10 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,7 +20,8 @@ namespace Core::Gfx {
             explicit operator bool() const { return !words.empty() && error.empty(); }
     };
 
-    // Single rendering-thread service. Compile/validate on a cache miss only;
+    // Rendering-thread service; compile() may also run on helper threads at once (the caches are
+    // locked, compilation is not). Compile/validate on a cache miss only;
     // no shell, and no guest filenames or code execute on the host.
     // Initial external-tool implementation can be replaced by an in-process
     // compiler without changing the renderer's SPIR-V contract.
@@ -40,14 +43,19 @@ namespace Core::Gfx {
             std::shared_ptr<const SpirvModule> compile(ShaderStage stage, std::string_view source);
             std::size_t cachedModules() const noexcept
             {
+                const std::lock_guard lock(m_mutex);
+                return cachedModulesLocked();
+            }
+            std::uint64_t diskHits() const noexcept { return m_diskHits.load(std::memory_order_relaxed); }
+
+        private:
+            std::size_t cachedModulesLocked() const noexcept
+            {
                 std::size_t count = 0;
                 for (const auto &stage: m_cache)
                     count += stage.size();
                 return count;
             }
-            std::uint64_t diskHits() const noexcept { return m_diskHits; }
-
-        private:
             struct SourceHash {
                     using is_transparent = void;
                     std::size_t operator()(std::string_view source) const noexcept { return std::hash<std::string_view>{}(source); }
@@ -56,7 +64,8 @@ namespace Core::Gfx {
             std::array<StageCache, 3> m_cache;
             std::size_t m_cacheBytes{};
             int m_directory{-1};
-            std::uint64_t m_diskHits{};
+            std::atomic<std::uint64_t> m_diskHits{};
+            mutable std::mutex m_mutex;
             std::shared_ptr<SpirvModule> loadCached(ShaderStage stage, std::string_view source) const;
             void storeCached(ShaderStage stage, std::string_view source, const SpirvModule &module) const;
     };
