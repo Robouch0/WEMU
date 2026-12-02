@@ -13,6 +13,7 @@
 #include "Renderer.hpp"
 #include "utils/DisplayTiming.hpp"
 #include "utils/FrameProfiler.hpp"
+#include "utils/PreciseSleep.hpp"
 
 
 // VPAD button bitmasks (same as wut header vpad/input.h)
@@ -244,7 +245,7 @@ void Renderer::pacePresentation(unsigned swapInterval)
     const auto elapsed = Clock::now() - m_lastFlip;
     const auto target = Core::Timing::swapDuration(swapInterval);
     if (!unthrottled && m_pacingReady && elapsed < target)
-        std::this_thread::sleep_for(target - elapsed);
+        Utils::preciseSleepFor(target - elapsed);
     m_lastFlip = Clock::now();
     m_pacingReady = true;
 }
