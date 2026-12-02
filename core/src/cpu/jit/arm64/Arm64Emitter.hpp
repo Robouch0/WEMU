@@ -77,7 +77,7 @@ namespace Core::Jit::Arm64 {
     };
 
     // Register assignment while generated code runs (all callee-saved, kept across host calls):
-    //   x19 guest state (m_gpr - bias) x20 host address of main RAM   x21 retired count   x22 slow-page bitmap
+    //   x19 guest state (m_gpr - bias) x20 host address of main RAM   x21 retired - slice limit x22 slow-page bitmap
     //   x23 Context*    x24 lookup table               x25 host address of the stack region
     //   x26 Memory::ApplicationCode                    x27 main RAM bytes - 8   x28 saved EA
     // w9 caches CR right after an instruction wrote it; w0-w8, w10-w16 are scratch. x18 is

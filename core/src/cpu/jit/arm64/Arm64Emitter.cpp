@@ -309,9 +309,8 @@ namespace Core::Jit::Arm64 {
         // first, as in the interpreter loop. The hook returns to LR (m_pc).
         Label hookLeft;
         stubs.hook = current();
-        ldrOffset(3, 1, Reg::Ctx, CTX(retireLimit));
-        cmp(true, Reg::Retired, 1);
-        b(HS, miss);
+        cmpImm12(true, Reg::Retired, 0);
+        b(GE, miss);
         mov(false, 1, 0);
         addSigned64(0, Reg::State, m_layout.cpu);
         callHost(reinterpret_cast<const void *>(&runHook));
@@ -334,10 +333,10 @@ namespace Core::Jit::Arm64 {
         m_stores = stores;
         Label budget;
 
-        // The interpreter loop's service-tick check before a block.
-        ldrOffset(3, 0, Reg::Ctx, CTX(retireLimit));
-        cmp(true, Reg::Retired, 0);
-        b(HS, budget);
+        // The interpreter loop's service-tick check before a block (x21 counts up to the slice
+        // limit at zero, see Arm64Jit::run).
+        cmpImm12(true, Reg::Retired, 0);
+        b(GE, budget);
         addImm12(true, Reg::Retired, Reg::Retired, m_count);
         if (m_layout.profile) {
             mov64(1, reinterpret_cast<std::uint64_t>(&slot->executions));
@@ -429,11 +428,11 @@ namespace Core::Jit::Arm64 {
         ldrOffset(3, 5, Reg::Ctx, CTX(spinDeadline));
         cmp(true, Reg::Retired, 5);
         if (!target) {
-            branchFar(HS, m_stubs.spinExit);
+            branchFar(GE, m_stubs.spinExit);
             return;
         }
         Label &spin = newLabel();
-        b(HS, spin);
+        b(GE, spin);
         cold([this, &spin, next = *target] {
             bind(spin);
             mov32(0, next);

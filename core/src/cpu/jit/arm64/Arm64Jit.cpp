@@ -533,16 +533,19 @@ namespace Core::Jit {
     {
         Impl &d = *m_impl;
         Context &c = d.context;
-        c.retired = retired;
+        // Generated code counts retired instructions relative to the slice limit (x21 = retired -
+        // retireLimit, as a signed value), so a block's service-tick check compares x21 with zero
+        // instead of loading the limit. The spin deadline is kept on the same scale.
+        c.retired = retired - retireLimit;
         c.retireLimit = retireLimit;
         const std::uint64_t threshold = d.layout.spinThreshold;
         const bool spins = threshold != ~std::uint64_t{0};
-        c.spinDeadline = spins ? lastStoreRetired + threshold : ~std::uint64_t{0};
+        c.spinDeadline = spins ? lastStoreRetired + threshold - retireLimit : ~std::uint64_t{0};
         c.reason = ExitReason::Continue;
         d.stubs.enter(&c, d.cpu.m_pc);
-        retired = c.retired;
+        retired = c.retired + retireLimit;
         if (spins)
-            lastStoreRetired = c.spinDeadline - threshold;
+            lastStoreRetired = c.spinDeadline + retireLimit - threshold;
         ++d.stats.entries;
         ++d.stats.exits[static_cast<std::size_t>(c.reason) & 7];
         if (c.reason == ExitReason::Rethrow)
