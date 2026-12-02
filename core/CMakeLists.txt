@@ -247,6 +247,16 @@ if(WEMU_EMBED_GLSLANG)
 endif()
 if(WEMU_RUNTIME_SPIRV_VAL)
     target_compile_definitions(core PRIVATE WEMU_RUNTIME_SPIRV_VAL="${WEMU_RUNTIME_SPIRV_VAL}")
+    # macOS: validate with the SPIRV-Tools library that spirv-val itself links (loaded at run time,
+    # same package and version) instead of launching spirv-val for every shader.
+    if(APPLE)
+        get_filename_component(WEMU_SPIRV_VAL_REAL "${WEMU_RUNTIME_SPIRV_VAL}" REALPATH)
+        get_filename_component(WEMU_SPIRV_TOOLS_PREFIX "${WEMU_SPIRV_VAL_REAL}/../.." ABSOLUTE)
+        if(EXISTS "${WEMU_SPIRV_TOOLS_PREFIX}/include/spirv-tools/libspirv.h" AND EXISTS "${WEMU_SPIRV_TOOLS_PREFIX}/lib/libSPIRV-Tools.dylib")
+            set_source_files_properties(src/gfx/SpirvCompiler.cpp PROPERTIES INCLUDE_DIRECTORIES "${WEMU_SPIRV_TOOLS_PREFIX}/include")
+            target_compile_definitions(core PRIVATE WEMU_SPIRV_TOOLS_DYLIB="${WEMU_SPIRV_TOOLS_PREFIX}/lib/libSPIRV-Tools.dylib")
+        endif()
+    endif()
 endif()
 if(WEMU_RUNTIME_GLSLANG AND WEMU_RUNTIME_SPIRV_VAL)
     target_compile_definitions(core PRIVATE

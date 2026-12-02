@@ -24,6 +24,12 @@
     #include <mutex>
 #endif
 
+#if defined(__APPLE__) && defined(WEMU_SPIRV_TOOLS_DYLIB)
+    #include <dlfcn.h>
+    #include <optional>
+    #include <spirv-tools/libspirv.h>
+#endif
+
 extern char **environ;
 
 namespace Core::Gfx {
@@ -105,6 +111,48 @@ namespace Core::Gfx {
             if (!WIFEXITED(status) || WEXITSTATUS(status))
                 throw std::runtime_error("Shader tool failed: " + diagnostics(log));
         }
+
+#if defined(__APPLE__) && defined(WEMU_SPIRV_TOOLS_DYLIB)
+        // spirv-val's own validator (the libSPIRV-Tools.dylib it links), called in-process: launching
+        // spirv-val cost ~7 ms per shader, most of a first session's shader compile time. Same check
+        // as `spirv-val --target-env vulkan1.0` (default validator options). nullopt: library missing,
+        // so the caller launches spirv-val as before; otherwise empty on success, else the diagnostic.
+        std::optional<std::string> validateInProcess(const std::vector<std::uint32_t> &words)
+        {
+            struct Library {
+                    decltype(&spvContextCreate) create{};
+                    decltype(&spvContextDestroy) destroy{};
+                    decltype(&spvValidateBinary) validate{};
+                    decltype(&spvDiagnosticDestroy) release{};
+                    Library()
+                    {
+                        void *handle = dlopen(WEMU_SPIRV_TOOLS_DYLIB, RTLD_NOW | RTLD_LOCAL);
+                        if (!handle)
+                            return;
+                        create = reinterpret_cast<decltype(create)>(dlsym(handle, "spvContextCreate"));
+                        destroy = reinterpret_cast<decltype(destroy)>(dlsym(handle, "spvContextDestroy"));
+                        validate = reinterpret_cast<decltype(validate)>(dlsym(handle, "spvValidateBinary"));
+                        release = reinterpret_cast<decltype(release)>(dlsym(handle, "spvDiagnosticDestroy"));
+                        if (!create || !destroy || !validate || !release)
+                            create = nullptr;
+                    }
+            };
+            static const Library library;
+            if (!library.create)
+                return std::nullopt;
+            const spv_context context = library.create(SPV_ENV_VULKAN_1_0);
+            if (!context)
+                return std::nullopt;
+            spv_diagnostic diagnostic = nullptr;
+            const auto result = library.validate(context, words.data(), words.size(), &diagnostic);
+            std::string error;
+            if (result != SPV_SUCCESS)
+                error = diagnostic && diagnostic->error ? diagnostic->error : "SPIR-V validation failed";
+            library.release(diagnostic);
+            library.destroy(context);
+            return error;
+        }
+#endif
     } // namespace
 
 #ifdef WEMU_EMBEDDED_GLSLANG
@@ -331,7 +379,14 @@ namespace Core::Gfx {
             result->words = compileEmbedded(stage, source);
     #if defined(WEMU_RUNTIME_SPIRV_VAL)
             // The translated shader still passes the validator before any driver sees it.
+        #if defined(__APPLE__) && defined(WEMU_SPIRV_TOOLS_DYLIB)
+            const auto inProcess = access(WEMU_RUNTIME_SPIRV_VAL, X_OK) == 0 ? validateInProcess(result->words) : std::nullopt;
+            if (inProcess && !inProcess->empty())
+                throw std::runtime_error("Shader tool failed: " + *inProcess);
+            if (!inProcess && access(WEMU_RUNTIME_SPIRV_VAL, X_OK) == 0) {
+        #else
             if (access(WEMU_RUNTIME_SPIRV_VAL, X_OK) == 0) {
+        #endif
                 TemporaryDirectory temporary;
                 const auto module = temporary.path / "shader.spv";
                 const auto log = temporary.path / "tool.log";
