@@ -30,7 +30,12 @@ inline QProcessEnvironment desktopLaunchEnvironment(QProcessEnvironment environm
     if (!sharedFont.isEmpty()) environment.insert("WEMU_SHARED_FONT", sharedFont);
     if (nativeCpu) {
         if (x64Cpu) {
+            // The core's chained block recompiler for this host.
+#if defined(__APPLE__) && defined(__aarch64__)
+            environment.insert("WEMU_ARM64_JIT", "1");
+#else
             environment.insert("WEMU_X64_JIT", "1");
+#endif
         } else {
             environment.insert("WEMU_NATIVE_CPU", "1");
             if (!nativeCache.isEmpty()) environment.insert("WEMU_NATIVE_CACHE_DIR", nativeCache);

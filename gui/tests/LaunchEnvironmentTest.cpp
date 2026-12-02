@@ -2,6 +2,12 @@
 #include <QDebug>
 #include <QTemporaryDir>
 
+#if defined(__APPLE__) && defined(__aarch64__)
+static constexpr const char *kHostJit = "WEMU_ARM64_JIT";
+#else
+static constexpr const char *kHostJit = "WEMU_X64_JIT";
+#endif
+
 int main()
 {
     QTemporaryDir title;
@@ -12,6 +18,7 @@ int main()
     inherited.insert("PATH", "/usr/bin");
     inherited.insert("WEMU_NATIVE_CPU", "1");
     inherited.insert("WEMU_X64_JIT", "1");
+    inherited.insert("WEMU_ARM64_JIT", "1");
     inherited.insert("WEMU_NATIVE_CACHE_DIR", "/inherited/cache");
     inherited.insert("WEMU_SYSTEM_LANGUAGE", "ja");
     inherited.insert("WEMU_SYSTEM_REGION", "1");
@@ -27,7 +34,7 @@ int main()
                             "WEMU_NATIVE_LAZY_READBACK", "WEMU_NATIVE_RESIDENT_TEXTURES", "WEMU_NATIVE_RESIDENT_TARGETS"}) {
         if (environment.value(key) != "1") { qCritical() << "Missing desktop optimization" << key; return 1; }
     }
-    for (const auto *key : {"WEMU_NATIVE_CPU", "WEMU_X64_JIT", "WEMU_NATIVE_CACHE_DIR", "WEMU_NATIVE_VERIFY_EVERY", "WEMU_SCENE_EXPERIMENT", "WEMU_VPAD_TRACE"}) {
+    for (const auto *key : {"WEMU_NATIVE_CPU", "WEMU_X64_JIT", "WEMU_ARM64_JIT", "WEMU_NATIVE_CACHE_DIR", "WEMU_NATIVE_VERIFY_EVERY", "WEMU_SCENE_EXPERIMENT", "WEMU_VPAD_TRACE"}) {
         if (environment.contains(key)) { qCritical() << "Inherited experiment" << key; return 1; }
     }
     if (environment.value("DISPLAY") != ":17" || environment.value("PATH") != "/usr/bin"
@@ -44,9 +51,9 @@ int main()
     const auto reference = desktopLaunchEnvironment(inherited, "/base", {}, false, "/ignored");
     if (reference.contains("WEMU_NATIVE_CPU") || reference.contains("WEMU_NATIVE_CACHE_DIR")) return 1;
     const auto x64 = desktopLaunchEnvironment(inherited, "/base", {}, true, "/ignored", 1, 4, 4, true);
-    if (x64.value("WEMU_X64_JIT") != "1" || x64.contains("WEMU_NATIVE_CPU") || x64.contains("WEMU_NATIVE_CACHE_DIR")) return 1;
+    if (x64.value(kHostJit) != "1" || x64.contains("WEMU_NATIVE_CPU") || x64.contains("WEMU_NATIVE_CACHE_DIR")) return 1;
     const auto disabled = desktopLaunchEnvironment(inherited, "/base", {}, false, "/ignored", 1, 4, 4, true);
-    if (disabled.contains("WEMU_X64_JIT") || disabled.contains("WEMU_NATIVE_CPU") || disabled.contains("WEMU_NATIVE_CACHE_DIR")) return 1;
+    if (disabled.contains(kHostJit) || disabled.contains("WEMU_NATIVE_CPU") || disabled.contains("WEMU_NATIVE_CACHE_DIR")) return 1;
     if (environment.value("WEMU_SYSTEM_LANGUAGE") != "1" || environment.value("WEMU_SYSTEM_REGION") != "4"
         || environment.value("WEMU_TITLE_REGION") != "4") return 1;
     const auto french = desktopLaunchEnvironment(inherited, "/base", {}, true, "/private", 2, 2, 4);

@@ -187,11 +187,11 @@ void EmulatorLauncher::launch(const QString &rpxPath, const QString &title, cons
     }
     const auto font = QSettings().value("emulation/sharedFont").toString();
     bool nativeCpu = false;
-#if defined(WEMU_GUI_HAS_LLVM) || defined(WEMU_GUI_HAS_X64_JIT)
+#if defined(WEMU_GUI_HAS_LLVM) || defined(WEMU_GUI_HAS_X64_JIT) || defined(WEMU_GUI_HAS_ARM64_JIT)
     nativeCpu = QSettings().value("emulation/nativeCpu", true).toBool();
 #endif
     bool x64Cpu = false;
-#ifdef WEMU_GUI_HAS_X64_JIT
+#if defined(WEMU_GUI_HAS_X64_JIT) || defined(WEMU_GUI_HAS_ARM64_JIT)
     // Prefer the complete chained backend when this core includes it. The core
     // checks host instruction support and retains interpreter fallback.
     x64Cpu = nativeCpu;
