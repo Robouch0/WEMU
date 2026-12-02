@@ -133,38 +133,34 @@ namespace Core {
                 return ptr;
             }
 
+            // Main RAM is handled inline; every other case (stack, imports, locked cache, tracked
+            // pages, faults) is out of line, so loads and stores stay small enough to inline into
+            // each instruction handler. Unaligned guest accesses go through memcpy.
             template<typename T>
             [[nodiscard]] T read(const std::uint32_t address) const
             {
-                const auto *ptr = hostPtr(address, sizeof(T));
-                if (ptr == nullptr)
-                    throw MemoryException(std::format("Unmapped read<{}> @ 0x{:08X}", sizeof(T), address));
-                // Preserve unaligned guest accesses without violating host alignment or aliasing.
-                T value;
-                std::memcpy(&value, ptr, sizeof(T));
-                return std::byteswap(value);
+                const std::size_t offset = static_cast<std::size_t>(address) - m_virtAddress;
+                if (address >= m_virtAddress && offset < m_memory.size() && sizeof(T) <= m_memory.size() - offset) [[likely]] {
+                    T value;
+                    std::memcpy(&value, m_memory.data() + offset, sizeof(T));
+                    return std::byteswap(value);
+                }
+                return readOutsideRam<T>(address);
             }
 
             template<typename T>
             void write(const std::uint32_t address, const T value)
             {
-                const auto swapped = std::byteswap(value);
                 // Main RAM fast path, with a page check so the interpreter can leave a decoded block
                 // as soon as a store touches a page holding decoded code (see markCodePage).
                 const std::size_t offset = static_cast<std::size_t>(address) - m_virtAddress;
-                if (address >= m_virtAddress && offset < m_memory.size() && sizeof(T) <= m_memory.size() - offset) {
-                    if (isSlowPage(offset) || isSlowPage(offset + sizeof(T) - 1)) [[unlikely]] {
-                        std::memcpy(m_memory.data() + offset, &swapped, sizeof(T));
-                        noteStore(offset, sizeof(T));
-                        return;
-                    }
+                if (address >= m_virtAddress && offset < m_memory.size() && sizeof(T) <= m_memory.size() - offset && !isSlowPage(offset) &&
+                    !isSlowPage(offset + sizeof(T) - 1)) [[likely]] {
+                    const auto swapped = std::byteswap(value);
                     std::memcpy(m_memory.data() + offset, &swapped, sizeof(T));
                     return;
                 }
-                auto *ptr = hostPtr(address, sizeof(T));
-                if (ptr == nullptr)
-                    throw MemoryException(std::format("Unmapped write<{}> @ 0x{:08X}", sizeof(T), address));
-                std::memcpy(ptr, &swapped, sizeof(T));
+                writeSlow<T>(address, value);
             }
 
             // Pages of main RAM that hold decoded (cached) guest code, by memory-relative offset.
@@ -365,6 +361,32 @@ namespace Core {
             [[nodiscard]] bool isWatchedPage(const std::size_t page) const noexcept
             {
                 return m_tracking->watchedPages[page / 64].load(std::memory_order_relaxed) >> (page % 64) & 1;
+            }
+            template<typename T>
+            [[gnu::noinline]] T readOutsideRam(const std::uint32_t address) const
+            {
+                const auto *ptr = hostPtr(address, sizeof(T));
+                if (ptr == nullptr)
+                    throw MemoryException(std::format("Unmapped read<{}> @ 0x{:08X}", sizeof(T), address));
+                T value;
+                std::memcpy(&value, ptr, sizeof(T));
+                return std::byteswap(value);
+            }
+            template<typename T>
+            [[gnu::noinline]] void writeSlow(const std::uint32_t address, const T value)
+            {
+                const auto swapped = std::byteswap(value);
+                const std::size_t offset = static_cast<std::size_t>(address) - m_virtAddress;
+                if (address >= m_virtAddress && offset < m_memory.size() && sizeof(T) <= m_memory.size() - offset) {
+                    // A page holding decoded code or a watched page: store, then track it.
+                    std::memcpy(m_memory.data() + offset, &swapped, sizeof(T));
+                    noteStore(offset, sizeof(T));
+                    return;
+                }
+                auto *ptr = hostPtr(address, sizeof(T));
+                if (ptr == nullptr)
+                    throw MemoryException(std::format("Unmapped write<{}> @ 0x{:08X}", sizeof(T), address));
+                std::memcpy(ptr, &swapped, sizeof(T));
             }
             void noteStore(const std::size_t offset, const std::size_t bytes) noexcept
             {
