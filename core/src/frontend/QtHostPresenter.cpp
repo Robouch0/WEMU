@@ -6,12 +6,33 @@
 
 #include "frontend/QtSessionProtocol.hpp"
 
+#ifdef __APPLE__
+#include <sys/socket.h>
+#endif
+
+namespace {
+#ifdef __APPLE__
+    // Darwin gives local stream sockets an 8 KiB send buffer (net.local.stream.sendspace), so a
+    // 1280x720 frame took ~450 writes, each waiting for the window process to read. XNU limits a
+    // local stream write by the sender's buffer alone, so one frame now goes out in a few writes.
+    void enlargeFrameSendBuffer(qintptr descriptor)
+    {
+        constexpr int bytes = 4 * 1024 * 1024; // one TV frame plus its header; below kern.ipc.maxsockbuf
+        if (descriptor >= 0)
+            setsockopt(int(descriptor), SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)); // failure keeps the default
+    }
+#else
+    void enlargeFrameSendBuffer(qintptr) {}
+#endif
+} // namespace
+
 namespace Core::Frontend {
     QtHostPresenter::QtHostPresenter(const QString &serverName)
     {
         m_socket.connectToServer(serverName);
         if (!m_socket.waitForConnected(5000))
             throw std::runtime_error("Unable to connect to the WEMU window");
+        enlargeFrameSendBuffer(m_socket.socketDescriptor());
         QByteArray body;
         QDataStream stream(&body, QIODevice::WriteOnly);
         WemuSession::configure(stream);
