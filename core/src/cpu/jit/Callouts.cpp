@@ -10,7 +10,7 @@
 #include <utility>
 
 #include "cpu/interpreter/Interpreter.hpp"
-#include "cpu/jit/X64Jit.hpp"
+#include "cpu/jit/JitTypes.hpp"
 #include "cpu/types/Instruction.hpp"
 #include "cpu/types/InstructionTraits.hpp"
 #include "utils/FrameProfiler.hpp"

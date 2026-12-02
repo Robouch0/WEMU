@@ -2,12 +2,14 @@
 ** EPITECH PROJECT, 2026
 ** core
 ** File description:
-** JitHarness -- differential tests of the x86-64 recompiler against the interpreter
+** JitHarness -- differential tests of the host recompiler (x86-64 or AArch64) against the interpreter
 */
 
 #pragma once
 
-#ifdef WEMU_HAS_X64_JIT
+#include "cpu/jit/HostJit.hpp"
+
+#ifdef WEMU_HAS_HOST_JIT
 
     #include <array>
     #include <bit>
@@ -20,8 +22,7 @@
     #include <vector>
 
     #include "TestFixture.hpp"
-    #include "cpu/jit/X64Jit.hpp"
-
+    
 // Reproducible 32-bit random source (std::mt19937 yields unsigned long on this ABI).
 struct Random {
         explicit Random(const unsigned seed) : engine(seed) {}
@@ -130,8 +131,8 @@ class X64JitTest : public InstructionTest {
             cpu->m_running = true;
             cpu->m_failed = false;
             cpu->m_scheduler.bootstrap(*cpu); // guest faults hit the main thread
-            cpu->m_x64Jit = Core::Jit::X64Jit::create(*cpu);
-            ASSERT_NE(cpu->m_x64Jit, nullptr);
+            cpu->m_hostJit = Core::Jit::HostJit::create(*cpu);
+            ASSERT_NE(cpu->m_hostJit, nullptr);
             jit().sync(cpu->m_memory.codeEpoch(), cpu->m_hooks.size());
             std::vector<std::uint8_t> zero(kDataBytes, 0);
             std::memcpy(cpu->m_memory.hostPtr(kData, kDataBytes), zero.data(), kDataBytes);
@@ -139,12 +140,12 @@ class X64JitTest : public InstructionTest {
 
         void TearDown() override
         {
-            cpu->m_x64Jit.reset();
+            cpu->m_hostJit.reset();
             cpu->m_running = true;
             cpu->m_failed = false;
         }
 
-        Core::Jit::X64Jit &jit() { return *cpu->m_x64Jit; }
+        Core::Jit::HostJit &jit() { return *cpu->m_hostJit; }
 
         // Writes code at `at` followed by illegal zero words, which end any decoded block.
         void load(std::span<const std::uint32_t> words, const std::uint32_t at = kCode)
@@ -162,7 +163,7 @@ class X64JitTest : public InstructionTest {
 
         // Compiles (if needed) and runs compiled code from m_pc the way Interpreter::run() does,
         // until an exit; `limit` is the retired count at which the next block must not start.
-        Core::Jit::X64Jit::Exit enter(std::uint64_t &retired, const std::uint64_t limit, std::uint64_t &lastStore)
+        Core::Jit::HostJit::Exit enter(std::uint64_t &retired, const std::uint64_t limit, std::uint64_t &lastStore)
         {
             jit().sync(cpu->m_memory.codeEpoch(), cpu->m_hooks.size());
             if (!jit().prepare(cpu->m_pc)) {
@@ -176,7 +177,7 @@ class X64JitTest : public InstructionTest {
         }
 
         // Applies an exit to the interpreter state as Interpreter::run() does (spin-yield aside).
-        void settle(const Core::Jit::X64Jit::Exit &exit, std::uint64_t &retired)
+        void settle(const Core::Jit::HostJit::Exit &exit, std::uint64_t &retired)
         {
             using Core::Jit::ExitReason;
             switch (exit.reason) {

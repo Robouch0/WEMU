@@ -147,9 +147,14 @@ void Core::Interpreter::run()
                              !haveOrderFix && !haveResourceLookupTrace && !haveReadinessTrace && !haveItemResourceTrace && !haveFlvcNullTrace &&
                              !haveMk8UiArrayZeroFill && !haveMk8WorkQueueTrace && !haveSeadHeapTrace && !haveSeadHeapContextTrace &&
                              !haveDriveMenuExperiment;
-    const bool x64Requested = [] {
-        const char *e = std::getenv("WEMU_X64_JIT");
+    // WEMU_X64_JIT=1 (Linux x86-64) or WEMU_ARM64_JIT=1 (macOS on Apple Silicon): the host recompiler.
+    const bool hostJitRequested = [] {
+#ifdef WEMU_HAS_HOST_JIT
+        const char *e = std::getenv(Jit::kHostJitEnv);
         return e && e[0] == '1';
+#else
+        return std::getenv("WEMU_X64_JIT") && std::getenv("WEMU_X64_JIT")[0] == '1';
+#endif
     }();
 #ifdef WEMU_HAS_LLVM
     const bool profileNative = [] {
@@ -165,7 +170,7 @@ void Core::Interpreter::run()
     nativeState.regions[1] = {m_memory.hostPtr(Memory::STACK_BASE, Memory::STACK_SIZE), Memory::STACK_SIZE, Memory::STACK_BASE};
     nativeState.regions[2] = {m_memory.hostPtr(Memory::DIMPORT_BASE, Memory::DIMPORT_SIZE), Memory::DIMPORT_SIZE, Memory::DIMPORT_BASE};
     std::unique_ptr<Ppc::Dispatcher> native;
-    if (const char *enabled = std::getenv("WEMU_NATIVE_CPU"); enabled && enabled[0] == '1' && jitFastPath && !x64Requested) {
+    if (const char *enabled = std::getenv("WEMU_NATIVE_CPU"); enabled && enabled[0] == '1' && jitFastPath && !hostJitRequested) {
         try {
             const char *cache = std::getenv("WEMU_NATIVE_CACHE_DIR");
             Profile::Scope compiling(Profile::Stage::Compile);
@@ -317,13 +322,13 @@ void Core::Interpreter::run()
                                    haveResourceLookupTrace || haveReadinessTrace || haveItemResourceTrace || haveFlvcNullTrace ||
                                    haveMk8UiArrayZeroFill || haveMk8WorkQueueTrace || haveSeadHeapTrace || haveSeadHeapContextTrace || haveFlvcSkip ||
                                    haveOrderFix || driveMenuTask;
-#ifdef WEMU_HAS_X64_JIT
+#ifdef WEMU_HAS_HOST_JIT
     // Compiled blocks chain without passing through this loop, so per-dispatch PC diagnostics
     // keep the interpreter.
-    m_x64Jit.reset();
-    if (x64Requested && jitFastPath && !havePcDiagnostics && !hotBlocks) {
-        m_x64Jit = Jit::X64Jit::create(*this, profileX64);
-        Utils::Log::error("[X64JIT] {}", m_x64Jit ? "enabled" : "unavailable on this host; using the interpreter");
+    m_hostJit.reset();
+    if (hostJitRequested && jitFastPath && !havePcDiagnostics && !hotBlocks) {
+        m_hostJit = Jit::HostJit::create(*this, profileX64);
+        Utils::Log::error("[{}] {}", Jit::kHostJitName, m_hostJit ? "enabled" : "unavailable on this host; using the interpreter");
     }
 #endif
     std::uint64_t schedulerClockRetired = m_retired;
@@ -338,9 +343,9 @@ void Core::Interpreter::run()
         return !e || e[0] != '0';
     }();
     std::uint64_t lastStoreRetired = m_retired;
-#ifdef WEMU_HAS_X64_JIT
-    if (m_x64Jit)
-        m_x64Jit->setSpinThreshold(spinYield ? kSpinYieldInstructions : ~std::uint64_t{0});
+#ifdef WEMU_HAS_HOST_JIT
+    if (m_hostJit)
+        m_hostJit->setSpinThreshold(spinYield ? kSpinYieldInstructions : ~std::uint64_t{0});
 #endif
     const auto noteBlockRetired = [&](const bool stores) {
         if (stores) {
@@ -409,11 +414,11 @@ void Core::Interpreter::run()
                 if (reportIps && secs >= 2.0) {
                     Utils::Log::error("[IPS] {:.1f}M instr/sec ({} blocks cached)", static_cast<double>(m_retired - ipsLast) / secs / 1e6,
                                       m_blockCache.size());
-#ifdef WEMU_HAS_X64_JIT
-                    if (m_x64Jit && profileX64) {
+#ifdef WEMU_HAS_HOST_JIT
+                    if (m_hostJit && profileX64) {
                         if (m_renderer)
-                            Utils::Log::error("[X64JIT] presents={}", m_renderer->guest_present_count());
-                        m_x64Jit->report();
+                            Utils::Log::error("[{}] presents={}", Jit::kHostJitName, m_renderer->guest_present_count());
+                        m_hostJit->report();
                     }
 #endif
 #ifdef WEMU_HAS_LLVM
@@ -594,20 +599,20 @@ void Core::Interpreter::run()
             }
         }
         if (hooked(ppc_pc)) {
-#ifdef WEMU_HAS_X64_JIT
-            if (m_x64Jit)
-                m_x64Jit->installHook(m_pc);
+#ifdef WEMU_HAS_HOST_JIT
+            if (m_hostJit)
+                m_hostJit->installHook(m_pc);
 #endif
             Profile::Scope hle(Profile::Stage::Hle);
             m_hooks.find(ppc_pc)->second(*this);
             m_pc = m_lr;
             continue;
         }
-#ifdef WEMU_HAS_X64_JIT
+#ifdef WEMU_HAS_HOST_JIT
         // Compiled blocks run chained until something above needs the loop again: service tick,
         // hook, sentinel, HLE call, code write or a block that is not compiled yet.
-        if (m_x64Jit) {
-            Jit::X64Jit &jit = *m_x64Jit;
+        if (m_hostJit) {
+            Jit::HostJit &jit = *m_hostJit;
             jit.sync(m_memory.codeEpoch(), m_hooks.size());
             bool ready = jit.prepare(m_pc);
             if (!ready) {
@@ -621,7 +626,7 @@ void Core::Interpreter::run()
                 }
             }
             if (ready) {
-                const Jit::X64Jit::Exit exit = jit.run(m_retired, nextServiceTickAt, lastStoreRetired);
+                const Jit::HostJit::Exit exit = jit.run(m_retired, nextServiceTickAt, lastStoreRetired);
                 switch (exit.reason) {
                     case Jit::ExitReason::Budget:
                     case Jit::ExitReason::LookupMiss:

@@ -1,0 +1,182 @@
+/*
+** EPITECH PROJECT, 2026
+** core
+** File description:
+** Arm64Emitter -- AArch64 code generation for one PowerPC block (internal to the recompiler)
+*/
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <initializer_list>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "cpu/jit/JitTypes.hpp"
+#include "cpu/jit/arm64/A64Assembler.hpp"
+#include "cpu/types/EncodedInstruction.hpp"
+
+namespace Core::Jit::Arm64 {
+    constexpr std::uint32_t kInstructionBytes = 4;
+    constexpr unsigned kTableBits = 20;
+    constexpr std::uint32_t kTableMask = (1u << kTableBits) - 1;
+
+    // pc -> code cache probed by the lookup stub. Empty slots hold an unaligned pc and the miss
+    // stub, so even a stray match exits cleanly.
+    struct TableEntry {
+            std::uint32_t pc;
+            std::uint32_t reserved;
+            const void *code;
+    };
+    static_assert(sizeof(TableEntry) == 16, "the lookup scales the slot index by 16");
+    constexpr std::uint32_t kEmptyPc = ~0u;
+
+    struct BlockSlot {
+            std::uint64_t executions;
+    };
+
+    // A direct B to the block at `target`, patched once that block is compiled. `fallback` reaches
+    // it through the lookup table.
+    struct Link {
+            std::uint32_t target;
+            std::uint8_t *jump;
+            const std::uint8_t *fallback;
+    };
+
+    // Shared code at the start of the buffer, kept across flushes.
+    struct Stubs {
+            void (*enter)(Context *, std::uint32_t){};
+            const std::uint8_t *lookup{}, *exit{}, *miss{}, *calloutExit{}, *spinExit{}, *hook{};
+    };
+
+    // Displacements of the guest state from &Interpreter::m_gpr[0], and the guest memory map.
+    struct GuestLayout {
+            std::int32_t cpu{}, pc{}, nextPc{}, cr{}, xer{}, lr{}, ctr{}, fpr{}, ps1{}, gqr{}, fpscr{};
+            std::uint32_t ramBytes{};
+            const TableEntry *table{};
+            const void *memory{}; // Core::Memory, for slow-path helpers
+            bool profile{};
+            std::uint64_t spinThreshold{~std::uint64_t{0}}; // ~0: spin-yield disabled
+            std::uint32_t nativeMask{~0u}; // Family bits allowed to compile natively (WEMU_JIT_CALLOUT)
+    };
+
+    enum Family : std::uint32_t {
+        FamilyInteger = 1u << 0,
+        FamilyCompare = 1u << 1,
+        FamilyLoad = 1u << 2,
+        FamilyStore = 1u << 3,
+        FamilyBranch = 1u << 4,
+        FamilySystem = 1u << 5,
+        FamilyFloat = 1u << 6,
+        FamilyPaired = 1u << 7,
+    };
+
+    // Register assignment while generated code runs (all callee-saved, kept across host calls):
+    //   x19 &m_gpr[0]   x20 host address of main RAM   x21 retired count   x22 slow-page bitmap
+    //   x23 Context*    x24 lookup table               x25 host address of the stack region
+    //   x26 Memory::ApplicationCode                    x27 main RAM bytes - 8   x28 saved EA
+    // w9 caches CR right after an instruction wrote it; w0-w8, w10-w16 are scratch. x18 is
+    // reserved by the platform and never touched.
+    namespace Reg {
+        constexpr A64::Reg State = 19, Ram = 20, Retired = 21, SlowPages = 22, Ctx = 23, Table = 24, Stack = 25, App = 26, RamLimit = 27,
+                           SavedEa = 28, Cr = 9, Tmp = 16;
+    }
+
+    class Emitter : public A64::Assembler {
+        public:
+            Emitter(std::uint8_t *at, std::size_t capacity, const GuestLayout &layout, const Stubs &stubs);
+
+            void emitStubs(Stubs &stubs, const TableEntry *table);
+            void emitBlock(std::uint32_t pc, std::span<const GuestInstruction> instrs, bool stores, BlockSlot *slot);
+
+            [[nodiscard]] std::vector<Link> links() const;
+            [[nodiscard]] std::uint32_t callouts() const { return m_callouts; }
+            [[nodiscard]] const std::vector<std::size_t> &instructionOffsets() const { return m_instructionOffsets; }
+            [[nodiscard]] std::size_t coldOffset() const { return m_coldOffset; }
+
+        private:
+            using Access = std::function<void(A64::Reg base, A64::Reg index)>;
+
+            bool emitInteger(const EncodedInstruction &i, InstructionID id);
+            bool emitSystem(const EncodedInstruction &i, InstructionID id);
+            bool emitMemory(const EncodedInstruction &i, InstructionID id);
+            bool emitBranch(const EncodedInstruction &i, InstructionID id);
+            bool emitFloat(const EncodedInstruction &i, InstructionID id);
+            bool emitFloatMemory(const EncodedInstruction &i, InstructionID id);
+            bool emitPaired(const EncodedInstruction &i, InstructionID id);
+            // Float helpers (FPR lanes as doubles, d0-d7 scratch).
+            void loadFpr(A64::Reg d, std::int32_t offset);
+            void storeFpr(A64::Reg d, std::int32_t offset);
+            void loadBits(A64::Reg x, std::int32_t offset);
+            void storeBits(A64::Reg x, std::int32_t offset);
+            [[nodiscard]] std::int32_t fpr(unsigned r) const { return m_layout.fpr + static_cast<std::int32_t>(r * 8); }
+            [[nodiscard]] std::int32_t ps1(unsigned r) const { return m_layout.ps1 + static_cast<std::int32_t>(r * 8); }
+            void arithmetic(InstructionID id, std::int32_t a, std::int32_t b, std::int32_t c); // d0 = result
+            void roundToSingle(A64::Reg d);
+            void recordCr1(const EncodedInstruction &i);
+            A64::Assembler::Label &guardNaN(std::initializer_list<A64::Reg> results);
+            void compareFloat(std::int32_t a, std::int32_t b, unsigned field, bool ordered);
+            void quantized(const EncodedInstruction &i, InstructionID id);
+            void calloutCall(const GuestInstruction &instr, std::uint32_t pc, std::uint32_t index);
+
+            // Guest state.
+            void loadGpr(A64::Reg w, unsigned r) { ldrOffset(2, w, Reg::State, r * 4); }
+            void storeGpr(A64::Reg w, unsigned r) { strOffset(2, w, Reg::State, r * 4); }
+            void loadField(A64::Reg w, std::int32_t offset);
+            void storeField(A64::Reg w, std::int32_t offset);
+            void storeContext(A64::Reg w, std::size_t offset) { strOffset(2, w, Reg::Ctx, static_cast<std::int64_t>(offset)); }
+            void storeContext(std::size_t offset, std::uint32_t value);
+
+            // Constants and immediates (w16 holds constants that have no immediate form).
+            void addConst(A64::Reg rd, A64::Reg rn, std::uint32_t value);
+            void addSigned64(A64::Reg xd, A64::Reg xn, std::int64_t value);
+            void logicConst(char op, A64::Reg rd, A64::Reg rn, std::uint32_t value); // '&', '|', '^'
+            void cmpConst(A64::Reg rn, std::uint32_t value);
+
+            void recordCr0(); // CR0 from the result in w0 and XER[SO]; clobbers w1, w2
+            void setCrField(unsigned field, A64::Reg value); // also leaves CR in w9
+            void setCarry(A64::Cond c); // XER[CA] = host condition; clobbers w1, w2
+            void loadCarry(); // host C = XER[CA]; clobbers w2, w3
+
+            // EA in w1, kept across every path. Loads leave the value in w0.
+            void effectiveAddress(const EncodedInstruction &i, bool indexed, bool update);
+            void load(unsigned bytes, bool signExtend);
+            void store(unsigned bytes, const std::function<void()> &tail = {}, bool replayOnCodeWrite = false);
+            void multiple(const EncodedInstruction &i, bool isStore);
+            void stackFirst(unsigned bytes, A64::Assembler::Label &done, const Access &access);
+            void stackCheck(unsigned bytes, A64::Assembler::Label &miss, const Access &access); // w3 = stack offset
+            void lockedCache(unsigned bytes, A64::Assembler::Label &miss, const Access &access);
+
+            void spinCheck(std::optional<std::uint32_t> target);
+            void exitTo(std::uint32_t target);
+            void exitIndirect(); // next pc in w0
+            void branchFar(A64::Cond c, const void *target); // conditional branch to a stub
+            void callHost(const void *fn);
+
+            A64::Assembler::Label &exitBefore();
+            A64::Assembler::Label &exitAfter();
+            A64::Assembler::Label &newLabel() { return m_labels.emplace_back(); }
+            void cold(std::function<void()> code) { m_cold.push_back(std::move(code)); }
+
+            const GuestLayout &m_layout;
+            const Stubs &m_stubs;
+            std::deque<A64::Assembler::Label> m_labels;
+            std::deque<std::function<void()>> m_cold;
+            struct PendingLink {
+                    std::uint32_t target;
+                    const A64::Assembler::Label *jump, *fallback;
+            };
+            std::vector<PendingLink> m_pendingLinks;
+            std::vector<std::size_t> m_instructionOffsets;
+            std::size_t m_coldOffset{};
+            std::uint32_t m_blockPc{}, m_pc{}, m_index{}, m_count{}, m_callouts{};
+            GuestInstruction m_current{};
+            bool m_crRecorded{}, m_crInReg{}, m_crLive{};
+            bool m_stores{};
+            bool m_stackBased{};
+    };
+} // namespace Core::Jit::Arm64

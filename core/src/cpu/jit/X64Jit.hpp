@@ -12,51 +12,13 @@
 #include <memory>
 #include <span>
 
-#include "cpu/types/InstructionID.hpp"
+#include "cpu/jit/JitTypes.hpp"
 
 namespace Core {
     class Interpreter;
 }
 
 namespace Core::Jit {
-    // Why generated code returned to the interpreter loop. Call-outs return Continue (zero) to let
-    // the block go on; the other values are shared with the emitted exit stubs.
-    enum class ExitReason : std::uint32_t {
-        Continue = 0,
-        Budget, // the next block would start at or after the service tick: m_pc = pc
-        LookupMiss, // no compiled block at pc (not compiled yet, hook, sentinel, ...): m_pc = pc
-        Done, // the block left early (code write, HLE) or hit the spin threshold: m_pc = pc, note it
-        Fatal, // a guest exception killed the thread or stopped the interpreter; m_pc already moved
-        Rethrow, // a host exception must leave the interpreter
-        Suffix, // the interpreter finishes the block from instruction `index`: m_pc = pc
-    };
-
-    // State shared with generated code, which keeps its address in r15. Standard layout: emitted
-    // code addresses the fields with offsetof.
-    struct Context {
-            std::uint64_t retired{}; // kept in r13 while generated code runs
-            std::uint64_t retireLimit{};
-            std::uint64_t spinDeadline{~std::uint64_t{0}}; // last store's retired count + the spin threshold
-            std::uint8_t *gprBase{}; // rbx: &Interpreter::m_gpr[0]
-            std::uint8_t *ramBias{}; // r12: host address of guest address 0 in main RAM
-            const void *slowPages{}; // r14: Memory's slow-page bitmap
-            std::uint8_t *stackHost{}; // host address of Memory::STACK_BASE
-            std::uint8_t *lockedCache{}; // host address of core 0's locked cache; the others follow
-            const std::uint64_t *codePages{}; // Memory's decoded-code page bits
-            std::atomic<std::uint32_t> *pageWrites{}; // Memory's per-page write counters
-            std::uint64_t scratch{}; // spill slot of slow paths
-            ExitReason reason{};
-            std::uint32_t exitPc{};
-            std::uint32_t blockPc{};
-            std::uint32_t index{};
-            std::uint32_t blockStores{};
-    };
-
-    struct GuestInstruction {
-            std::uint32_t raw;
-            InstructionID id;
-    };
-
     // Compiles the interpreter's decoded blocks to x86-64 and runs them chained, returning to the
     // interpreter loop only for what it has to handle (service ticks, hooks, sentinels, HLE, code
     // writes, faults). Guest state stays in the Interpreter. Single emulation thread.

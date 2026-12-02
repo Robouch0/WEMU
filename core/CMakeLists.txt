@@ -31,6 +31,7 @@ option(WEMU_BUILD_GUI "Build the desktop game library" OFF)
 option(WEMU_EMBED_GLSLANG "Compile shaders in-process with glslang instead of launching glslangValidator" ON)
 option(WEMU_ENABLE_LLVM "Build experimental PPC native block compiler (LLVM 19)" OFF)
 option(WEMU_ENABLE_X64_JIT "Build the PPC x86-64 block recompiler (Linux x86-64)" ON)
+option(WEMU_ENABLE_ARM64_JIT "Build the PPC AArch64 block recompiler (macOS on Apple Silicon)" ON)
 if(WEMU_BUILD_GUI AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_subdirectory(../gui gui)
 endif()
@@ -230,6 +231,13 @@ if(WEMU_ENABLE_X64_JIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_P
             src/cpu/jit/EmitInteger.cpp src/cpu/jit/EmitSystem.cpp src/cpu/jit/EmitMemory.cpp src/cpu/jit/EmitBranch.cpp src/cpu/jit/EmitFloat.cpp)
     target_include_directories(core SYSTEM PRIVATE third_party/xbyak)
     target_compile_definitions(core PUBLIC WEMU_HAS_X64_JIT=1)
+endif()
+# PowerPC -> AArch64 block recompiler (WEMU_ARM64_JIT=1). macOS on Apple Silicon only: MAP_JIT,
+# pthread_jit_write_protect_np and sys_icache_invalidate; the generic interpreter stays the fallback.
+if(WEMU_ENABLE_ARM64_JIT AND APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    target_sources(core PRIVATE src/cpu/jit/Callouts.cpp src/cpu/jit/arm64/Arm64CodeBuffer.cpp src/cpu/jit/arm64/Arm64Jit.cpp
+            src/cpu/jit/arm64/Arm64Emitter.cpp src/cpu/jit/arm64/Arm64EmitOps.cpp src/cpu/jit/arm64/Arm64EmitFloat.cpp)
+    target_compile_definitions(core PUBLIC WEMU_HAS_ARM64_JIT=1)
 endif()
 if(WEMU_EMBED_GLSLANG)
     include(cmake/Glslang.cmake)

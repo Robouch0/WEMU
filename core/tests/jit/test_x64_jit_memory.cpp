@@ -7,7 +7,7 @@
 
 #include "jit/JitHarness.hpp"
 
-#ifdef WEMU_HAS_X64_JIT
+#ifdef WEMU_HAS_HOST_JIT
 
 namespace {
     struct Form {

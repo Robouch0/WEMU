@@ -7,7 +7,7 @@
 
 #include "jit/JitHarness.hpp"
 
-#ifdef WEMU_HAS_X64_JIT
+#ifdef WEMU_HAS_HOST_JIT
 
 using Core::Jit::ExitReason;
 
@@ -232,7 +232,7 @@ TEST_F(X64JitTest, DirectExitsLinkToCompiledBlocks)
     cpu->m_pc = kCode;
     cpu->m_gpr[3] = 0;
     retired = 0;
-    Core::Jit::X64Jit::Exit next{};
+    Core::Jit::HostJit::Exit next{};
     do {
         next = enter(retired, 10, lastStore);
         settle(next, retired);
