@@ -226,7 +226,11 @@ namespace Core::Jit {
             {
                 if (!buffer.valid())
                     return false;
-                context.gprBase = reinterpret_cast<std::uint8_t *>(&cpu.m_gpr[0]);
+                // x19 sits a few bytes below m_gpr when that puts the FPRs on an 8-byte boundary from
+                // it: LDR/STR Dt then take a scaled immediate, saving an address add per FPR access.
+                const auto gprAddress = reinterpret_cast<std::uintptr_t>(&cpu.m_gpr[0]);
+                const auto fprMisalignment = (reinterpret_cast<std::uintptr_t>(&cpu.m_fpr[0]) - gprAddress) & 7;
+                context.gprBase = reinterpret_cast<std::uint8_t *>(gprAddress - ((8 - fprMisalignment) & 7)); // NOLINT(performance-no-int-to-ptr)
                 const auto &ram = cpu.m_memory.getMemory();
                 const auto ramBias = reinterpret_cast<std::uintptr_t>(ram.data()) - Memory::ApplicationCode;
                 context.ramBias = reinterpret_cast<std::uint8_t *>(ramBias); // NOLINT(performance-no-int-to-ptr)
@@ -235,6 +239,7 @@ namespace Core::Jit {
                 context.lockedCache = cpu.m_memory.lockedCacheData();
                 context.codePages = cpu.m_memory.codePageBits();
                 context.pageWrites = cpu.m_memory.pageWriteCounters();
+                layout.gpr = offset(&cpu.m_gpr[0]);
                 layout.cpu = offset(&cpu);
                 layout.pc = offset(&cpu.m_pc);
                 layout.nextPc = offset(&cpu.m_nextPc);

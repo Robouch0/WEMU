@@ -53,9 +53,10 @@ namespace Core::Jit::Arm64 {
             const std::uint8_t *lookup{}, *exit{}, *miss{}, *calloutExit{}, *spinExit{}, *hook{};
     };
 
-    // Displacements of the guest state from &Interpreter::m_gpr[0], and the guest memory map.
+    // Displacements of the guest state from the State register (&Interpreter::m_gpr[0] - bias, so the
+    // FPRs are 8-byte aligned from it), and the guest memory map.
     struct GuestLayout {
-            std::int32_t cpu{}, pc{}, nextPc{}, cr{}, xer{}, lr{}, ctr{}, fpr{}, ps1{}, gqr{}, fpscr{};
+            std::int32_t gpr{}, cpu{}, pc{}, nextPc{}, cr{}, xer{}, lr{}, ctr{}, fpr{}, ps1{}, gqr{}, fpscr{};
             std::uint32_t ramBytes{};
             const TableEntry *table{};
             const void *memory{}; // Core::Memory, for slow-path helpers
@@ -76,7 +77,7 @@ namespace Core::Jit::Arm64 {
     };
 
     // Register assignment while generated code runs (all callee-saved, kept across host calls):
-    //   x19 &m_gpr[0]   x20 host address of main RAM   x21 retired count   x22 slow-page bitmap
+    //   x19 guest state (m_gpr - bias) x20 host address of main RAM   x21 retired count   x22 slow-page bitmap
     //   x23 Context*    x24 lookup table               x25 host address of the stack region
     //   x26 Memory::ApplicationCode                    x27 main RAM bytes - 8   x28 saved EA
     // w9 caches CR right after an instruction wrote it; w0-w8, w10-w16 are scratch. x18 is
@@ -124,8 +125,8 @@ namespace Core::Jit::Arm64 {
             void calloutCall(const GuestInstruction &instr, std::uint32_t pc, std::uint32_t index);
 
             // Guest state.
-            void loadGpr(A64::Reg w, unsigned r) { ldrOffset(2, w, Reg::State, r * 4); }
-            void storeGpr(A64::Reg w, unsigned r) { strOffset(2, w, Reg::State, r * 4); }
+            void loadGpr(A64::Reg w, unsigned r) { ldrOffset(2, w, Reg::State, m_layout.gpr + static_cast<std::int32_t>(r * 4)); }
+            void storeGpr(A64::Reg w, unsigned r) { strOffset(2, w, Reg::State, m_layout.gpr + static_cast<std::int32_t>(r * 4)); }
             void loadField(A64::Reg w, std::int32_t offset);
             void storeField(A64::Reg w, std::int32_t offset);
             void storeContext(A64::Reg w, std::size_t offset) { strOffset(2, w, Reg::Ctx, static_cast<std::int64_t>(offset)); }
