@@ -2746,6 +2746,98 @@ TEST_F(Gx2CaptureTest, EarlyDepthRejectsPointsAndTrianglesButPreservesDepthExpor
     }
 }
 
+TEST_F(Gx2CaptureTest, AlphaTestedDepthOnlyPassesWriteDepthOnlyWhereTheTestPasses)
+{
+    // Cut-out depth pre-passes (MK8's baby eye quads) disable color writes and rely on the alpha
+    // test to shape their depth. A color-only shader is dead without color writes, but its
+    // exported alpha still decides which pixels write depth.
+    using namespace Core::Gfx;
+    constexpr unsigned colorHeader = 0x28009000, depthHeader = 0x2800A000, colorImage = 0x28040000, depthImage = 0x28050000;
+    constexpr unsigned vsHeader = 0x28001000, psHeader = 0x28002000, vertices = 0x28010000;
+    const std::vector<std::uint32_t> vs{60u | (1u << 13) | (1u << 15), (0x27u << 23) | 0x688u, (2u << 13) | (2u << 15),
+                                        (0x28u << 23) | (1u << 21) | 0x688u};
+    const std::vector<std::uint32_t> ps{0, (0x28u << 23) | (1u << 21) | 0x688u}; // exports the interpolated color
+    const auto shader = [&](unsigned header, unsigned offset, unsigned ptr, const auto &words) {
+        for (unsigned off = 0; off < 0x200; off += 4)
+            cpu->m_memory.write<std::uint32_t>(header + off, 0);
+        cpu->m_memory.write<std::uint32_t>(header + offset, words.size() * 4);
+        cpu->m_memory.write<std::uint32_t>(header + offset + 4, ptr);
+        for (unsigned i = 0; i < words.size(); ++i)
+            cpu->m_memory.write<std::uint32_t>(ptr + i * 4, std::byteswap(words[i]));
+    };
+    shader(vsHeader, 0xD0, 0x28007000, vs);
+    shader(psHeader, 0xA4, 0x28008000, ps);
+    cpu->m_memory.write<std::uint32_t>(psHeader + 0x10, 1);
+    const auto record = [&](const char *name, std::initializer_list<unsigned> args) {
+        unsigned r = 3;
+        for (auto arg: args)
+            cpu->m_gpr[r++] = arg;
+        call(name);
+    };
+    const auto mesh = [&](unsigned base, float z, const std::array<float, 4> &value) {
+        const float positions[6][2] = {{-1, 1}, {1, 1}, {-1, -1}, {1, 1}, {1, -1}, {-1, -1}};
+        for (unsigned v = 0; v < 6; ++v) {
+            const std::array<float, 8> data{positions[v][0], positions[v][1], z, 1, value[0], value[1], value[2], value[3]};
+            for (unsigned c = 0; c < 8; ++c)
+                cpu->m_memory.write<std::uint32_t>(base + v * 32 + c * 4, std::bit_cast<std::uint32_t>(data[c]));
+        }
+    };
+    for (const bool alphaTest: {true, false}) {
+        SCOPED_TRACE(alphaTest);
+        gx2Stream().clear();
+        surface(colorHeader, colorImage, 256, 8, 8, 8, 1);
+        surface(depthHeader, depthImage, 10 * 8 * 4, 8, 8, 10, 0);
+        cpu->m_memory.write<std::uint32_t>(depthHeader + 0x14, 0x80E);
+        for (auto &f: cpu->m_fpr)
+            f = 0;
+        cpu->m_fpr[4] = 1;
+        cpu->m_fpr[5] = 1;
+        record("GX2ClearBuffersEx", {colorHeader, depthHeader, 0, 1});
+        record("GX2SetColorBuffer", {colorHeader, 0});
+        record("GX2SetDepthBuffer", {depthHeader});
+        cpu->m_fpr[1] = cpu->m_fpr[2] = cpu->m_fpr[5] = 0;
+        cpu->m_fpr[3] = cpu->m_fpr[4] = 8;
+        cpu->m_fpr[6] = 1;
+        record("GX2SetViewport", {});
+        record("GX2SetScissor", {0, 0, 8, 8});
+        Gx2Command fetch{Gx2Cmd::SetFetchShader};
+        fetch.payload = {0, 0, 0, 0x813, 0, 0, 0x00010203, 3, 1, 0, 16, 0x813, 0, 0, 0x00010203, 3};
+        gx2Stream().push(fetch);
+        record("GX2SetVertexShader", {vsHeader});
+        record("GX2SetPixelShader", {psHeader});
+        record("GX2SetDepthOnlyControl", {1, 1, 1}); // LESS, write
+        // Depth-only pre-pass at window depth .5 exporting alpha 0.
+        record("GX2SetColorControl", {0xCC, 0, 0, 0});
+        cpu->m_fpr[1] = .5;
+        record("GX2SetAlphaTest", {alphaTest ? 1u : 0u, 4}); // GREATER .5
+        record("GX2SetAttribBuffer", {0, 6 * 32, 32, vertices});
+        record("GX2DrawEx", {4, 6, 0, 1});
+        // Visible red quad behind it, at window depth .75.
+        record("GX2SetColorControl", {0xCC, 0, 0, 1});
+        record("GX2SetAlphaTest", {0, 7});
+        record("GX2SetAttribBuffer", {0, 6 * 32, 32, vertices + 0x200});
+        record("GX2DrawEx", {4, 6, 0, 1});
+        record("GX2CopyColorBufferToScanBuffer", {colorHeader, 1});
+        gx2Stream().push(Gx2Command{Gx2Cmd::SwapScanBuffers});
+        mesh(vertices, 0, {0, 1, 0, 0});
+        mesh(vertices + 0x200, .5f, {1, 0, 0, 1});
+        Gx2Replayer reference, native;
+        std::shared_ptr<VulkanRasterBackend> backend;
+        if (std::getenv("WEMU_TEST_VULKAN") && SpirvCompiler::available()) {
+            backend = std::make_shared<VulkanRasterBackend>(true, true);
+            native.setRasterBackend(backend);
+        }
+        reference.replay(gx2Stream(), &cpu->m_memory);
+        native.replay(gx2Stream(), &cpu->m_memory);
+        const auto center = scanOffset(4, 4, 8, 8);
+        ASSERT_GT(reference.framebuffer().size(), center + 3);
+        // Failing pixels leave the cleared depth, so the red quad shows; without the test the
+        // pre-pass occludes it.
+        EXPECT_EQ(reference.framebuffer()[center], alphaTest ? 255u : 0u);
+        EXPECT_EQ(native.framebuffer(), reference.framebuffer());
+    }
+}
+
 TEST_F(Gx2CaptureTest, DepthClearDescriptorsAndControlRegistersAreCapturedAtCallTime)
 {
     using namespace Core::Gfx;

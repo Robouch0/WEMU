@@ -4098,8 +4098,10 @@ namespace Core::Gfx {
         // A proven unconditional color-only shader has no observable fragment
         // effects when color writes are disabled. Keep geometry/depth execution,
         // but avoid texture reads and shader work whose results cannot be stored.
+        // The alpha test (and alpha to mask) is the exception: the exported alpha
+        // decides which pixels write depth, as in cut-out depth pre-passes.
         const bool skipColorShader = pixelProgram && writableColors == 0 && !m_multiWriteEnable &&
-                                     (!m_colorWriteEnable || !m_channelMask[m_colorTarget & 7]) && colorOnlyEffects();
+                                     (!m_colorWriteEnable || !m_channelMask[m_colorTarget & 7]) && alphaTestState().first == 7 && colorOnlyEffects();
         const bool pixelAlwaysRejected = pixelProgram && !skipColorShader && rejectsEveryPixel();
         // Rejected coverage has no shader side effects in the translated subset.
         // Depth exports must execute before comparison; unsupported shaders retain
