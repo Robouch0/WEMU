@@ -368,8 +368,8 @@ namespace Core::Gfx {
                 rgba[c] = rgba[c] <= 0.04045f ? rgba[c] / 12.92f : std::pow((rgba[c] + 0.055f) / 1.055f, 2.4f);
         }
 
-        // Encodes the RGB of RGBX pixels in place.
-        void encodeSrgbPixels(std::uint8_t *pixels, std::size_t count)
+        // sRGB encoding of each UNORM8 value.
+        const std::array<std::uint8_t, 256> &srgbByteTable()
         {
             static const auto table = [] {
                 std::array<std::uint8_t, 256> encoded{};
@@ -377,6 +377,13 @@ namespace Core::Gfx {
                     encoded[i] = srgbByteFromUnit(float(i) / 255.f);
                 return encoded;
             }();
+            return table;
+        }
+
+        // Encodes the RGB of RGBX pixels in place.
+        void encodeSrgbPixels(std::uint8_t *pixels, std::size_t count)
+        {
+            const auto &table = srgbByteTable();
             for (std::size_t i = 0; i < count; ++i, pixels += 4) {
                 pixels[0] = table[pixels[0]];
                 pixels[1] = table[pixels[1]];
@@ -6749,6 +6756,21 @@ namespace Core::Gfx {
             buildClearFrame();
             return;
         }
+        if (useViewBacking() && s.width == kWidth && s.height == kHeight && colorFormat(s.format) == ColorFormat::RGBA8)
+            if (const auto pending = m_pendingReadbacks.find(makeSurfaceKey(s));
+                pending != m_pendingReadbacks.end() && pending->second->canScanOut()) {
+                // A rendered TV image comes back from the backend scan-ready (sRGB encoded on the
+                // GPU with the table below) in one copy; its CPU backing stays unresolved until
+                // something reads it.
+                auto pixels = pending->second->scanOut(scanEncodesSrgb(m_tvScanFormat) ? &srgbByteTable() : nullptr);
+                if (pixels.size() == std::size_t(kWidth) * kHeight * 4) {
+                    m_fb = std::move(pixels);
+                    for (std::uint32_t y = 0; y < kHeight; y += 16) // nonzero telemetry, as below
+                        for (std::uint32_t x = 0; x < kWidth * 4; x++)
+                            m_stats.scanNonZero += (m_fb[std::size_t(y) * kWidth * 4 + x] != 0);
+                    return;
+                }
+            }
         const auto *backing = useViewBacking() ? findViewBacking(s) : nullptr;
         const std::uint8_t *base = backing ? backing->data() : nullptr;
         if (!base) {

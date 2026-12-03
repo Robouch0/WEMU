@@ -3143,6 +3143,14 @@ void main() {
                     if (readbackPool)
                         vkDestroyCommandPool(device, readbackPool, nullptr);
                     destroyBuffer(readbackBuffer, readbackMemory);
+                    if (scanEncoderPipeline)
+                        vkDestroyPipeline(device, scanEncoderPipeline, nullptr);
+                    if (scanEncoderLayout)
+                        vkDestroyPipelineLayout(device, scanEncoderLayout, nullptr);
+                    if (scanEncoderSetLayout)
+                        vkDestroyDescriptorSetLayout(device, scanEncoderSetLayout, nullptr);
+                    if (scanEncoderPool)
+                        vkDestroyDescriptorPool(device, scanEncoderPool, nullptr);
                     destroyBuffer(scratchBuffer, scratchMemory);
                     for (const auto &[key, entry]: framebuffers)
                         vkDestroyFramebuffer(device, entry.framebuffer, nullptr);
@@ -3375,6 +3383,11 @@ void main() {
                                 return self->read(image, false, width, height, pitch, padding);
                             },
                             std::make_shared<NativeImage>(color, draw.pitch, padding));
+                    if (color->format == VK_FORMAT_R8G8B8A8_UNORM)
+                        result.readback->setScanOut([self = shared_from_this(), image = color, width = draw.width,
+                                                     height = draw.height](const std::array<std::uint8_t, 256> *table) {
+                            return self->readScanOut(image, width, height, table);
+                        });
                     return result;
                 }
 
@@ -4628,11 +4641,183 @@ void main() {
                     submit();
                     const auto elementBytes = stencilAspect ? 1 : depthAspect ? sizeof(float) : imageElementBytes(image->format);
                     const VkDeviceSize bytes = VkDeviceSize(pitch) * height * elementBytes;
+                    prepareReadback(bytes);
+                    VkBufferImageCopy copy{};
+                    copy.bufferRowLength = pitch;
+                    copy.imageSubresource = {VkImageAspectFlags(stencilAspect ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                                                : depthAspect ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                                              : VK_IMAGE_ASPECT_COLOR_BIT),
+                                             0, 0, 1};
+                    copy.imageExtent = {width, height, 1};
+                    vkCmdCopyImageToBuffer(readbackCommand, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuffer, 1, &copy);
+                    finishReadback();
+                    // Appended row by row: zero-filling the whole target first cost as much as the copy.
+                    std::vector<std::uint8_t> result;
+                    result.reserve(bytes);
+                    const auto rowBytes = std::size_t(pitch) * elementBytes, pixelBytes = std::size_t(width) * elementBytes;
+                    const auto paddingBytes = rowBytes - pixelBytes;
+                    if (!paddingBytes)
+                        result.assign(readbackMapped, readbackMapped + bytes);
+                    for (unsigned y = 0; paddingBytes && y < height; ++y) {
+                        result.insert(result.end(), readbackMapped + y * rowBytes, readbackMapped + y * rowBytes + pixelBytes);
+                        if (padding)
+                            result.insert(result.end(), padding->data() + y * paddingBytes, padding->data() + (y + 1) * paddingBytes);
+                        else
+                            result.resize(result.size() + paddingBytes);
+                    }
+                    return result;
+                }
+
+                // The TV image as the scan-out engine sends it: rows without padding, the RGB bytes
+                // mapped through `rgbTable` (the replayer's sRGB encoding) by a compute pass that
+                // writes the readback buffer directly, so no CPU pass touches the pixels.
+                std::vector<std::uint8_t> readScanOut(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height,
+                                                      const std::array<std::uint8_t, 256> *rgbTable)
+                {
+                    Profile::Scope reading(Profile::Stage::Readback);
+                    if (recorder)
+                        drainRecorder();
+                    submit();
+                    const VkDeviceSize bytes = VkDeviceSize(width) * height * 4;
+                    prepareReadback(bytes);
+                    if (!rgbTable) {
+                        VkBufferImageCopy copy{};
+                        copy.bufferRowLength = width;
+                        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        copy.imageExtent = {width, height, 1};
+                        vkCmdCopyImageToBuffer(readbackCommand, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuffer, 1, &copy);
+                        finishReadback(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                        return {readbackMapped, readbackMapped + bytes};
+                    }
+                    initializeScanEncoder(*rgbTable);
+                    VkDescriptorImageInfo source{VK_NULL_HANDLE, image->samplingView({}), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    VkDescriptorBufferInfo target{readbackBuffer, 0, bytes};
+                    std::array<VkWriteDescriptorSet, 2> writes{};
+                    for (unsigned i = 0; i < writes.size(); ++i) {
+                        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                        writes[i].dstSet = scanEncoderSet;
+                        writes[i].dstBinding = i;
+                        writes[i].descriptorCount = 1;
+                    }
+                    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                    writes[0].pImageInfo = &source;
+                    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    writes[1].pBufferInfo = &target;
+                    vkUpdateDescriptorSets(device, unsigned(writes.size()), writes.data(), 0, nullptr);
+                    // Rendered targets rest in TRANSFER_SRC_OPTIMAL between draws.
+                    const auto layout = [&](VkImageLayout from, VkImageLayout to, VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
+                                            VkPipelineStageFlags dstStage, VkAccessFlags dstAccess) {
+                        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                        barrier.oldLayout = from;
+                        barrier.newLayout = to;
+                        barrier.srcAccessMask = srcAccess;
+                        barrier.dstAccessMask = dstAccess;
+                        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barrier.image = image->image;
+                        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        vkCmdPipelineBarrier(readbackCommand, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+                    };
+                    layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_SHADER_READ_BIT);
+                    vkCmdBindPipeline(readbackCommand, VK_PIPELINE_BIND_POINT_COMPUTE, scanEncoderPipeline);
+                    vkCmdBindDescriptorSets(readbackCommand, VK_PIPELINE_BIND_POINT_COMPUTE, scanEncoderLayout, 0, 1, &scanEncoderSet, 0, nullptr);
+                    const std::array<std::uint32_t, 2> extent{width, height};
+                    vkCmdPushConstants(readbackCommand, scanEncoderLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(extent), extent.data());
+                    vkCmdDispatch(readbackCommand, (width + 15) / 16, (height + 15) / 16, 1);
+                    layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+                    finishReadback(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+                    return {readbackMapped, readbackMapped + bytes};
+                }
+
+                void initializeScanEncoder(const std::array<std::uint8_t, 256> &table)
+                {
+                    if (scanEncoderPipeline && table == scanEncoderTable)
+                        return;
+                    if (scanEncoderPipeline) {
+                        vkDestroyPipeline(device, scanEncoderPipeline, nullptr);
+                        scanEncoderPipeline = VK_NULL_HANDLE;
+                    }
+                    if (!scanEncoderLayout) {
+                        const std::array<VkDescriptorSetLayoutBinding, 2> bindings{
+                                VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+                        VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                        setInfo.bindingCount = unsigned(bindings.size());
+                        setInfo.pBindings = bindings.data();
+                        check(vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &scanEncoderSetLayout), "create scan encoder descriptors");
+                        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+                        VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                        layoutInfo.setLayoutCount = 1;
+                        layoutInfo.pSetLayouts = &scanEncoderSetLayout;
+                        layoutInfo.pushConstantRangeCount = 1;
+                        layoutInfo.pPushConstantRanges = &range;
+                        check(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &scanEncoderLayout), "create scan encoder layout");
+                        const std::array<VkDescriptorPoolSize, 2> sizes{VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},
+                                                                        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+                        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+                        poolInfo.maxSets = 1;
+                        poolInfo.poolSizeCount = unsigned(sizes.size());
+                        poolInfo.pPoolSizes = sizes.data();
+                        check(vkCreateDescriptorPool(device, &poolInfo, nullptr, &scanEncoderPool), "create scan encoder pool");
+                        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                        allocate.descriptorPool = scanEncoderPool;
+                        allocate.descriptorSetCount = 1;
+                        allocate.pSetLayouts = &scanEncoderSetLayout;
+                        check(vkAllocateDescriptorSets(device, &allocate, &scanEncoderSet), "allocate scan encoder descriptor");
+                    }
+                    // The table is part of the shader: four bytes per word, exactly the replayer's values.
+                    std::string words;
+                    for (unsigned i = 0; i < 256; i += 4)
+                        words += std::format("{}{}u", i ? "," : "",
+                                             unsigned(table[i]) | unsigned(table[i + 1]) << 8 | unsigned(table[i + 2]) << 16 |
+                                                     unsigned(table[i + 3]) << 24);
+                    SpirvCompiler compiler;
+                    const auto module = compiler.compile(ShaderStage::Compute, std::format(R"(#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x=16,local_size_y=16) in;
+layout(set=0,binding=0) uniform texture2D source;
+layout(set=0,binding=1,std430) writeonly buffer Pixels {{ uint values[]; }} pixels;
+layout(push_constant) uniform Extent {{ uint width; uint height; }} extent;
+const uint table[64]=uint[64]({});
+uint encode(uint value) {{ return (table[value>>2]>>((value&3u)*8u))&255u; }}
+void main() {{
+    uvec2 p=gl_GlobalInvocationID.xy;
+    if(p.x>=extent.width||p.y>=extent.height) return;
+    uvec4 v=uvec4(round(clamp(texelFetch(source,ivec2(p),0),0.0,1.0)*255.0));
+    pixels.values[p.y*extent.width+p.x]=encode(v.r)|encode(v.g)<<8|encode(v.b)<<16|v.a<<24;
+}}
+)",
+                                                                                           words));
+                    if (!*module)
+                        throw std::runtime_error(module->error);
+                    VkShaderModuleCreateInfo shaderInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                    shaderInfo.codeSize = module->words.size() * sizeof(std::uint32_t);
+                    shaderInfo.pCode = module->words.data();
+                    VkShaderModule shader{};
+                    check(vkCreateShaderModule(device, &shaderInfo, nullptr, &shader), "create scan encoder shader");
+                    VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                    pipelineInfo.layout = scanEncoderLayout;
+                    pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                    pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                    pipelineInfo.stage.module = shader;
+                    pipelineInfo.stage.pName = "main";
+                    const auto created = vkCreateComputePipelines(device, context.pipelineCache, 1, &pipelineInfo, nullptr, &scanEncoderPipeline);
+                    vkDestroyShaderModule(device, shader, nullptr);
+                    check(created, "create scan encoder pipeline");
+                    scanEncoderTable = table;
+                }
+
+                // Room for `bytes` in the readback buffer, and its command buffer recording.
+                void prepareReadback(VkDeviceSize bytes)
+                {
                     context.wait(readbackFence);
                     if (readbackCapacity < bytes) {
                         destroyBuffer(readbackBuffer, readbackMemory);
                         readbackCapacity = bytes;
-                        readbackBuffer = createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, readbackMemory,
+                        readbackBuffer = createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, readbackMemory,
                                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
                         void *mapped = nullptr;
@@ -4653,38 +4838,19 @@ void main() {
                     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                     check(vkBeginCommandBuffer(readbackCommand, &begin), "begin direct readback");
-                    VkBufferImageCopy copy{};
-                    copy.bufferRowLength = pitch;
-                    copy.imageSubresource = {VkImageAspectFlags(stencilAspect ? VK_IMAGE_ASPECT_STENCIL_BIT
-                                                                : depthAspect ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                                                              : VK_IMAGE_ASPECT_COLOR_BIT),
-                                             0, 0, 1};
-                    copy.imageExtent = {width, height, 1};
-                    vkCmdCopyImageToBuffer(readbackCommand, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuffer, 1, &copy);
+                }
+
+                // Makes the recorded copy visible to the host and waits for it.
+                void finishReadback(VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT, VkAccessFlags access = VK_ACCESS_TRANSFER_WRITE_BIT)
+                {
                     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    barrier.srcAccessMask = access;
                     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-                    vkCmdPipelineBarrier(readbackCommand, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0,
-                                         nullptr);
+                    vkCmdPipelineBarrier(readbackCommand, stage, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
                     check(vkEndCommandBuffer(readbackCommand), "end direct readback");
                     readbackFence = context.enqueue(readbackCommand);
                     context.wait(readbackFence);
                     ++context.readbackTransfers;
-                    // Appended row by row: zero-filling the whole target first cost as much as the copy.
-                    std::vector<std::uint8_t> result;
-                    result.reserve(bytes);
-                    const auto rowBytes = std::size_t(pitch) * elementBytes, pixelBytes = std::size_t(width) * elementBytes;
-                    const auto paddingBytes = rowBytes - pixelBytes;
-                    if (!paddingBytes)
-                        result.assign(readbackMapped, readbackMapped + bytes);
-                    for (unsigned y = 0; paddingBytes && y < height; ++y) {
-                        result.insert(result.end(), readbackMapped + y * rowBytes, readbackMapped + y * rowBytes + pixelBytes);
-                        if (padding)
-                            result.insert(result.end(), padding->data() + y * paddingBytes, padding->data() + (y + 1) * paddingBytes);
-                        else
-                            result.resize(result.size() + paddingBytes);
-                    }
-                    return result;
                 }
 
                 std::shared_ptr<Context> contextOwner;
@@ -4731,6 +4897,13 @@ void main() {
                 std::map<std::array<std::uint32_t, 10>, VkSampler> samplers;
                 std::map<std::pair<VkFormat, VkFormat>, VkRenderPass> passes;
                 std::mutex passMutex;
+                // Scan-out encoder (readScanOut): compute pipeline with the encoding table built in.
+                VkDescriptorSetLayout scanEncoderSetLayout{};
+                VkPipelineLayout scanEncoderLayout{};
+                VkPipeline scanEncoderPipeline{};
+                VkDescriptorPool scanEncoderPool{};
+                VkDescriptorSet scanEncoderSet{};
+                std::array<std::uint8_t, 256> scanEncoderTable{};
                 std::map<std::tuple<VkRenderPass, VkImageView, VkImageView, unsigned, unsigned>, FramebufferEntry> framebuffers;
                 std::size_t framebufferPurgeAt{1024};
                 std::map<std::array<std::uint64_t, 10>, std::vector<std::shared_ptr<ScratchTexture>>> scratchTextures;
