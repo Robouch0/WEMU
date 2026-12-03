@@ -600,6 +600,9 @@ namespace Core::Gfx {
             unsigned m_pixelPositionRegister{32};
             // SPI_PS_IN_CONTROL_1 front-face fields, zero when the facing GPR is not written.
             unsigned m_pixelFrontFace{};
+            // Render target of each color export: exports fill, in order, the targets enabled in
+            // CB_SHADER_MASK (one export to target 1 alone when the mask is 0xF0).
+            std::array<std::uint8_t, 8> m_pixelExportTargets{0, 1, 2, 3, 4, 5, 6, 7};
             std::array<std::uint32_t, 32> m_vertexOutputSemantics{0, 1, 2, 3};
             std::array<std::uint32_t, 32> m_pixelInputSemantics{0, 1, 2, 3};
             float m_vp[4]{0.0f, 0.0f, static_cast<float>(kWidth), static_cast<float>(kHeight)}; // x,y,w,h
@@ -643,6 +646,7 @@ namespace Core::Gfx {
                     std::array<std::uint32_t, 32> vertexSemantics{};
                     std::uint32_t vertexInputCount{4}, pixelInputCount{4};
                     unsigned pixelPositionRegister{32}, pixelFrontFace{};
+                    std::array<std::uint8_t, 8> pixelExportTargets{0, 1, 2, 3, 4, 5, 6, 7};
                     std::array<std::uint32_t, 32> vertexOutputSemantics{}, pixelInputSemantics{};
                     std::array<float, 4> viewport{};
                     float viewportNear{}, viewportFar{};

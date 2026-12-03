@@ -3395,9 +3395,20 @@ namespace Core::Gfx {
         // its other exports or instructions require reference execution.
         const auto pixelDeclaration = psProgram().empty() ? nullptr : declaration(m_psShader);
         const auto colorExports = pixelDeclaration && pixelDeclaration->valid ? pixelDeclaration->colorExportMask : 0u;
+        // Exports are numbered by the shader; targets by the color buffer slots they land in.
+        unsigned exportedTargets{};
+        for (unsigned index = 0; index < 8; ++index)
+            if (colorExports >> index & 1)
+                exportedTargets |= 1u << m_pixelExportTargets[index];
+        const auto exportForTarget = [&](unsigned target) {
+            for (unsigned index = 0; index < 8; ++index)
+                if (colorExports >> index & 1 && m_pixelExportTargets[index] == target)
+                    return index;
+            return target;
+        };
         unsigned writableColors{};
         for (unsigned slot = 0; slot < m_colorBuffers.size(); ++slot)
-            if ((colorExports & (1u << slot)) && m_colorWriteEnable && m_channelMask[slot] && m_colorBuffers[slot].imagePtr)
+            if ((exportedTargets & (1u << slot)) && m_colorWriteEnable && m_channelMask[slot] && m_colorBuffers[slot].imagePtr)
                 writableColors |= 1u << slot;
         // Independent color attachments can use separate native passes while the
         // backend exposes one attachment. A read-only depth test gives every pass the
@@ -3417,7 +3428,7 @@ namespace Core::Gfx {
             std::vector<const Surface *> sampled;
             for (unsigned slot = 0; slot < 8 && independent; ++slot)
                 if (writableColors & (1u << slot)) {
-                    const auto shader = fragmentShader({}, true, slot);
+                    const auto shader = fragmentShader({}, true, exportForTarget(slot));
                     independent = bool(*shader);
                     for (const auto &binding: shader->textures)
                         if (binding.resource < m_pixelTextures.size())
@@ -3460,13 +3471,14 @@ namespace Core::Gfx {
         }
         if (selectedColor < 0 && writableColors != 1 && std::has_single_bit(writableColors) && !m_multiWriteEnable)
             selectedColor = int(std::countr_zero(writableColors));
-        const auto colorExport = selectedColor < 0 ? 0u : unsigned(selectedColor);
+        const auto colorSlot = selectedColor < 0 ? 0u : unsigned(selectedColor);
+        const auto colorExport = exportForTarget(colorSlot);
         const auto alphaTest = alphaTestState();
         const unsigned alphaFunction = alphaTest.first;
         const float alphaReference = alphaTest.second;
         if (selectedColor >= 0) {
-            m_color = m_colorBuffers[colorExport];
-            m_colorTarget = colorExport;
+            m_color = m_colorBuffers[colorSlot];
+            m_colorTarget = colorSlot;
             writableColors = 1; // The selected guest attachment maps to native location zero.
         }
         // Zero writable colors can use the same analysis to prove a depth-only
@@ -6609,6 +6621,7 @@ namespace Core::Gfx {
         state.pixelInputCount = m_pixelInputCount;
         state.pixelPositionRegister = m_pixelPositionRegister;
         state.pixelFrontFace = m_pixelFrontFace;
+        state.pixelExportTargets = m_pixelExportTargets;
         state.vertexOutputSemantics = m_vertexOutputSemantics;
         state.pixelInputSemantics = m_pixelInputSemantics;
         std::copy(std::begin(m_vp), std::end(m_vp), state.viewport.begin());
@@ -6665,6 +6678,7 @@ namespace Core::Gfx {
         m_pixelInputCount = state.pixelInputCount;
         m_pixelPositionRegister = state.pixelPositionRegister;
         m_pixelFrontFace = state.pixelFrontFace;
+        m_pixelExportTargets = state.pixelExportTargets;
         m_vertexOutputSemantics = state.vertexOutputSemantics;
         m_pixelInputSemantics = state.pixelInputSemantics;
         std::copy(state.viewport.begin(), state.viewport.end(), std::begin(m_vp));
@@ -7328,6 +7342,14 @@ namespace Core::Gfx {
                     if (!inputCount)
                         for (unsigned i = 0; i < 4; ++i)
                             m_pixelInputSemantics[i] = i;
+                    // CB_SHADER_MASK: export i goes to the i-th target with a non-zero nibble.
+                    const auto shaderMask = m_mem->read<std::uint32_t>(sh + 0x94);
+                    for (unsigned target = 0; target < 8; ++target)
+                        m_pixelExportTargets[target] = std::uint8_t(target);
+                    if (shaderMask)
+                        for (unsigned target = 0, next = 0; target < 8; ++target)
+                            if (shaderMask >> (target * 4) & 15)
+                                m_pixelExportTargets[next++] = std::uint8_t(target);
                     for (unsigned i = 0; i < inputCount; ++i)
                         m_pixelInputSemantics[i] = m_mem->read<std::uint32_t>(sh + 0x14 + i * 4) & 0xFF;
                     auto it = m_psCache.find(sh);

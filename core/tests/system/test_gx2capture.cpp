@@ -2889,6 +2889,87 @@ TEST_F(Gx2CaptureTest, AlphaTestedDepthOnlyPassesWriteDepthOnlyWhereTheTestPasse
     }
 }
 
+TEST_F(Gx2CaptureTest, ColorExportsFillTheTargetsEnabledInTheShaderMask)
+{
+    // Latte hands the i-th color export to the i-th render target with a non-zero CB_SHADER_MASK
+    // nibble. MK8's G-buffer shaders export one color with the mask 0xF0: it is the normal written
+    // to target 1, while target 0 stays bound with its channels masked.
+    using namespace Core::Gfx;
+    constexpr unsigned firstHeader = 0x28009000, secondHeader = 0x2800A000, firstImage = 0x28040000, secondImage = 0x28050000;
+    constexpr unsigned vsHeader = 0x28001000, psHeader = 0x28002000, vertices = 0x28010000;
+    const std::vector<std::uint32_t> vs{60u | (1u << 13) | (1u << 15), (0x27u << 23) | 0x688u, (2u << 13) | (2u << 15),
+                                        (0x28u << 23) | (1u << 21) | 0x688u};
+    const std::vector<std::uint32_t> ps{0, (0x28u << 23) | (1u << 21) | 0x688u}; // exports the interpolated color
+    const auto shader = [&](unsigned header, unsigned offset, unsigned ptr, const auto &words) {
+        for (unsigned off = 0; off < 0x200; off += 4)
+            cpu->m_memory.write<std::uint32_t>(header + off, 0);
+        cpu->m_memory.write<std::uint32_t>(header + offset, words.size() * 4);
+        cpu->m_memory.write<std::uint32_t>(header + offset + 4, ptr);
+        for (unsigned i = 0; i < words.size(); ++i)
+            cpu->m_memory.write<std::uint32_t>(ptr + i * 4, std::byteswap(words[i]));
+    };
+    const auto record = [&](const char *name, std::initializer_list<unsigned> args) {
+        unsigned r = 3;
+        for (auto arg: args)
+            cpu->m_gpr[r++] = arg;
+        call(name);
+    };
+    const float positions[6][2] = {{-1, 1}, {1, 1}, {-1, -1}, {1, 1}, {1, -1}, {-1, -1}};
+    for (unsigned v = 0; v < 6; ++v) {
+        const std::array<float, 8> data{positions[v][0], positions[v][1], 0, 1, 0, 1, 0, 1};
+        for (unsigned c = 0; c < 8; ++c)
+            cpu->m_memory.write<std::uint32_t>(vertices + v * 32 + c * 4, std::bit_cast<std::uint32_t>(data[c]));
+    }
+    for (const unsigned shaderMask: {0xF0u, 0x0Fu}) {
+        SCOPED_TRACE(shaderMask);
+        gx2Stream().clear();
+        shader(vsHeader, 0xD0, 0x28007000, vs);
+        shader(psHeader, 0xA4, 0x28008000, ps);
+        cpu->m_memory.write<std::uint32_t>(psHeader + 0x10, 1);
+        cpu->m_memory.write<std::uint32_t>(psHeader + 0x94, shaderMask); // CB_SHADER_MASK
+        surface(firstHeader, firstImage, 256, 8, 8, 8, 1);
+        surface(secondHeader, secondImage, 256, 8, 8, 8, 1);
+        for (auto &f: cpu->m_fpr)
+            f = 0;
+        cpu->m_fpr[4] = 1;
+        record("GX2ClearColor", {firstHeader});
+        record("GX2ClearColor", {secondHeader});
+        record("GX2SetColorBuffer", {firstHeader, 0});
+        record("GX2SetColorBuffer", {secondHeader, 1});
+        cpu->m_fpr[1] = cpu->m_fpr[2] = cpu->m_fpr[5] = 0;
+        cpu->m_fpr[3] = cpu->m_fpr[4] = 8;
+        cpu->m_fpr[6] = 1;
+        record("GX2SetViewport", {});
+        record("GX2SetScissor", {0, 0, 8, 8});
+        Gx2Command fetch{Gx2Cmd::SetFetchShader};
+        fetch.payload = {0, 0, 0, 0x813, 0, 0, 0x00010203, 3, 1, 0, 16, 0x813, 0, 0, 0x00010203, 3};
+        gx2Stream().push(fetch);
+        record("GX2SetVertexShader", {vsHeader});
+        record("GX2SetPixelShader", {psHeader});
+        record("GX2SetDepthOnlyControl", {0, 0, 7});
+        record("GX2SetColorControl", {0xCC, 0, 0, 1});
+        // Target 0 is masked: only the shader mask decides whether the export reaches target 1.
+        record("GX2SetTargetChannelMasks", {0, 0xF, 0, 0, 0, 0, 0, 0});
+        record("GX2SetAttribBuffer", {0, 6 * 32, 32, vertices});
+        record("GX2DrawEx", {4, 6, 0, 1});
+        record("GX2CopyColorBufferToScanBuffer", {secondHeader, 1});
+        gx2Stream().push(Gx2Command{Gx2Cmd::SwapScanBuffers});
+        Gx2Replayer reference, native;
+        std::shared_ptr<VulkanRasterBackend> backend;
+        if (std::getenv("WEMU_TEST_VULKAN") && SpirvCompiler::available()) {
+            backend = std::make_shared<VulkanRasterBackend>(true, true);
+            native.setRasterBackend(backend);
+        }
+        reference.replay(gx2Stream(), &cpu->m_memory);
+        native.replay(gx2Stream(), &cpu->m_memory);
+        const auto center = scanOffset(4, 4, 8, 8);
+        ASSERT_GT(reference.framebuffer().size(), center + 3);
+        // Green in target 1 only when the mask routes the single export there.
+        EXPECT_EQ(reference.framebuffer()[center + 1], shaderMask == 0xF0 ? 255u : 0u);
+        EXPECT_EQ(native.framebuffer(), reference.framebuffer());
+    }
+}
+
 TEST_F(Gx2CaptureTest, DepthClearDescriptorsAndControlRegistersAreCapturedAtCallTime)
 {
     using namespace Core::Gfx;
