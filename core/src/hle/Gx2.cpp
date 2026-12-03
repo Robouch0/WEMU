@@ -682,12 +682,8 @@ namespace {
             const char *e = std::getenv("WEMU_ASYNC_REPLAY");
             return !e || e[0] != '0';
         }();
-        if (asyncReplay) {
-            if (!frameHost.worker)
-                frameHost.worker = std::make_unique<ReplayWorker>();
-            Core::Profile::Scope waiting(Core::Profile::Stage::GpuWait);
-            frameHost.worker->wait();
-        }
+        // The snapshots below only read guest memory and write this frame's stream, so they are
+        // taken while the replay thread is still busy with the previous frame.
         static const bool snapshotBuffers = [] {
             const auto *setting = std::getenv("WEMU_FRAME_BUFFER_SNAPSHOTS");
             return !setting || setting[0] != '0';
@@ -752,6 +748,12 @@ namespace {
                     Utils::Log::debug("[GX2PROBE] Cannot inspect guest memory: {}", e.what());
                 }
             }
+        if (asyncReplay) {
+            if (!frameHost.worker)
+                frameHost.worker = std::make_unique<ReplayWorker>();
+            Core::Profile::Scope waiting(Core::Profile::Stage::GpuWait);
+            frameHost.worker->wait();
+        }
         auto &host = hostReplayState();
         if (!host.replayer)
             host.replayer = std::make_unique<Core::Gfx::Gx2Replayer>();
