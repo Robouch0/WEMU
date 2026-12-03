@@ -33,6 +33,31 @@ def send(connection, body):
     connection.sendall(struct.pack("<I", len(body)) + body)
 
 
+class SharedFrames:
+    """macOS SharedFrame messages: pixels in a POSIX shared memory slot (see SharedFrameBuffer.hpp)."""
+
+    def __init__(self):
+        self.name, self.slot_bytes, self.map = None, 0, None
+
+    def pixels(self, name, slot_bytes, slot, count):
+        import mmap
+        import _posixshmem
+        if not name.startswith("/wemu-") or slot not in (0, 1) or count > slot_bytes:
+            raise ValueError("invalid shared framebuffer")
+        if (name, slot_bytes) != (self.name, self.slot_bytes):
+            if self.map:
+                self.map.close()
+            fd = _posixshmem.shm_open(name, os.O_RDONLY, mode=0)
+            try:
+                _posixshmem.shm_unlink(name)
+                self.map = mmap.mmap(fd, slot_bytes * 2, prot=mmap.PROT_READ)
+            finally:
+                os.close(fd)
+            self.name, self.slot_bytes = name, slot_bytes
+        # Copied before the frame is acknowledged: the core then reuses the slot.
+        return self.map[slot * slot_bytes:slot * slot_bytes + count]
+
+
 def save_frame(path, width, height, rgba):
     rgb = bytearray(width * height * 3)
     for channel in range(3):
@@ -148,6 +173,7 @@ def main():
         process = subprocess.Popen([str(core), "--gui-session", str(rpx), "--window-channel", channel],
                                    cwd=root, env=environment, stdout=log, stderr=subprocess.STDOUT)
         connection = None
+        shared = SharedFrames()
         try:
             connection, _ = server.accept()
             while len(rows) < args.frames:
@@ -162,14 +188,25 @@ def main():
                 body = read_exact(connection, size)
                 kind, = struct.unpack_from("<I", body)
                 if kind == 1:
-                    if body != struct.pack("<II", 1, 6):
+                    if body != struct.pack("<II", 1, 7):
                         raise ValueError("unsupported desktop protocol version")
                     if args.drc:
                         send(connection, struct.pack("<III", 4, 5, 1))
-                elif kind == 2:
+                elif kind in (2, 9):
                     _, sequence, width, height, fps, movie_fps, presents, movies, swap_interval = struct.unpack_from("<IQIIddQQI", body)
-                    if not 0 < width <= 4096 or not 0 < height <= 4096 or size != 56 + width * height * 4:
+                    if not 0 < width <= 4096 or not 0 < height <= 4096:
                         raise ValueError("invalid framebuffer dimensions")
+                    if kind == 2:
+                        if size != 56 + width * height * 4:
+                            raise ValueError("invalid framebuffer dimensions")
+                        pixels = body[56:]
+                    else:
+                        name_bytes, = struct.unpack_from("<I", body, 56)
+                        name = bytes(body[60:60 + name_bytes]).decode()
+                        slot_bytes, slot = struct.unpack_from("<QI", body, 60 + name_bytes)
+                        if size != 72 + name_bytes:
+                            raise ValueError("invalid shared framebuffer message")
+                        pixels = shared.pixels(name, slot_bytes, slot, width * height * 4)
                     elapsed = time.monotonic() - started
                     buttons = args.press_buttons if any(first <= sequence < first + args.hold_frames for first in args.press_at) else 0
                     controls = {}
@@ -216,7 +253,7 @@ def main():
                     if controls.get("stop", False):
                         break
                     if args.capture_every and sequence >= args.capture_from and sequence % args.capture_every == 0:
-                        save_frame(output / f"frame_{sequence:05}.ppm", width, height, body[56:])
+                        save_frame(output / f"frame_{sequence:05}.ppm", width, height, pixels)
                     if sequence % 50 == 0:
                         print(f"frame={sequence} elapsed={elapsed:.2f}s presents={presents} movies={movies}", flush=True)
         except TimeoutError:

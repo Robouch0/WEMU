@@ -263,6 +263,9 @@ void EmulatorLauncher::clearChannel()
         m_socket = nullptr;
     }
     m_incoming.clear();
+#ifdef __APPLE__
+    m_sharedFrames.reset();
+#endif
     m_connected = m_hasFrame = m_paused = m_pausePending = false;
     m_presentFps = m_movieFps = -1;
     m_awaitingFrame = m_lastFrame = 0;
@@ -354,16 +357,38 @@ void EmulatorLauncher::readChannel()
                 m_sentPlayers = {};
                 sendPlayers();
                 emit sessionChanged();
-            } else if (type == quint32(WemuSession::Type::Frame) && m_connected) {
+            } else if ((type == quint32(WemuSession::Type::Frame) || type == quint32(WemuSession::Type::SharedFrame)) && m_connected) {
                 quint64 sequence{}, presents{}, movies{};
                 quint32 width{}, height{}, swapInterval{};
                 double presentFps{}, movieFps{};
                 stream >> sequence >> width >> height >> presentFps >> movieFps >> presents >> movies >> swapInterval;
-                const auto offset = stream.device()->pos();
                 if (stream.status() != QDataStream::Ok || m_frames.size() + unsigned(m_awaitingFrame != 0) >= 2 || sequence != m_lastFrame + 1 ||
-                    !width || !height || width > 4096 || height > 4096 || std::uint64_t(width) * height * 4 != std::uint64_t(body.size() - offset))
+                    !width || !height || width > 4096 || height > 4096)
                     throw std::runtime_error("Invalid game framebuffer");
-                const auto image = WemuSession::frameImage(std::move(body), offset, width, height);
+                const auto frameBytes = std::uint64_t(width) * height * 4;
+                QImage image;
+                if (type == quint32(WemuSession::Type::Frame)) {
+                    const auto offset = stream.device()->pos();
+                    if (frameBytes != std::uint64_t(body.size() - offset))
+                        throw std::runtime_error("Invalid game framebuffer");
+                    image = WemuSession::frameImage(std::move(body), offset, width, height);
+                } else {
+#ifdef __APPLE__
+                    // Copied out now: the core rewrites this slot once the frame is acknowledged.
+                    QByteArray name;
+                    quint64 slotBytes{};
+                    quint32 slot{};
+                    stream >> name >> slotBytes >> slot;
+                    const auto *pixels = stream.status() == QDataStream::Ok && stream.atEnd() && frameBytes <= slotBytes
+                                                 ? m_sharedFrames.slot(name.toStdString(), std::size_t(slotBytes), slot)
+                                                 : nullptr;
+                    if (!pixels)
+                        throw std::runtime_error("Invalid shared game framebuffer");
+                    image = WemuSession::frameImage(QByteArray(reinterpret_cast<const char *>(pixels), qsizetype(frameBytes)), 0, width, height);
+#else
+                    throw std::runtime_error("Unexpected game display message");
+#endif
+                }
                 if (qEnvironmentVariableIntValue("QT_WEMU_INPUT_TRACE") == 1 &&
                     (!m_hasFrame || sequence % 300 == 0 || (movieFps < 0 && m_movieFps >= 0)))
                     qInfo("[SESSION_FRAME] presents=%llu movies=%llu present_fps=%.2f movie_fps=%.2f",

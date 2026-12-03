@@ -8,6 +8,7 @@
 #include <QTimer>
 #include <deque>
 
+#include "frontend/SharedFrameBuffer.hpp"
 #include "gfx/HostPresenter.hpp"
 
 class EmulatorLauncher : public QObject {
@@ -108,6 +109,9 @@ class EmulatorLauncher : public QObject {
         QLocalServer m_server;
         QLocalSocket *m_socket{};
         QByteArray m_incoming;
+#ifdef __APPLE__
+        WemuSession::SharedFrameReader m_sharedFrames; // TV frames from the core, see SharedFrameBuffer.hpp
+#endif
         bool m_connected{}, m_hasFrame{}, m_paused{}, m_pausePending{}, m_showFps{};
         double m_presentFps{-1}, m_movieFps{-1};
         quint64 m_awaitingFrame{}, m_lastFrame{};

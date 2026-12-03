@@ -5,6 +5,7 @@
 #include <array>
 #include <deque>
 
+#include "frontend/SharedFrameBuffer.hpp"
 #include "gfx/HostPresenter.hpp"
 
 namespace Core::Frontend {
@@ -35,5 +36,8 @@ namespace Core::Frontend {
             std::array<std::deque<Gfx::ControllerState>, Gfx::maxControllers> m_controllerSamples;
             quint64 m_sequence{}, m_acknowledged{};
             bool m_stopping{};
+#ifdef __APPLE__
+            WemuSession::SharedFrameWriter m_sharedFrames; // TV frames, see SharedFrameBuffer.hpp
+#endif
     };
 } // namespace Core::Frontend

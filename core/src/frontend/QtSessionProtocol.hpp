@@ -11,12 +11,15 @@
 #include "gfx/HostPresenter.hpp"
 
 namespace WemuSession {
-    constexpr quint32 version = 6;
+    constexpr quint32 version = 7;
     constexpr quint32 maximumMessage = 4096u * 4096u * 4u + 128u;
     // Frame/DrcFrame: core -> window. Gamepad: window -> core, the analog GamePad state
     // (sticks, touch, motion) of a remote GamePad; its buttons use Command/Buttons.
     // Controllers: window -> core, every extra controller (local multiplayer), see writeControllers.
-    enum class Type : quint32 { Hello = 1, Frame, PauseState, Command, FrameAck, DrcFrame, Gamepad, Controllers };
+    // SharedFrame: core -> window (macOS), a Frame whose pixels are in a shared memory slot: the
+    // Frame fields, then the object's name (QByteArray), slot size (quint64) and slot (quint32).
+    // See SharedFrameBuffer.hpp.
+    enum class Type : quint32 { Hello = 1, Frame, PauseState, Command, FrameAck, DrcFrame, Gamepad, Controllers, SharedFrame };
     constexpr quint32 drcWidth = 854, drcHeight = 480;
     inline void configure(QDataStream &stream)
     {

@@ -152,3 +152,36 @@ TEST(SessionProtocolTest, ControllersRoundTripAndDisconnectedChannelsCarryNoInpu
     EXPECT_EQ(read[3].buttons, 0u);
     EXPECT_FLOAT_EQ(read[3].leftStick[0], 0.0f);
 }
+
+#ifdef __APPLE__
+    #include "frontend/SharedFrameBuffer.hpp"
+
+TEST(SessionProtocolTest, SharedFrameSlotsCarryPixelsToTheWindow)
+{
+    WemuSession::SharedFrameWriter writer;
+    ASSERT_TRUE(writer.reserve(1280 * 720 * 4));
+    ASSERT_GE(writer.slotBytes(), std::size_t{1280 * 720 * 4});
+    for (std::uint64_t sequence = 1; sequence <= 2; ++sequence)
+        for (std::size_t i = 0; i < 1280 * 720 * 4; i += 4099)
+            writer.slot(sequence)[i] = std::uint8_t(i * sequence);
+    WemuSession::SharedFrameReader reader;
+    for (std::uint64_t sequence = 1; sequence <= 2; ++sequence) {
+        const auto *pixels = reader.slot(writer.name(), writer.slotBytes(), std::uint32_t(sequence % WemuSession::sharedFrameSlots));
+        ASSERT_NE(pixels, nullptr);
+        for (std::size_t i = 0; i < 1280 * 720 * 4; i += 4099)
+            EXPECT_EQ(pixels[i], std::uint8_t(i * sequence));
+    }
+    // The window unlinked the name once mapped; the core's later writes stay visible to it.
+    writer.slot(3)[0] = 0x5A;
+    EXPECT_EQ(reader.slot(writer.name(), writer.slotBytes(), 1)[0], 0x5A);
+    // Foreign names, bad slots and oversized announcements are refused.
+    EXPECT_EQ(reader.slot("/other-name", writer.slotBytes(), 0), nullptr);
+    EXPECT_EQ(reader.slot(writer.name(), writer.slotBytes(), 2), nullptr);
+    EXPECT_EQ(reader.slot(writer.name(), WemuSession::sharedFrameMaxSlotBytes + 1, 0), nullptr);
+    // A larger frame moves to a new object.
+    const auto first = writer.name();
+    ASSERT_TRUE(writer.reserve(writer.slotBytes() + 1));
+    EXPECT_NE(writer.name(), first);
+    EXPECT_FALSE(writer.reserve(WemuSession::sharedFrameMaxSlotBytes + 1));
+}
+#endif

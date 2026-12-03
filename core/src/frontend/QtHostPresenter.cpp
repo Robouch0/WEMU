@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <cstring>
 #include <utility>
 
 #include "frontend/QtSessionProtocol.hpp"
@@ -145,10 +146,26 @@ namespace Core::Frontend {
         QByteArray body;
         QDataStream stream(&body, QIODevice::WriteOnly);
         WemuSession::configure(stream);
-        stream << quint32(WemuSession::Type::Frame) << ++m_sequence << quint32(width) << quint32(height) << statistics.presentFps
-               << statistics.movieFps << quint64(statistics.presents) << quint64(statistics.movies) << quint32(statistics.swapInterval);
-        if (!send(body, rgba))
-            return false;
+#ifdef __APPLE__
+        // The pixels go to a shared memory slot; the window's acknowledgements (below) keep the
+        // slot of an unacknowledged frame from being rewritten.
+        if (m_sharedFrames.reserve(rgba.size())) {
+            const auto sequence = ++m_sequence;
+            std::memcpy(m_sharedFrames.slot(sequence), rgba.data(), rgba.size());
+            stream << quint32(WemuSession::Type::SharedFrame) << sequence << quint32(width) << quint32(height) << statistics.presentFps
+                   << statistics.movieFps << quint64(statistics.presents) << quint64(statistics.movies) << quint32(statistics.swapInterval)
+                   << QByteArray::fromStdString(m_sharedFrames.name()) << quint64(m_sharedFrames.slotBytes())
+                   << quint32(sequence % WemuSession::sharedFrameSlots);
+            if (!send(body))
+                return false;
+        } else
+#endif
+        {
+            stream << quint32(WemuSession::Type::Frame) << ++m_sequence << quint32(width) << quint32(height) << statistics.presentFps
+                   << statistics.movieFps << quint64(statistics.presents) << quint64(statistics.movies) << quint32(statistics.swapInterval);
+            if (!send(body, rgba))
+                return false;
+        }
         // Two-frame pipeline, like the standalone presentation slots. Every visible frame is acknowledged in order.
         while (connected() && m_sequence - m_acknowledged >= 2)
             receive(std::chrono::milliseconds(50));
