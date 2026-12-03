@@ -977,15 +977,17 @@ namespace Core::Gfx {
             return {};
         const auto fmt = original.format & 0x3F;
         const bool compressed = fmt >= 0x31 && fmt <= 0x35;
-        if (!compressed && fmt != 1 && fmt != 5 && fmt != 7 && fmt != 8 && fmt != 0xE && fmt != 0xF && fmt != 0x11 && fmt != 0x16 && fmt != 0x1A &&
-            fmt != 0x22 && original.format != 0x820 && original.format != 0x823)
+        // Formats whose element size is known here (4 bytes unless listed below), e.g. 0x06 16_FLOAT,
+        // 0x0D 32 and 0x19 2_10_10_10.
+        if (!compressed && fmt != 1 && fmt != 5 && fmt != 6 && fmt != 7 && fmt != 8 && fmt != 0xD && fmt != 0xE && fmt != 0xF && fmt != 0x11 &&
+            fmt != 0x16 && fmt != 0x19 && fmt != 0x1A && fmt != 0x22 && original.format != 0x820 && original.format != 0x823)
             return {};
-        const unsigned bytes = compressed                                ? (fmt == 0x31 || fmt == 0x34 ? 8 : 16)
-                               : original.format == 0x823 || fmt == 0x22 ? 16
-                               : original.format == 0x820                ? 8
-                               : fmt == 1                                ? 1
-                               : fmt == 5 || fmt == 7 || fmt == 8        ? 2
-                                                                         : 4;
+        const unsigned bytes = compressed                                     ? (fmt == 0x31 || fmt == 0x34 ? 8 : 16)
+                               : original.format == 0x823 || fmt == 0x22      ? 16
+                               : original.format == 0x820                     ? 8
+                               : fmt == 1                                     ? 1
+                               : fmt == 5 || fmt == 6 || fmt == 7 || fmt == 8 ? 2
+                                                                              : 4;
         const unsigned width = compressed ? (original.width + 3) / 4 : original.width;
         unsigned height = compressed ? (original.height + 3) / 4 : original.height;
         unsigned pitchAlign = 1, heightAlign = 1;
