@@ -100,6 +100,57 @@ TEST_F(Gx2CaptureTest, RenderedImageSurvivesCompatibleFormatViews)
     }
 }
 
+TEST_F(Gx2CaptureTest, SrgbScanBuffersEncodeTheCopiedColorBuffer)
+{
+    // GX2SetTVBuffer with an SRGB format makes CopyColorBufferToScanBuffer encode the linear colour
+    // buffer (MK8 does this): the display receives sRGB bytes.
+    using namespace Core::Gfx;
+    constexpr unsigned color = 0x28001000, image = 0x28010000;
+    for (const unsigned scanFormat: {0x1Au, 0x41Au}) {
+        SCOPED_TRACE(scanFormat);
+        gx2Stream().clear();
+        cpu->m_gpr[3] = 0x30000000;
+        cpu->m_gpr[4] = 0x708000;
+        cpu->m_gpr[5] = 3;
+        cpu->m_gpr[6] = scanFormat;
+        cpu->m_gpr[7] = 2;
+        call("GX2SetTVBuffer");
+        ASSERT_EQ(gx2Stream().commands().back().type, Gx2Cmd::SetScanBuffer);
+        EXPECT_EQ(gx2Stream().commands().back().gpr[0], 1u);
+        EXPECT_EQ(gx2Stream().commands().back().gpr[1], scanFormat);
+        surface(color, image, 256, 8, 8, 8, 1);
+        cpu->m_gpr[3] = color;
+        cpu->m_fpr[1] = .5;
+        cpu->m_fpr[2] = 0;
+        cpu->m_fpr[3] = 1;
+        cpu->m_fpr[4] = 1;
+        call("GX2ClearColor");
+        cpu->m_gpr[3] = color;
+        cpu->m_gpr[4] = 1;
+        call("GX2CopyColorBufferToScanBuffer");
+        gx2Stream().push(Gx2Command{Gx2Cmd::SwapScanBuffers});
+        Gx2Replayer reference;
+        reference.replay(gx2Stream(), &cpu->m_memory);
+        const auto &pixels = reference.framebuffer();
+        ASSERT_GE(pixels.size(), 4u);
+        // Linear .5 (byte 128) encodes to 188; black and white are fixed points.
+        EXPECT_EQ((std::array{pixels[0], pixels[1], pixels[2]}),
+                  (scanFormat == 0x41A ? std::array<std::uint8_t, 3>{188, 0, 255} : std::array<std::uint8_t, 3>{128, 0, 255}));
+        if (std::getenv("WEMU_TEST_VULKAN") && SpirvCompiler::available()) {
+            Gx2Replayer native;
+            native.setRasterBackend(std::make_shared<VulkanRasterBackend>(true, true));
+            native.replay(gx2Stream(), &cpu->m_memory);
+            EXPECT_EQ(native.framebuffer(), pixels);
+        }
+    }
+    // The GamePad buffer is recorded for its own scan target.
+    gx2Stream().clear();
+    cpu->m_gpr[6] = 0x41A;
+    call("GX2SetDRCBuffer");
+    ASSERT_EQ(gx2Stream().commands().back().type, Gx2Cmd::SetScanBuffer);
+    EXPECT_EQ(gx2Stream().commands().back().gpr[0], 4u);
+}
+
 TEST_F(Gx2CaptureTest, HiZSizeCoversDepthTilesAndScalesWithSurfaceSize)
 {
     constexpr unsigned header = 0x28001000, sizeOut = 0x28002000, alignOut = 0x28002004;

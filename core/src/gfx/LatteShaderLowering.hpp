@@ -13,11 +13,17 @@
 
 namespace Core::Gfx::Latte {
 
-    enum class TextureType { TwoD, TwoDArray, ThreeD, Cube };
+    // The *Srgb variants are resources with a GX2 SRGB surface format: sampling decodes their RGB
+    // to linear, as Latte does. Bindings keep the base type and record the decode in `srgb`.
+    enum class TextureType { TwoD, TwoDArray, ThreeD, Cube, TwoDSrgb, TwoDArraySrgb, ThreeDSrgb, CubeSrgb };
+    constexpr bool isSrgb(TextureType type) { return type >= TextureType::TwoDSrgb; }
+    constexpr TextureType baseType(TextureType type) { return isSrgb(type) ? TextureType(int(type) - int(TextureType::TwoDSrgb)) : type; }
+    constexpr TextureType srgbType(TextureType type) { return isSrgb(type) ? type : TextureType(int(type) + int(TextureType::TwoDSrgb)); }
 
     struct TextureBinding {
             unsigned resource, sampler, binding;
             TextureType type{TextureType::TwoD};
+            bool srgb{};
             bool implicitLod{};
             bool explicitLod{};
             bool derivativeLod{}; // SAMPLE coordinates proven available across the whole quad.

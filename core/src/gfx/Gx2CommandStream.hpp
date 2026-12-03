@@ -69,6 +69,8 @@ namespace Core::Gfx {
         SetAlphaTest,
         // Alpha to coverage: gpr[0] enable.
         SetAlphaToMask,
+        // GX2SetTVBuffer / GX2SetDRCBuffer: gpr[0] scan target (1 TV, 4 DRC), gpr[1] surface format.
+        SetScanBuffer,
 
     };
 

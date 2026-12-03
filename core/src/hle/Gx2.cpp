@@ -981,7 +981,8 @@ namespace {
                                                         "SetStreamOutContext",
                                                         "SaveStreamOutContext",
                                                         "SetAlphaTest",
-                                                        "SetAlphaToMask"};
+                                                        "SetAlphaToMask",
+                                                        "SetScanBuffer"};
             std::size_t idx = 0;
             for (const auto &c: Core::Gfx::gx2Stream().commands()) {
                 const auto ti = static_cast<std::size_t>(c.type);
@@ -1607,6 +1608,16 @@ namespace {
         pushCmd(cpu, cmd);
         cpu.m_gpr[3] = 0;
     }
+    // GX2SetTVBuffer/GX2SetDRCBuffer(buffer, size, mode, format, buffering): the scan-out format
+    // decides how CopyColorBufferToScanBuffer converts the colour buffer (sRGB encodes it).
+    void captureScanBuffer(Core::Interpreter &cpu, std::uint32_t target)
+    {
+        Core::Gfx::Gx2Command cmd{Core::Gfx::Gx2Cmd::SetScanBuffer};
+        cmd.gpr[0] = target;
+        cmd.gpr[1] = cpu.m_gpr[6];
+        cmd.callerLr = cpu.m_lr + Core::Memory::MemoryMap::ApplicationCode;
+        pushCmd(cpu, cmd);
+    }
     // DB_ALPHA_TO_MASK: bit 0 enables alpha to coverage.
     void captureAlphaToMask(Core::Interpreter &cpu, bool enabled)
     {
@@ -1699,7 +1710,6 @@ namespace {
             "GX2SetDefaultState",
             "GX2SetDepthOnlyControl",
             "GX2SetDepthStencilControlReg",
-            "GX2SetDRCBuffer",
             "GX2SetDRCEnable",
             "GX2SetDRCGamma",
             "GX2SetDRCScale",
@@ -1726,7 +1736,6 @@ namespace {
             "GX2SetStencilMaskReg",
             "GX2SetTargetChannelMasksReg",
             "GX2SetTessellation",
-            "GX2SetTVBuffer",
             "GX2SetTVEnable",
             "GX2SetTVGamma",
             "GX2SetTVScale",
@@ -2176,6 +2185,8 @@ void RegisterGx2Functions()
         captureAlphaTest(cpu, cpu.m_memory.read<unsigned>(cpu.m_gpr[3]), std::bit_cast<float>(cpu.m_memory.read<unsigned>(cpu.m_gpr[3] + 4)));
     });
     Core::syscallHandler.registerSyscall("GX2SetAlphaToMask", [](Core::Interpreter &cpu) { captureAlphaToMask(cpu, cpu.m_gpr[3] != 0); });
+    Core::syscallHandler.registerSyscall("GX2SetTVBuffer", [](Core::Interpreter &cpu) { captureScanBuffer(cpu, 1); });
+    Core::syscallHandler.registerSyscall("GX2SetDRCBuffer", [](Core::Interpreter &cpu) { captureScanBuffer(cpu, 4); });
     Core::syscallHandler.registerSyscall("GX2InitAlphaToMaskReg", [](Core::Interpreter &cpu) {
         cpu.m_memory.write<unsigned>(cpu.m_gpr[3], unsigned(cpu.m_gpr[4] != 0) | ((cpu.m_gpr[5] & 0xFF) << 8));
         cpu.m_gpr[3] = 0;

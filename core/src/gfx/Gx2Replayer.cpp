@@ -340,6 +340,50 @@ namespace Core::Gfx {
 
         std::uint8_t byteFromUnit(const double v) { return unitByte(v); }
 
+        // GX2 surface formats keep their numeric type in bits 8-11; 4 is SRGB.
+        bool srgbFormat(std::uint32_t format) { return (format & 0xF00) == 0x400; }
+        // A copy to an SRGB scan buffer (GX2SetTVBuffer/GX2SetDRCBuffer) encodes the colour buffer, so
+        // the display receives sRGB bytes. Colour targets hold linear values here (SRGB targets are
+        // written unencoded), so it encodes whatever the source format.
+        bool scanEncodesSrgb(std::uint32_t scanFormat) { return srgbFormat(scanFormat); }
+
+        // IEC 61966-2-1 encoding of a unit value, through a table fine enough for 10-bit sources.
+        std::uint8_t srgbByteFromUnit(float v)
+        {
+            static const auto table = [] {
+                std::array<std::uint8_t, 4096> encoded{};
+                for (unsigned i = 0; i < encoded.size(); ++i) {
+                    const double linear = double(i) / double(encoded.size() - 1);
+                    encoded[i] = unitByte(linear <= 0.0031308 ? linear * 12.92 : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055);
+                }
+                return encoded;
+            }();
+            return table[std::size_t(std::lround(std::clamp(std::isnan(v) ? 0.f : v, 0.f, 1.f) * float(table.size() - 1)))];
+        }
+
+        // Sampling an SRGB-format texture returns linear colour (all four values of a red gather).
+        void decodeSrgbTexel(std::array<float, 4> &rgba, bool gather)
+        {
+            for (unsigned c = 0; c < (gather ? 4u : 3u); ++c)
+                rgba[c] = rgba[c] <= 0.04045f ? rgba[c] / 12.92f : std::pow((rgba[c] + 0.055f) / 1.055f, 2.4f);
+        }
+
+        // Encodes the RGB of RGBX pixels in place.
+        void encodeSrgbPixels(std::uint8_t *pixels, std::size_t count)
+        {
+            static const auto table = [] {
+                std::array<std::uint8_t, 256> encoded{};
+                for (unsigned i = 0; i < encoded.size(); ++i)
+                    encoded[i] = srgbByteFromUnit(float(i) / 255.f);
+                return encoded;
+            }();
+            for (std::size_t i = 0; i < count; ++i, pixels += 4) {
+                pixels[0] = table[pixels[0]];
+                pixels[1] = table[pixels[1]];
+                pixels[2] = table[pixels[2]];
+            }
+        }
+
         float interpolateValue(float a, float b, float c, float w0, float w1, float w2)
         {
             // Rounded barycentric weights need not sum to exactly one. Constant
@@ -863,6 +907,13 @@ namespace Core::Gfx {
             return nullptr;
         }
         return &pending->second;
+    }
+
+    bool Gx2Replayer::decodesSrgb(const Surface &s) const
+    {
+        // Guest-authored SRGB texels decode to linear when sampled. Targets rendered here already
+        // hold linear values (encode on write and decode on read cancel out on the hardware).
+        return srgbFormat(s.format) && !m_pendingReadbacks.contains(makeSurfaceKey(s)) && !m_viewBackings.contains(makeSurfaceKey(s));
     }
 
     void Gx2Replayer::resolvePendingBackings(std::span<const Surface> within) const
@@ -4284,10 +4335,11 @@ namespace Core::Gfx {
                                         const auto offset = ((std::size_t(z) * surface.height + y) * surface.width + x) * 4;
                                         return std::array<float, 4>{values[offset], values[offset + 1], values[offset + 2], values[offset + 3]};
                                     });
-                return true;
-            }
-            rgba = sampleTexture(surface, m_pixelSamplers[sampler], coords[0], coords[1], coords[2], pixelBackings[resource], false,
-                                 pixelDepthFeedback[resource].empty() ? nullptr : &pixelDepthFeedback[resource]);
+            } else
+                rgba = sampleTexture(surface, m_pixelSamplers[sampler], coords[0], coords[1], coords[2], pixelBackings[resource], false,
+                                     pixelDepthFeedback[resource].empty() ? nullptr : &pixelDepthFeedback[resource]);
+            if (decodesSrgb(surface))
+                decodeSrgbTexel(rgba, false);
             return true;
         };
         const LatteVsInterp::KcacheFetch pixelConstants = [&](unsigned bank, unsigned index, unsigned channel) {
@@ -4304,6 +4356,8 @@ namespace Core::Gfx {
                 return false;
             rgba = sampleTexture(m_pixelTextures[resource], m_pixelSamplers[sampler], coords[0], coords[1], 0, pixelBackings[resource], true,
                                  pixelDepthFeedback[resource].empty() ? nullptr : &pixelDepthFeedback[resource]);
+            if (decodesSrgb(m_pixelTextures[resource]))
+                decodeSrgbTexel(rgba, true);
             return true;
         };
         const LatteVsInterp::TextureFetch pixelFetch = [&](const LatteVsInterp::TextureRequest &request, std::array<float, 4> &rgba) {
@@ -4326,7 +4380,11 @@ namespace Core::Gfx {
             if (surface.dimension != 3 && !request.explicitLod)
                 return pixelSample(request.resource, request.sampler, coords, rgba);
             const auto &snapshot = pixelMips[request.resource];
-            return snapshot && sampleMipSnapshot(*snapshot, m_pixelSamplers[request.sampler], coords, request.cubeIndex, request.explicitLod, rgba);
+            if (!snapshot || !sampleMipSnapshot(*snapshot, m_pixelSamplers[request.sampler], coords, request.cubeIndex, request.explicitLod, rgba))
+                return false;
+            if (decodesSrgb(surface))
+                decodeSrgbTexel(rgba, false);
+            return true;
         };
         bool pixelFallbackReported = false;
         auto shadeTexel = [&](float u, float v, const std::array<std::array<float, 4>, 32> &params, const std::array<float, 4> &position,
@@ -5386,6 +5444,9 @@ namespace Core::Gfx {
                     resourceTypes[i] = Latte::TextureType::ThreeD;
                 else if (m_pixelTextures[i].dimension == 3)
                     resourceTypes[i] = Latte::TextureType::Cube;
+            for (unsigned i = 0; i < m_pixelTextures.size(); ++i)
+                if (decodesSrgb(m_pixelTextures[i]))
+                    resourceTypes[i] = Latte::srgbType(resourceTypes[i]);
             const auto translatedShader = skipColorShader ? m_fragmentShaderCache.get({0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0xB24u})
                                                           : fragmentShader(resourceTypes, onlyColorZero, colorExport);
             const auto &shader = *translatedShader;
@@ -6637,6 +6698,8 @@ namespace Core::Gfx {
         }
         const std::uint32_t rows = std::min(kHeight, s.height);
         const std::uint32_t cols = std::min(kWidth, s.width);
+        const bool srgb = scanEncodesSrgb(m_tvScanFormat);
+        const auto unitToByte = [srgb](float v) { return srgb ? srgbByteFromUnit(v) : byteFromUnit(v); };
         if (s.width && s.height && (s.width != kWidth || s.height != kHeight)) {
             // The TV scan-out scales a render target to its output mode. A smaller
             // source is not a rectangle to paste into the top-left of the TV.
@@ -6650,12 +6713,15 @@ namespace Core::Gfx {
                 const auto *row = base + (std::uint64_t(y) * s.height / kHeight) * s.pitch * elementBytes;
                 for (unsigned x = 0; x < kWidth; ++x) {
                     auto *dst = m_fb.data() + (std::size_t(y) * kWidth + x) * 4;
-                    if (format == ColorFormat::RGBA8)
+                    if (format == ColorFormat::RGBA8) {
                         std::memcpy(dst, row + columns[x], 4);
-                    else {
+                        if (srgb)
+                            encodeSrgbPixels(dst, 1);
+                    } else {
                         const auto value = readFloatColor(row + columns[x], format);
-                        for (unsigned c = 0; c < 4; ++c)
-                            dst[c] = byteFromUnit(value[c]);
+                        for (unsigned c = 0; c < 3; ++c)
+                            dst[c] = unitToByte(value[c]);
+                        dst[3] = byteFromUnit(value[3]);
                     }
                 }
             }
@@ -6676,6 +6742,8 @@ namespace Core::Gfx {
                     dst[at + 2] = rgb[2];
                     dst[at + 3] = 255;
                 }
+                if (srgb)
+                    encodeSrgbPixels(dst, cols);
             }
             return;
         }
@@ -6684,8 +6752,10 @@ namespace Core::Gfx {
             for (unsigned y = 0; y < std::min(kHeight, s.height); ++y)
                 for (unsigned x = 0; x < std::min(kWidth, s.width); ++x) {
                     const auto value = readFloatColor(base + (std::size_t(y) * s.pitch + x) * colorElementBytes(format), format);
-                    for (unsigned c = 0; c < 4; ++c)
-                        m_fb[(std::size_t(y) * kWidth + x) * 4 + c] = byteFromUnit(value[c]);
+                    auto *dst = m_fb.data() + (std::size_t(y) * kWidth + x) * 4;
+                    for (unsigned c = 0; c < 3; ++c)
+                        dst[c] = unitToByte(value[c]);
+                    dst[3] = byteFromUnit(value[3]);
                 }
             return;
         }
@@ -6693,6 +6763,8 @@ namespace Core::Gfx {
             const std::uint8_t *src = base + static_cast<std::size_t>(y) * s.pitch * 4;
             std::uint8_t *dst = m_fb.data() + static_cast<std::size_t>(y) * kWidth * 4;
             std::memcpy(dst, src, static_cast<std::size_t>(cols) * 4);
+            if (srgb)
+                encodeSrgbPixels(dst, cols);
             if ((y & 15) == 0) // nonzero telemetry: sample every 16th row (it's a health metric)
                 for (std::uint32_t x = 0; x < cols * 4; x++)
                     m_stats.scanNonZero += (src[x] != 0);
@@ -6730,6 +6802,7 @@ namespace Core::Gfx {
         m_drcFb.resize(static_cast<std::size_t>(kDrcWidth) * kDrcHeight * 4);
         const auto &unitBytes = packedFloatUnitBytes();
         // Source byte offset of each panel column, computed once instead of a division per pixel.
+        const bool srgb = scanEncodesSrgb(m_drcScanFormat);
         std::array<std::size_t, kDrcWidth> columns;
         for (std::uint32_t x = 0; x < kDrcWidth; x++)
             columns[x] = static_cast<std::size_t>(std::uint64_t(x) * s.width / kDrcWidth) * elementBytes;
@@ -6751,13 +6824,18 @@ namespace Core::Gfx {
             else if (format != ColorFormat::RGBA8)
                 for (std::uint32_t x = 0; x < kDrcWidth; x++) {
                     const auto value = readFloatColor(row + columns[x], format);
-                    store(x, byteFromUnit(value[0]), byteFromUnit(value[1]), byteFromUnit(value[2]));
+                    if (srgb)
+                        store(x, srgbByteFromUnit(value[0]), srgbByteFromUnit(value[1]), srgbByteFromUnit(value[2]));
+                    else
+                        store(x, byteFromUnit(value[0]), byteFromUnit(value[1]), byteFromUnit(value[2]));
                 }
             else
                 for (std::uint32_t x = 0; x < kDrcWidth; x++) {
                     const auto *src = row + columns[x];
                     store(x, src[0], src[1], src[2]);
                 }
+            if (srgb && (format == ColorFormat::R11G11B10Float || format == ColorFormat::RGBA8))
+                encodeSrgbPixels(dst, kDrcWidth);
         }
     }
 
@@ -6936,6 +7014,7 @@ namespace Core::Gfx {
                     case Gx2Cmd::SetPolygonControl:
                     case Gx2Cmd::SetAlphaTest:
                     case Gx2Cmd::SetAlphaToMask:
+                    case Gx2Cmd::SetScanBuffer:
                     case Gx2Cmd::SetRasterizerClipControl:
                     case Gx2Cmd::SetPolygonOffset:
                     case Gx2Cmd::SetBlendControl:
@@ -6965,6 +7044,12 @@ namespace Core::Gfx {
                     break;
                 case Gx2Cmd::SetAlphaToMask:
                     m_alphaToMask = cmd.gpr[0] != 0;
+                    break;
+                case Gx2Cmd::SetScanBuffer:
+                    if (cmd.gpr[0] & 1)
+                        m_tvScanFormat = cmd.gpr[1];
+                    if (cmd.gpr[0] & 4)
+                        m_drcScanFormat = cmd.gpr[1];
                     break;
                 case Gx2Cmd::SetPolygonControl:
                     m_polygonControl = cmd.gpr[0];

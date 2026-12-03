@@ -798,11 +798,12 @@ namespace Core::Gfx::Latte {
                         auto binding = std::find_if(result.textures.begin(), result.textures.end(),
                                                     [&](const auto &b) { return b.resource == resource && b.sampler == sampler; });
                         if (binding == result.textures.end()) {
-                            const auto type = resource < resourceTypes.size() ? resourceTypes[resource] : TextureType::TwoD;
+                            const auto declared = resource < resourceTypes.size() ? resourceTypes[resource] : TextureType::TwoD;
+                            const auto type = baseType(declared);
                             if (type != TextureType::TwoD && type != TextureType::TwoDArray && type != TextureType::ThreeD &&
                                 type != TextureType::Cube)
                                 throw std::runtime_error("unsupported texture resource type");
-                            result.textures.push_back({resource, sampler, unsigned(result.textures.size() + 1), type});
+                            result.textures.push_back({resource, sampler, unsigned(result.textures.size() + 1), type, isSrgb(declared)});
                             binding = result.textures.end() - 1;
                         }
                         const bool derivativeLod =
@@ -900,6 +901,10 @@ namespace Core::Gfx::Latte {
                         } else {
                             body += std::format("{{ vec4 sampled=textureLod(tex{},vec{}({}),{});\n", binding->binding, volume ? 3 : 2, coords, lod);
                         }
+                        // sRGB resources decode texel colour, not depth comparisons or LOD queries;
+                        // a gather returns four red values.
+                        if (binding->srgb && !compare && !lodQuery)
+                            body += texOp == 0x0F ? "sampled=srgbToLinear4(sampled);\n" : "sampled.rgb=srgbToLinear(sampled.rgb);\n";
                         for (unsigned c = 0; c < 4; ++c) {
                             const auto selector = (t1 >> (9 + c * 3)) & 7;
                             if (selector != 7) {
@@ -1108,6 +1113,8 @@ namespace Core::Gfx::Latte {
                             "float arrayLayerReference(float x,int layers) { float v=clamp(x,0.0,float(layers-1)); "
                             "return floor(v)+step(0.5,fract(v)); }\n"
                             "float clampReference(float x) { return isnan(x) ? 0.0 : clamp(x,0.0,1.0); }\n"
+                            "vec3 srgbToLinear(vec3 c) { return mix(c/12.92,pow((c+0.055)/1.055,vec3(2.4)),greaterThan(c,vec3(0.04045))); }\n"
+                            "vec4 srgbToLinear4(vec4 c) { return mix(c/12.92,pow((c+0.055)/1.055,vec4(2.4)),greaterThan(c,vec4(0.04045))); }\n"
                             "float minReference(float a,float b) { return isnan(a) ? b : isnan(b) ? a : min(a,b); }\n"
                             "float maxReference(float a,float b) { return isnan(a) ? b : isnan(b) ? a : max(a,b); }\n"
                             "float roundEvenReference(float x) { if(isnan(x)||isinf(x)) return x; float v=roundEven(x); "

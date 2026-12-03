@@ -172,6 +172,29 @@ TEST(VulkanPointsTest, PackedHdrBlendsPreservesPaddingAndSamplesResidentAndForei
     EXPECT_FALSE(backend.render(sampleDraw));
 }
 
+TEST(LatteLoweringTest, SrgbResourcesDecodeSampledColorToLinear)
+{
+    const std::vector<std::uint32_t> words{
+            2, 1u << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x13, 0x30000000u | (1u << 12) | (2u << 15) | (3u << 18), 1u << 23, 0};
+    const std::array srgb{TextureType::TwoDSrgb};
+    const auto decoded = lowerFragmentShader(*decodeProgram(words), srgb);
+    const auto plain = lowerFragmentShader(*decodeProgram(words));
+    ASSERT_TRUE(decoded) << decoded.error;
+    ASSERT_TRUE(plain) << plain.error;
+    // The binding keeps its base type; only the sampled colour is decoded.
+    ASSERT_EQ(decoded.textures.size(), 1u);
+    EXPECT_EQ(decoded.textures[0].type, TextureType::TwoD);
+    EXPECT_TRUE(decoded.textures[0].srgb);
+    EXPECT_FALSE(plain.textures[0].srgb);
+    EXPECT_NE(decoded.source.find("sampled.rgb=srgbToLinear(sampled.rgb);"), std::string::npos);
+    EXPECT_EQ(plain.source.find("sampled.rgb=srgbToLinear(sampled.rgb);"), std::string::npos);
+    EXPECT_EQ(baseType(TextureType::CubeSrgb), TextureType::Cube);
+    EXPECT_EQ(srgbType(TextureType::TwoDArray), TextureType::TwoDArraySrgb);
+    // The cache keys the variants apart.
+    FragmentShaderCache cache;
+    EXPECT_NE(cache.get(words, srgb)->sourceHash, cache.get(words)->sourceHash);
+}
+
 TEST(LatteLoweringTest, UnsupportedExportsIdentifyTheirEncoding)
 {
     const auto shader = lowerFragmentShader(*decodeProgram({61, (0x28u << 23) | (1u << 21) | 0x688u}));

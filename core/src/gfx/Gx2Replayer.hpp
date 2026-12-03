@@ -525,6 +525,8 @@ namespace Core::Gfx {
             unsigned m_polygonControl{};
             // Fixed-function alpha test (SX_ALPHA_TEST_CONTROL/SX_ALPHA_REF) and alpha to coverage.
             bool m_alphaTest{}, m_alphaToMask{};
+            // Scan buffer formats (GX2SetTVBuffer/GX2SetDRCBuffer): SRGB ones encode the copied image.
+            std::uint32_t m_tvScanFormat{0x1A}, m_drcScanFormat{0x1A};
             unsigned m_alphaFunction{7};
             float m_alphaReference{};
             // The effective test: alpha to coverage on single-sample targets keeps alpha >= 0.5.
@@ -561,6 +563,7 @@ namespace Core::Gfx {
             [[nodiscard]] std::shared_ptr<const Latte::VertexShader> vertexShader(unsigned bufferWindow = 0,
                                                                                   const Latte::UniformBufferWindows &bufferWindows = {});
             [[nodiscard]] bool colorOnlyEffects();
+            [[nodiscard]] bool decodesSrgb(const Surface &s) const;
             [[nodiscard]] bool rejectsEveryPixel();
             // Current vertex shader + cache keyed by the guest GX2VertexShader struct address.
             std::shared_ptr<ShaderProgram> m_vsShader;
