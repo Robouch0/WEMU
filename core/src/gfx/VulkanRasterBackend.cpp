@@ -14,6 +14,7 @@
 #include <exception>
 #include <format>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -26,6 +27,7 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 
+#include "gfx/PipelineBlobStore.hpp"
 #include "gfx/SpirvCompiler.hpp"
 #include "gfx/VulkanPortability.hpp"
 #include "utils/FrameProfiler.hpp"
@@ -325,6 +327,68 @@ namespace Core::Gfx {
                 }
         };
 
+        // Compiles pipelines ahead of the draws that need them: a new shader can take the driver
+        // hundreds of milliseconds, and the draws of one frame then compile in parallel.
+        class PipelineCompiler {
+            public:
+                explicit PipelineCompiler(unsigned threads)
+                {
+                    for (unsigned i = 0; i < threads; ++i)
+                        m_threads.emplace_back([this] { run(); });
+                }
+                ~PipelineCompiler() { stop(); }
+                PipelineCompiler(const PipelineCompiler &) = delete;
+                PipelineCompiler &operator=(const PipelineCompiler &) = delete;
+                void push(std::function<void()> task)
+                {
+                    {
+                        std::lock_guard lock(m_mutex);
+                        m_tasks.push_back(std::move(task));
+                    }
+                    m_work.notify_one();
+                }
+                // Runs every pushed task, then joins the threads.
+                void stop() noexcept
+                {
+                    {
+                        std::lock_guard lock(m_mutex);
+                        m_stopping = true;
+                    }
+                    m_work.notify_all();
+                    for (auto &thread: m_threads)
+                        if (thread.joinable())
+                            thread.join();
+                }
+                // WEMU_PIPELINE_THREADS (0 compiles on the record thread only), else a quarter of
+                // the hardware threads, between 1 and 4.
+                static unsigned defaultThreads()
+                {
+                    if (const char *configured = std::getenv("WEMU_PIPELINE_THREADS"))
+                        return unsigned(std::min(16ul, std::strtoul(configured, nullptr, 10)));
+                    return std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
+                }
+
+            private:
+                void run()
+                {
+                    for (;;) {
+                        std::unique_lock lock(m_mutex);
+                        m_work.wait(lock, [&] { return m_stopping || !m_tasks.empty(); });
+                        if (m_tasks.empty())
+                            return;
+                        auto task = std::move(m_tasks.front());
+                        m_tasks.pop_front();
+                        lock.unlock();
+                        task(); // a packaged task: failures reach whoever waits for it
+                    }
+                }
+                std::mutex m_mutex;
+                std::condition_variable m_work;
+                std::deque<std::function<void()>> m_tasks;
+                bool m_stopping{};
+                std::vector<std::thread> m_threads;
+        };
+
         struct Context {
                 struct BatchFence {
                         VkDevice device{};
@@ -437,7 +501,10 @@ namespace Core::Gfx {
                 std::uint64_t readbackTransfers{}, residentTextureCopies{}, directTextureBindings{}, directTextureBytes{}, residentVertexHits{},
                         assembledTextureHits{};
                 std::uint64_t targetUploadTransfers{}, targetCopyTransfers{}, fullOverwriteDraws{}, targetClears{}, depthClears{};
-                std::uint64_t pipelineCreations{};
+                std::atomic<std::uint64_t> pipelineCreations{}, storedPipelineHits{};
+                // Driver binaries of created pipelines, reused by later runs (see pipelineBlobKey).
+                PipelineBlobStore pipelineBlobs{PipelineBlobStore::defaultDirectory()};
+                std::uint64_t deviceSignature{};
                 VkDescriptorSetLayout depthQuantizeSetLayout{};
                 VkPipelineLayout depthQuantizeLayout{};
                 VkPipeline depthQuantizePipeline{};
@@ -512,11 +579,169 @@ namespace Core::Gfx {
                 // Pipelines depend on attachment formats only through render-pass compatibility, so any
                 // pass with the draw's color/depth formats can create one. Modules are only needed
                 // while compiling. Owners never destroy cached handles; clearPipelines() does.
+                // Names the stored driver binary of a pipeline: the device and driver, both SPIR-V
+                // modules (key ids are per process) and the fixed-function state in the key.
+                std::uint64_t pipelineBlobKey(const PipelineKey &key, const SpirvModule &vertex, const SpirvModule &fragment) const
+                {
+                    auto hash = hashBytes(&deviceSignature, sizeof(deviceSignature));
+                    hash = hashBytes(vertex.words.data(), vertex.words.size() * sizeof(std::uint32_t), hash);
+                    hash = hashBytes(fragment.words.data(), fragment.words.size() * sizeof(std::uint32_t), hash);
+                    hash = hashBytes(key.bindings.data(), key.bindings.size() * sizeof(std::uint32_t), hash);
+                    hash = hashBytes(key.blend.data(), key.blend.size() * sizeof(unsigned), hash);
+                    hash = hashBytes(key.depth.data(), key.depth.size() * sizeof(unsigned), hash);
+                    const std::array<unsigned, 7> state{key.channelMask,
+                                                        key.topology,
+                                                        key.colorFormat,
+                                                        key.cull,
+                                                        key.depthBias,
+                                                        key.attributeStride,
+                                                        unsigned(key.bindings.size())};
+                    return hashBytes(state.data(), state.size() * sizeof(unsigned), hash);
+                }
+                // Creates the pipeline through a cache seeded with its stored driver binary, and
+                // stores the binary the driver produced when it differs (first run, new driver).
+                VkResult createStoredPipeline(const VkGraphicsPipelineCreateInfo &info, std::uint64_t blobKey, VkPipeline &pipeline)
+                {
+                    if (!pipelineBlobs.enabled())
+                        return vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline);
+                    const auto stored = pipelineBlobs.load(blobKey);
+                    VkPipelineCacheCreateInfo seeded{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+                    seeded.initialDataSize = stored.size();
+                    seeded.pInitialData = stored.data();
+                    VkPipelineCache cache{};
+                    if (vkCreatePipelineCache(device, &seeded, nullptr, &cache) != VK_SUCCESS)
+                        return vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline);
+                    const auto result = vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, &pipeline);
+                    std::size_t size{};
+                    if (result == VK_SUCCESS && vkGetPipelineCacheData(device, cache, &size, nullptr) == VK_SUCCESS && size) {
+                        std::vector<std::byte> produced(size);
+                        if (vkGetPipelineCacheData(device, cache, &size, produced.data()) == VK_SUCCESS) {
+                            produced.resize(size);
+                            if (produced == stored)
+                                ++storedPipelineHits;
+                            else
+                                pipelineBlobs.store(blobKey, produced);
+                        }
+                    }
+                    vkDestroyPipelineCache(device, cache, nullptr);
+                    return result;
+                }
+                // Pipelines being compiled by the compiler threads, completed into `pipelines`.
+                std::mutex pipelineMutex;
+                std::map<PipelineKey, std::shared_future<void>> compiling;
+                std::unique_ptr<PipelineCompiler> compiler;
+                // The fixed-function state a pipeline is built from (viewport and scissor are dynamic):
+                // a copy owning nothing of the draw, for compiler threads.
+                struct PipelineState {
+                        static const Latte::FragmentShader &noShader()
+                        {
+                            static const Latte::FragmentShader shader;
+                            return shader;
+                        }
+                        RasterDraw draw{noShader(), {}, {}, {}, {}};
+                        explicit PipelineState(const RasterDraw &source)
+                        {
+                            static const auto anyVertexShader = std::make_shared<const Latte::VertexShader>();
+                            draw.width = source.width;
+                            draw.height = source.height;
+                            draw.scissor = source.scissor;
+                            draw.channelMask = source.channelMask;
+                            draw.blend = source.blend;
+                            draw.depth.test = source.depth.test;
+                            draw.depth.write = source.depth.write;
+                            draw.depth.compare = source.depth.compare;
+                            draw.depth.format = source.depth.format;
+                            draw.depth.width = source.depth.width;
+                            draw.depth.height = source.depth.height;
+                            draw.depth.clamp = source.depth.clamp;
+                            draw.depth.stencil.test = source.depth.stencil.test;
+                            draw.depth.stencil.control = source.depth.stencil.control;
+                            draw.depth.stencil.masks = source.depth.stencil.masks;
+                            draw.topology = source.topology;
+                            draw.colorFormat = source.colorFormat;
+                            draw.vertexStage.shader = source.vertexStage.shader ? anyVertexShader : nullptr;
+                            draw.vertexStage.attributeStride = source.vertexStage.attributeStride;
+                            draw.cullFront = source.cullFront;
+                            draw.cullBack = source.cullBack;
+                            draw.frontFaceClockwise = source.frontFaceClockwise;
+                            draw.depthBias.enabled = source.depthBias.enabled;
+                        }
+                };
+                void destroyBundle(const PipelineBundle &bundle) noexcept
+                {
+                    vkDestroyPipeline(device, bundle.pipeline, nullptr);
+                    vkDestroyPipelineLayout(device, bundle.layout, nullptr);
+                    vkDestroyDescriptorSetLayout(device, bundle.setLayout, nullptr);
+                }
+                const PipelineBundle &remember(const PipelineKey &key, const PipelineBundle &created)
+                {
+                    std::lock_guard lock(pipelineMutex);
+                    const auto [it, inserted] = pipelines.emplace(key, created);
+                    if (!inserted)
+                        destroyBundle(created); // compiled twice: keep the first
+                    return it->second;
+                }
                 const PipelineBundle &pipelineFor(const PipelineKey &key, const SpirvModule &vertex, const SpirvModule &fragment,
                                                   const RasterDraw &draw, const std::vector<unsigned> &textureBindings, VkRenderPass pass)
                 {
-                    if (const auto it = pipelines.find(key); it != pipelines.end())
-                        return it->second;
+                    std::shared_future<void> pending;
+                    {
+                        std::lock_guard lock(pipelineMutex);
+                        if (const auto it = pipelines.find(key); it != pipelines.end())
+                            return it->second;
+                        if (const auto it = compiling.find(key); it != compiling.end())
+                            pending = it->second;
+                    }
+                    if (pending.valid()) {
+                        pending.wait();
+                        std::lock_guard lock(pipelineMutex);
+                        if (const auto it = pipelines.find(key); it != pipelines.end())
+                            return it->second;
+                        // The compiler thread failed: build here to report the error.
+                    }
+                    return remember(key, buildPipeline(key, vertex, fragment, draw, textureBindings, pass));
+                }
+                // Starts compiling the pipeline of a draw about to be queued, unless it exists.
+                void prefetchPipeline(const PipelineKey &key, std::shared_ptr<const SpirvModule> vertex, std::shared_ptr<const SpirvModule> fragment,
+                                      const RasterDraw &draw, std::vector<unsigned> textureBindings, VkRenderPass pass)
+                {
+                    if (!compiler)
+                        return;
+                    std::lock_guard lock(pipelineMutex);
+                    if (pipelines.contains(key) || compiling.contains(key))
+                        return;
+                    auto state = std::make_shared<const PipelineState>(draw);
+                    auto task = std::make_shared<std::packaged_task<void()>>([this, key, vertex = std::move(vertex), fragment = std::move(fragment),
+                                                                              state, bindings = std::move(textureBindings), pass] {
+                        const auto finish = [&] {
+                            std::lock_guard done(pipelineMutex);
+                            compiling.erase(key);
+                        };
+                        try {
+                            remember(key, buildPipeline(key, *vertex, *fragment, state->draw, bindings, pass));
+                        } catch (...) {
+                            finish();
+                            throw;
+                        }
+                        finish();
+                    });
+                    compiling.emplace(key, task->get_future().share());
+                    compiler->push([task] { (*task)(); });
+                }
+                void waitForCompiles()
+                {
+                    std::vector<std::shared_future<void>> pending;
+                    {
+                        std::lock_guard lock(pipelineMutex);
+                        for (const auto &[key, future]: compiling)
+                            pending.push_back(future);
+                    }
+                    for (const auto &future: pending)
+                        future.wait();
+                }
+                PipelineBundle buildPipeline(const PipelineKey &key, const SpirvModule &vertex, const SpirvModule &fragment, const RasterDraw &draw,
+                                             const std::vector<unsigned> &textureBindings, VkRenderPass pass)
+                {
                     PipelineBundle created;
                     std::vector<VkDescriptorSetLayoutBinding> bindings{
                             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
@@ -650,19 +875,18 @@ namespace Core::Gfx {
                     gp.pDepthStencilState = &depthState;
                     gp.layout = created.layout;
                     gp.renderPass = pass;
-                    check(vkCreateGraphicsPipelines(device, pipelineCache, 1, &gp, nullptr, &created.pipeline), "create pipeline");
+                    check(createStoredPipeline(gp, pipelineBlobKey(key, vertex, fragment), created.pipeline), "create pipeline");
                     for (auto module: modules)
                         vkDestroyShaderModule(device, module, nullptr);
                     ++pipelineCreations;
-                    return pipelines.emplace(key, created).first->second;
+                    return created;
                 }
                 void destroyPipelines() noexcept
                 {
-                    for (const auto &[key, bundle]: pipelines) {
-                        vkDestroyPipeline(device, bundle.pipeline, nullptr);
-                        vkDestroyPipelineLayout(device, bundle.layout, nullptr);
-                        vkDestroyDescriptorSetLayout(device, bundle.setLayout, nullptr);
-                    }
+                    waitForCompiles();
+                    std::lock_guard lock(pipelineMutex);
+                    for (const auto &[key, bundle]: pipelines)
+                        destroyBundle(bundle);
                     pipelines.clear();
                 }
                 void clearPipelines()
@@ -674,6 +898,8 @@ namespace Core::Gfx {
                 }
                 ~Context()
                 {
+                    if (compiler)
+                        compiler->stop(); // its threads use the device
                     drainNoThrow();
                     batches.clear();
                     textures.clear();
@@ -742,6 +968,9 @@ namespace Core::Gfx {
                     discrete = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
                     timestampPeriod = props.limits.timestampPeriod;
                     maxSamplerLodBias = props.limits.maxSamplerLodBias;
+                    deviceSignature = hashBytes(props.pipelineCacheUUID, sizeof(props.pipelineCacheUUID));
+                    const std::array<std::uint32_t, 3> identity{props.vendorID, props.deviceID, props.driverVersion};
+                    deviceSignature = hashBytes(identity.data(), sizeof(identity), deviceSignature);
                     Utils::Log::error("[NATIVE_VULKAN] device={}", deviceName);
                     const float priority = 1.0f;
                     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -772,6 +1001,8 @@ namespace Core::Gfx {
 
                     VkPipelineCacheCreateInfo cache{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
                     check(vkCreatePipelineCache(device, &cache, nullptr, &pipelineCache), "create pipeline cache");
+                    if (const auto threads = PipelineCompiler::defaultThreads())
+                        compiler = std::make_unique<PipelineCompiler>(threads);
                 }
                 void initializeDepthQuantizer()
                 {
@@ -2965,9 +3196,41 @@ void main() {
                     return queued;
                 }
 
+                // The render pass and pipeline a draw records with.
+                VkRenderPass pipelinePass(const RasterDraw &draw)
+                {
+                    return renderPass(depthOnly(draw) ? VK_FORMAT_UNDEFINED : colorVkFormat(draw.colorFormat),
+                                      draw.depth.test ? directDepthFormat(draw.depth.format) : VK_FORMAT_UNDEFINED);
+                }
+                static std::pair<Context::PipelineKey, std::vector<unsigned>> pipelineKey(const RasterDraw &draw, const SpirvModule &vertex,
+                                                                                          const SpirvModule &fragment,
+                                                                                          const std::vector<DrawResources::Texture> &textures)
+                {
+                    Context::PipelineKey key{vertex.id, fragment.id, {}, draw.channelMask};
+                    key.blend = blendKey(draw.blend);
+                    key.depth = depthKey(draw.depth);
+                    key.depth[8] = unsigned(draw.depth.test && draw.depth.format == DepthFormat::UNorm24);
+                    key.depthBias = draw.depthBias.enabled;
+                    key.topology = unsigned(draw.topology);
+                    key.colorFormat = unsigned(draw.colorFormat);
+                    key.cull = unsigned(draw.cullFront) | (unsigned(draw.cullBack) << 1) | (unsigned(draw.frontFaceClockwise) << 2);
+                    key.attributeStride = draw.vertexStage.attributeStride;
+                    std::vector<unsigned> textureBindings;
+                    for (const auto &texture: textures)
+                        textureBindings.push_back(texture.binding);
+                    key.bindings = textureBindings;
+                    return {std::move(key), std::move(textureBindings)};
+                }
+
                 RasterResult queue(std::shared_ptr<QueuedDraw> queued)
                 {
                     auto result = prepare(*queued);
+                    // A new pipeline starts compiling now, while earlier draws are still recorded.
+                    if (recorder && context.compiler && queued->draw && queued->vertex && queued->fragment) {
+                        auto [key, textureBindings] = pipelineKey(*queued->draw, *queued->vertex, *queued->fragment, queued->textures);
+                        context.prefetchPipeline(key, queued->vertex, queued->fragment, *queued->draw, std::move(textureBindings),
+                                                 pipelinePass(*queued->draw));
+                    }
                     if (!recorder) {
                         record(*queued);
                         queued->reset();
@@ -3451,22 +3714,8 @@ void main() {
                         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
                                              copiedVertices ? 1 : 0, &vertexCopy, 0, nullptr, unsigned(barriers.size()), barriers.data());
 
-                    const auto pass = renderPass(hasColor ? colorVkFormat(draw.colorFormat) : VK_FORMAT_UNDEFINED,
-                                                 draw.depth.test ? directDepthFormat(draw.depth.format) : VK_FORMAT_UNDEFINED);
-                    Context::PipelineKey key{in.vertex.id, in.fragment.id, {}, draw.channelMask};
-                    key.blend = blendKey(draw.blend);
-                    key.depth = depthKey(draw.depth);
-                    key.depth[8] = unsigned(draw.depth.test && draw.depth.format == DepthFormat::UNorm24);
-                    key.depthBias = draw.depthBias.enabled;
-                    key.topology = unsigned(draw.topology);
-                    key.colorFormat = unsigned(draw.colorFormat);
-                    key.cull = unsigned(draw.cullFront) | (unsigned(draw.cullBack) << 1) | (unsigned(draw.frontFaceClockwise) << 2);
-                    key.attributeStride = draw.vertexStage.attributeStride;
-                    std::vector<unsigned> textureBindings;
-                    for (const auto &texture: in.textures) {
-                        key.bindings.push_back(texture.binding);
-                        textureBindings.push_back(texture.binding);
-                    }
+                    const auto pass = pipelinePass(draw);
+                    const auto [key, textureBindings] = pipelineKey(draw, in.vertex, in.fragment, in.textures);
                     const auto &pipeline = context.pipelineFor(key, in.vertex, in.fragment, draw, textureBindings, pass);
 
                     mark(6);
@@ -4252,6 +4501,8 @@ void main() {
 
                 VkRenderPass renderPass(VkFormat colorFormat, VkFormat depthFormat)
                 {
+                    // The replay thread asks for passes of pipelines it prefetches while the record thread records.
+                    std::lock_guard lock(passMutex);
                     const auto key = std::make_pair(colorFormat, depthFormat);
                     if (const auto found = passes.find(key); found != passes.end())
                         return found->second;
@@ -4479,6 +4730,7 @@ void main() {
                 VkDeviceSize scratchCapacity{};
                 std::map<std::array<std::uint32_t, 10>, VkSampler> samplers;
                 std::map<std::pair<VkFormat, VkFormat>, VkRenderPass> passes;
+                std::mutex passMutex;
                 std::map<std::tuple<VkRenderPass, VkImageView, VkImageView, unsigned, unsigned>, FramebufferEntry> framebuffers;
                 std::size_t framebufferPurgeAt{1024};
                 std::map<std::array<std::uint64_t, 10>, std::vector<std::shared_ptr<ScratchTexture>>> scratchTextures;
@@ -4696,7 +4948,13 @@ void main() {
     std::uint64_t VulkanRasterBackend::pipelineCreations() const noexcept
     {
         m_impl->settle();
-        return m_impl->context ? m_impl->context->pipelineCreations : 0;
+        return m_impl->context ? m_impl->context->pipelineCreations.load() : 0;
+    }
+
+    std::uint64_t VulkanRasterBackend::storedPipelineHits() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->storedPipelineHits.load() : 0;
     }
 
     std::optional<RasterResult> VulkanRasterBackend::render(const RasterDraw &draw) { return renderImpl(draw, false); }

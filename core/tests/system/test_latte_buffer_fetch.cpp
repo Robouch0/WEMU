@@ -1,5 +1,6 @@
 #include <bit>
 #include <cstdlib>
+#include <filesystem>
 #include <gtest/gtest.h>
 
 #include "gfx/ColorTarget.hpp"
@@ -545,6 +546,40 @@ TEST(VulkanRasterTest, LinearPixelInputsInterpolateInScreenSpace)
         ASSERT_TRUE(result) << backend.lastError();
         EXPECT_NEAR(result->rgba[4], expected, 2);
     }
+}
+
+TEST(VulkanRasterTest, LaterBackendsReuseStoredPipelineBinaries)
+{
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    auto pattern = (std::filesystem::temp_directory_path() / "wemu-pipelines-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+    const std::filesystem::path directory = pattern;
+    const std::string previous = std::getenv("WEMU_PIPELINE_CACHE_DIR") ? std::getenv("WEMU_PIPELINE_CACHE_DIR") : "";
+    ASSERT_EQ(setenv("WEMU_PIPELINE_CACHE_DIR", directory.c_str(), 1), 0);
+    const auto shader = Latte::lowerFragmentShader(*Latte::decodeProgram({0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(shader);
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {4, 0, {}}, {0, 4, {}}}};
+    for (auto &vertex: vertices)
+        vertex.inputs[0] = {0.25f, 0.5f, 1, 1};
+    const std::vector<std::uint8_t> target(64);
+    const RasterDraw draw{shader, vertices, {}, {}, target, 4, 4, 4, {0, 0, 4, 4}, 15, {}};
+    std::vector<std::uint8_t> first;
+    for (unsigned run = 0; run < 2; ++run) {
+        SCOPED_TRACE(run);
+        // A new backend is a new device context, as in a later run of the emulator.
+        VulkanRasterBackend backend;
+        const auto result = backend.render(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        EXPECT_EQ(backend.storedPipelineHits(), run);
+        if (run == 0)
+            first = result->rgba;
+        else
+            EXPECT_EQ(result->rgba, first);
+        EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory), std::filesystem::directory_iterator()), 1);
+    }
+    setenv("WEMU_PIPELINE_CACHE_DIR", previous.c_str(), 1);
+    std::filesystem::remove_all(directory);
 }
 
 TEST(VulkanRasterTest, CulledFullscreenTrianglesPreservePreviousTarget)

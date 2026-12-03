@@ -54,6 +54,8 @@ namespace Core::Gfx {
             std::uint64_t residentTargetCopies() const noexcept;
             std::uint64_t readbackTransfers() const noexcept;
             std::uint64_t pipelineCreations() const noexcept;
+            // Pipelines created from a driver binary stored by an earlier run.
+            std::uint64_t storedPipelineHits() const noexcept;
             std::uint64_t queueSubmissions() const noexcept;
             std::uint64_t submittedCommandBuffers() const noexcept;
             std::uint64_t submissionWaits() const noexcept;

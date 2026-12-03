@@ -130,6 +130,7 @@ add_library(core STATIC
         src/gfx/LatteSurfaceLayout.cpp
         src/gfx/LatteShaderLowering.cpp
         src/gfx/SpirvCompiler.cpp
+        src/gfx/PipelineBlobStore.cpp
         src/gfx/VulkanRasterBackend.cpp
         src/gfx/RasterWorkers.cpp
         src/hle/Fs.hpp
