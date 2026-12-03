@@ -475,6 +475,44 @@ TEST(VulkanRasterTest, GuestCullModesMatchFramebufferWindingAndSeparatePipelines
     }
 }
 
+TEST(VulkanRasterTest, PixelFrontFaceRegisterFollowsGuestWinding)
+{
+    // SPI_PS_IN_CONTROL_1: FRONT_FACE_ENA, CHAN 0 (x), ADDR 0, sign mode (+1 front, -1 back).
+    constexpr unsigned frontFace = 0x100;
+    const std::vector<unsigned> words{0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0x688u};
+    Latte::FragmentShaderCache cache;
+    const auto facing = cache.get(words, {}, false, 0, 32, frontFace);
+    const auto bits = cache.get(words, {}, false, 0, 32, frontFace | 0x800);
+    ASSERT_TRUE(*facing) << facing->error;
+    ASSERT_TRUE(*bits) << bits->error;
+    EXPECT_NE(cache.get(words), facing);
+    EXPECT_NE(bits, facing);
+    EXPECT_EQ(cache.get(words, {}, false, 0, 32, frontFace), facing);
+    EXPECT_EQ(cache.get(words)->source.find("gl_FrontFacing"), std::string::npos);
+    EXPECT_NE(facing->source.find("(gl_FrontFacing ? 1.0 : -1.0)"), std::string::npos);
+    EXPECT_NE(bits->source.find("uintBitsToFloat(gl_FrontFacing ? 1u : 0u)"), std::string::npos);
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {2, 0, {}}, {0, 2, {}}}};
+    for (auto &vertex: vertices)
+        vertex.inputs[0] = {.5f, 0, 0, 1};
+    std::vector<std::uint8_t> target(16);
+    RasterDraw draw{*facing, vertices, {}, {}, target, 2, 2, 2, {0, 0, 2, 2}, 15, {}};
+    VulkanRasterBackend backend;
+    for (bool reverse: {false, true}) {
+        if (reverse)
+            std::swap(vertices[1], vertices[2]);
+        for (bool clockwise: {false, true}) {
+            SCOPED_TRACE(reverse);
+            SCOPED_TRACE(clockwise);
+            draw.frontFaceClockwise = clockwise;
+            const auto result = backend.render(draw);
+            ASSERT_TRUE(result) << backend.lastError();
+            EXPECT_EQ(result->rgba[0], !reverse == clockwise ? 255 : 0);
+        }
+    }
+}
+
 TEST(VulkanRasterTest, CulledFullscreenTrianglesPreservePreviousTarget)
 {
     if (!std::getenv("WEMU_TEST_VULKAN"))

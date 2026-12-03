@@ -13,20 +13,20 @@
 namespace Core::Gfx::Latte {
     std::shared_ptr<const FragmentShader> FragmentShaderCache::get(const std::vector<std::uint32_t> &words,
                                                                    std::span<const TextureType> resourceTypes, bool onlyColorZero,
-                                                                   unsigned colorExport, unsigned positionRegister)
+                                                                   unsigned colorExport, unsigned positionRegister, unsigned frontFace)
     {
         // Missing resource types default to 2D, so trailing defaults are equivalent.
         while (!resourceTypes.empty() && resourceTypes.back() == TextureType::TwoD)
             resourceTypes = resourceTypes.first(resourceTypes.size() - 1);
-        if (const auto found = m_entries.find(KeyView{words, resourceTypes, onlyColorZero, colorExport, positionRegister});
+        if (const auto found = m_entries.find(KeyView{words, resourceTypes, onlyColorZero, colorExport, positionRegister, frontFace});
             found != m_entries.end()) {
             ++m_hits;
             return found->second;
         }
         ++m_misses;
-        Key key{words, {resourceTypes.begin(), resourceTypes.end()}, onlyColorZero, colorExport, positionRegister};
+        Key key{words, {resourceTypes.begin(), resourceTypes.end()}, onlyColorZero, colorExport, positionRegister, frontFace};
         auto shader = std::make_shared<const FragmentShader>(
-                lowerFragmentShader(*decodeProgram(words), resourceTypes, onlyColorZero, colorExport, positionRegister));
+                lowerFragmentShader(*decodeProgram(words), resourceTypes, onlyColorZero, colorExport, positionRegister, frontFace));
         constexpr std::size_t maxBytes = std::size_t{256} * 1024 * 1024;
         const auto bytes = words.size() * sizeof(std::uint32_t) + resourceTypes.size() * sizeof(TextureType) + shader->source.size() +
                            shader->error.size() + shader->textures.size() * sizeof(TextureBinding);
@@ -505,7 +505,7 @@ namespace Core::Gfx::Latte {
     static FragmentShader lowerShader(const Program &program, std::span<const TextureType> resourceTypes, bool vertexStage,
                                       bool onlyColorZero = false, unsigned colorExport = 0, unsigned bufferWindow = 0,
                                       const UniformBufferWindows &bufferWindows = {}, const std::array<unsigned, 4> *streamStrides = nullptr,
-                                      unsigned positionRegister = 32)
+                                      unsigned positionRegister = 32, unsigned frontFace = 0)
     {
         FragmentShader result;
         result.exportsColor = false;
@@ -526,6 +526,12 @@ namespace Core::Gfx::Latte {
                                       : std::format("r[{}]=inputs[{}];\n", i, i);
             if (!vertexStage && positionRegister < 32)
                 body += std::format("r[{}]=gl_FragCoord;\n", positionRegister);
+            // FRONT_FACE_ALL_BITS selects 0/1 integer bits; otherwise the sign tells the face (+1 front, -1 back).
+            const bool writesFrontFace = !vertexStage && (frontFace & 0x100);
+            const unsigned frontFaceRegister = (frontFace >> 12) & 31, frontFaceChannel = (frontFace >> 9) & 3;
+            if (writesFrontFace)
+                body += std::format("r[{}][{}]={};\n", frontFaceRegister, frontFaceChannel,
+                                    frontFace & 0x800 ? "uintBitsToFloat(gl_FrontFacing ? 1u : 0u)" : "(gl_FrontFacing ? 1.0 : -1.0)");
             if (vertexStage)
                 body += "vec4 position=vec4(0.0,0.0,0.0,1.0); vec4 parameters[32]; for(int i=0;i<32;++i) parameters[i]=vec4(0.0);\n";
             body += "vec4 pv=vec4(0.0); float ps=0.0; float exportAlpha=1.0;\nbool pred=true,laneActive=true,wroteOutput=false,killed=false; bool activeStack[32]; uint "
@@ -540,6 +546,8 @@ namespace Core::Gfx::Latte {
             UniformValues uniformValues(vertexStage);
             if (!vertexStage && positionRegister < 32)
                 uniformValues.registers[positionRegister].fill(false);
+            if (writesFrontFace)
+                uniformValues.registers[frontFaceRegister][frontFaceChannel] = false;
             std::map<unsigned, UniformValues> incomingUniformValues;
             bool maskUniform = true, allActive = true;
             bool varyingControlSeen = false;
@@ -1288,9 +1296,9 @@ vec3 cubeDirectionReference(vec3 coord) {
         return result;
     }
     FragmentShader lowerFragmentShader(const Program &program, std::span<const TextureType> resourceTypes, bool onlyColorZero, unsigned colorExport,
-                                       unsigned positionRegister)
+                                       unsigned positionRegister, unsigned frontFace)
     {
-        return lowerShader(program, resourceTypes, false, onlyColorZero, colorExport, 0, {}, nullptr, positionRegister);
+        return lowerShader(program, resourceTypes, false, onlyColorZero, colorExport, 0, {}, nullptr, positionRegister, frontFace);
     }
     FragmentShader lowerStreamOutShader(const Program &program, const std::array<unsigned, 4> &strides, const UniformBufferWindows &bufferWindows)
     {

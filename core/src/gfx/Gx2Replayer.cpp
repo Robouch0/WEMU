@@ -2173,13 +2173,14 @@ namespace Core::Gfx {
         while (!resourceTypes.empty() && resourceTypes.back() == Latte::TextureType::TwoD)
             resourceTypes = resourceTypes.first(resourceTypes.size() - 1);
         if (!m_psShader || resourceTypes.size() > 32)
-            return m_fragmentShaderCache.get(psProgram(), resourceTypes, onlyColorZero, colorExport, m_pixelPositionRegister);
+            return m_fragmentShaderCache.get(psProgram(), resourceTypes, onlyColorZero, colorExport, m_pixelPositionRegister, m_pixelFrontFace);
         std::uint64_t types{};
         for (std::size_t i = 0; i < resourceTypes.size(); ++i)
             types |= std::uint64_t(resourceTypes[i]) << (i * 2);
-        auto &shader = m_psShader->fragmentShaders[{types, onlyColorZero, colorExport, m_pixelPositionRegister}];
+        auto &shader = m_psShader->fragmentShaders[{types, onlyColorZero, colorExport, m_pixelPositionRegister, m_pixelFrontFace}];
         if (!shader)
-            shader = m_fragmentShaderCache.get(m_psShader->words, resourceTypes, onlyColorZero, colorExport, m_pixelPositionRegister);
+            shader = m_fragmentShaderCache.get(m_psShader->words, resourceTypes, onlyColorZero, colorExport, m_pixelPositionRegister,
+                                               m_pixelFrontFace);
         return shader;
     }
 
@@ -4387,7 +4388,7 @@ namespace Core::Gfx {
             return true;
         };
         bool pixelFallbackReported = false;
-        auto shadeTexel = [&](float u, float v, const std::array<std::array<float, 4>, 32> &params, const std::array<float, 4> &position,
+        auto shadeTexel = [&](float u, float v, const std::array<std::array<float, 4>, 32> &params, const std::array<float, 4> &position, bool front,
                               LatteVsInterp::Output *output) {
             if (skipColorShader) {
                 output->colorValid = true;
@@ -4400,7 +4401,17 @@ namespace Core::Gfx {
                         inputs[i] = params[pixelInputParams[i]];
                 if (m_pixelPositionRegister < inputs.size())
                     inputs[m_pixelPositionRegister] = position;
-                const auto inputCount = m_pixelPositionRegister < 32 ? std::max(m_pixelInputCount, m_pixelPositionRegister + 1) : m_pixelInputCount;
+                auto inputCount = m_pixelPositionRegister < 32 ? std::max(m_pixelInputCount, m_pixelPositionRegister + 1) : m_pixelInputCount;
+                if (m_pixelFrontFace & 0x100) {
+                    // FRONT_FACE_ALL_BITS selects 0/1 integer bits; otherwise the sign tells the face.
+                    const auto reg = (m_pixelFrontFace >> 12) & 31;
+                    auto &facing = inputs[reg][(m_pixelFrontFace >> 9) & 3];
+                    if (m_pixelFrontFace & 0x800)
+                        facing = std::bit_cast<float>(std::uint32_t(front));
+                    else
+                        facing = front ? 1.0f : -1.0f;
+                    inputCount = std::max(inputCount, reg + 1);
+                }
                 auto pixel = LatteVsInterp::runPixel(*pixelProgram, std::span(inputs).first(inputCount), m_psRegs, 64, pixelSample,
                                                      pixelConstants, pixelGather, pixelFetch, colorExport);
                 if (pixel.colorValid && !pixel.discarded && !depthCompare(pixel.exportAlpha, alphaReference, alphaFunction))
@@ -4858,7 +4869,7 @@ namespace Core::Gfx {
                                                       interpolateParams(rv, w0, w1, w2),
                                                       {float(xx) + 0.5f, float(yy) + 0.5f, interpolateValue(rv[0].z, rv[1].z, rv[2].z, w0, w1, w2),
                                                        w0 * rv[0].reciprocalW + w1 * rv[1].reciprocalW + w2 * rv[2].reciprocalW},
-                                                      &pixel);
+                                                      front, &pixel);
                         if (pixel.discarded)
                             continue;
                         const float incoming =
@@ -4962,7 +4973,7 @@ namespace Core::Gfx {
                 }
             }
             LatteVsInterp::Output pixel;
-            const auto texel = shadeTexel(rv.u, rv.v, rv.params, {float(x) + 0.5f, float(y) + 0.5f, rv.z, rv.reciprocalW}, &pixel);
+            const auto texel = shadeTexel(rv.u, rv.v, rv.params, {float(x) + 0.5f, float(y) + 0.5f, rv.z, rv.reciprocalW}, true, &pixel);
             if (pixel.discarded)
                 return;
             const auto incoming = clampDepth(pixel.depthValid ? pixel.depth : rv.z);
@@ -6597,6 +6608,7 @@ namespace Core::Gfx {
         state.vertexInputCount = m_vertexInputCount;
         state.pixelInputCount = m_pixelInputCount;
         state.pixelPositionRegister = m_pixelPositionRegister;
+        state.pixelFrontFace = m_pixelFrontFace;
         state.vertexOutputSemantics = m_vertexOutputSemantics;
         state.pixelInputSemantics = m_pixelInputSemantics;
         std::copy(std::begin(m_vp), std::end(m_vp), state.viewport.begin());
@@ -6652,6 +6664,7 @@ namespace Core::Gfx {
         m_vertexInputCount = state.vertexInputCount;
         m_pixelInputCount = state.pixelInputCount;
         m_pixelPositionRegister = state.pixelPositionRegister;
+        m_pixelFrontFace = state.pixelFrontFace;
         m_vertexOutputSemantics = state.vertexOutputSemantics;
         m_pixelInputSemantics = state.pixelInputSemantics;
         std::copy(state.viewport.begin(), state.viewport.end(), std::begin(m_vp));
@@ -7306,6 +7319,9 @@ namespace Core::Gfx {
                                           m_mem->read<std::uint32_t>(sh + 12), m_mem->read<std::uint32_t>(sh + 16));
                     const auto inputControl = m_mem->read<std::uint32_t>(sh + 8);
                     m_pixelPositionRegister = inputControl & 0x100 ? (inputControl >> 10) & 31 : 32;
+                    // FRONT_FACE_ENA, FRONT_FACE_CHAN, FRONT_FACE_ALL_BITS and FRONT_FACE_ADDR.
+                    const auto inputControl1 = m_mem->read<std::uint32_t>(sh + 12);
+                    m_pixelFrontFace = inputControl1 & 0x100 ? inputControl1 & 0x1FF00 : 0;
                     m_pixelInputSemantics.fill(255);
                     const auto inputCount = std::min(m_mem->read<std::uint32_t>(sh + 0x10), 32u);
                     m_pixelInputCount = inputCount ? inputCount : 4;
