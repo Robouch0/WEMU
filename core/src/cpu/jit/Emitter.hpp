@@ -83,7 +83,9 @@ namespace Core::Jit {
     // block body.
     class Emitter : public Xbyak::CodeGenerator {
         public:
-            Emitter(std::uint8_t *at, std::size_t capacity, const GuestLayout &layout, const Stubs &stubs);
+            // With `coldAt`, out-of-line code goes `coldAt` bytes after `at` (a separate region,
+            // within `capacity`) instead of right after the block body.
+            Emitter(std::uint8_t *at, std::size_t capacity, const GuestLayout &layout, const Stubs &stubs, std::size_t coldAt = 0);
 
             void emitStubs(Stubs &stubs, const TableEntry *table);
             void emitBlock(std::uint32_t pc, std::span<const GuestInstruction> instrs, bool stores, BlockSlot *slot);
@@ -97,6 +99,10 @@ namespace Core::Jit {
             // code follows the last instruction's exit.
             [[nodiscard]] const std::vector<std::size_t> &instructionOffsets() const { return m_instructionOffsets; }
             [[nodiscard]] std::size_t coldOffset() const { return m_coldOffset; }
+            [[nodiscard]] const std::vector<std::pair<std::uint32_t, std::size_t>> &coldOffsets() const { return m_coldOffsets; }
+            // Bytes of the block body (from `at`) and of its out-of-line code (from coldOffset()).
+            [[nodiscard]] std::size_t hotSize() const { return m_hotSize; }
+            [[nodiscard]] std::size_t coldSize() const { return getSize() - m_coldOffset; }
 
         private:
             // Per-family native emitters; false leaves the instruction to its call-out. A branch
@@ -168,20 +174,26 @@ namespace Core::Jit {
             Xbyak::Label &exitBefore(); // Suffix: the interpreter runs this instruction and the rest
             Xbyak::Label &exitAfter(); // Done: code was written, m_pc = next instruction
             Xbyak::Label &newLabel() { return m_labels.emplace_back(); }
-            void cold(std::function<void()> code) { m_cold.push_back(std::move(code)); }
+            void cold(std::function<void()> code)
+            {
+                m_cold.push_back(std::move(code));
+                m_coldIndex.push_back(m_index);
+            }
             void callHost(const void *fn);
 
             const GuestLayout &m_layout;
             const Stubs &m_stubs;
             std::deque<Xbyak::Label> m_labels;
             std::deque<std::function<void()>> m_cold; // may grow while emitted
+            std::deque<std::uint32_t> m_coldIndex; // instruction of each out-of-line piece
+            std::vector<std::pair<std::uint32_t, std::size_t>> m_coldOffsets; // (instruction, offset) per piece
             struct PendingLink {
                     std::uint32_t target;
                     const Xbyak::Label *jump, *fallback;
             };
             std::vector<PendingLink> m_pendingLinks;
             std::vector<std::size_t> m_instructionOffsets;
-            std::size_t m_coldOffset{};
+            std::size_t m_coldOffset{}, m_coldAt{}, m_hotSize{};
             std::uint32_t m_blockPc{}, m_pc{}, m_index{}, m_count{}, m_callouts{};
             GuestInstruction m_current{};
             // CR in edx: set by integer compares and record forms (their last write), so a bc right

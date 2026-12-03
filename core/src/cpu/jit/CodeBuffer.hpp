@@ -12,8 +12,9 @@
 
 namespace Core::Jit {
     // One reservation holding generated code followed by the data that code addresses RIP-relative
-    // (lookup table, per-block slots). Code pages are writable only while a block is emitted and
-    // executable otherwise (W^X); data pages stay read/write and are never executable. The
+    // (lookup table, per-block slots). Code pages are writable and executable on huge pages, or with
+    // WEMU_JIT_WX=1 writable only while a block is emitted and executable otherwise (W^X); data
+    // pages stay read/write and are never executable. The
     // reservation is placed near `near` when possible so generated code reaches host helpers with
     // direct calls.
     class CodeBuffer {
@@ -36,5 +37,6 @@ namespace Core::Jit {
         private:
             std::uint8_t *m_base{};
             std::size_t m_codeBytes{}, m_dataBytes{};
+            bool m_writeExecute{}; // code pages stay writable and executable
     };
 } // namespace Core::Jit
