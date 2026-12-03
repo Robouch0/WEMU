@@ -189,6 +189,56 @@ namespace Core::Gfx::Latte {
                     return std::format("u.c[{}][{}]", index, src.chan);
                 }
         };
+        // Previous-result registers: PV channels 0-3 and PS (slot 4). Every ALU slot writes one; only
+        // later groups read them, so a write is emitted only while some later read can still see it.
+        using ResultSlots = std::array<bool, 5>;
+        bool predicated(const AluInst &in) { return in.predSel == 2 || in.predSel == 3; }
+        unsigned resultSlot(const AluInst &in) { return in.scalarSlot ? 4u : in.dstChan; }
+        ResultSlots previousResultReads(const std::vector<AluInst> &group)
+        {
+            ResultSlots reads{};
+            for (const auto &in: group)
+                for (unsigned operand = 0; operand < (in.op3 ? 3u : 2u); ++operand)
+                    if (in.src[operand].sel == SRC_PV && in.src[operand].chan < 4)
+                        reads[in.src[operand].chan] = true;
+                    else if (in.src[operand].sel == SRC_PS)
+                        reads[4] = true;
+            return reads;
+        }
+        // Results a clause can leave for another clause (or its own next iteration): reads that come
+        // before any unconditional write in their clause.
+        ResultSlots externalResultReads(const Program &program)
+        {
+            ResultSlots external{};
+            for (const auto &[key, groups]: program.clauses) {
+                ResultSlots written{};
+                for (const auto &group: groups) {
+                    const auto reads = previousResultReads(group);
+                    for (unsigned slot = 0; slot < 5; ++slot)
+                        external[slot] |= reads[slot] && !written[slot];
+                    for (const auto &in: group)
+                        written[resultSlot(in)] |= !predicated(in);
+                }
+            }
+            return external;
+        }
+        // Per group of a clause: which previous-result writes some later read can observe.
+        std::vector<ResultSlots> liveResultWrites(const std::vector<std::vector<AluInst>> &groups, const ResultSlots &external)
+        {
+            std::vector<ResultSlots> live(groups.size());
+            auto after = external;
+            for (std::size_t g = groups.size(); g-- > 0;) {
+                live[g] = after;
+                for (const auto &in: groups[g])
+                    if (!predicated(in))
+                        after[resultSlot(in)] = false;
+                const auto reads = previousResultReads(groups[g]);
+                for (unsigned slot = 0; slot < 5; ++slot)
+                    after[slot] |= reads[slot];
+            }
+            return live;
+        }
+
         std::string source(const Src &s, const AluInst &instruction, LoweringConstants &constants)
         {
             if (s.chan > 3)
@@ -576,6 +626,7 @@ namespace Core::Gfx::Latte {
             std::vector<unsigned> entryDepth;
             std::vector<std::pair<unsigned, unsigned>> jumpTargets;
             const auto &words = program.words;
+            const auto externalResults = externalResultReads(program);
             for (std::size_t cf = 0; cf + 1 < words.size(); cf += 2) {
                 const auto w0 = words[cf], w1 = words[cf + 1];
                 if (const auto incoming = incomingWholeQuadWrites.find(cf / 2); incoming != incomingWholeQuadWrites.end())
@@ -627,7 +678,9 @@ namespace Core::Gfx::Latte {
                     const bool clauseMaskUniform = maskUniform && !varyingControlSeen;
                     varyingWholeQuadUsed |= wholeQuad && !clauseMaskUniform;
                     body += "if(laneActive) { ivec4 ar=ivec4(0);\n";
-                    for (const auto &group: it->second) {
+                    const auto liveResults = liveResultWrites(it->second, externalResults);
+                    for (std::size_t groupIndex = 0; groupIndex < it->second.size(); ++groupIndex) {
+                        const auto &group = it->second[groupIndex];
                         const bool unconditional =
                                 depth == 0 &&
                                 std::none_of(jumpTargets.begin(), jumpTargets.end(), [&](const auto &target) { return target.first > cf / 2; }) &&
@@ -641,7 +694,10 @@ namespace Core::Gfx::Latte {
                                         throw std::runtime_error("address write and relative read share an ALU group");
                             }
                         }
-                        body += "{ bool nextPred=pred, nextActive=laneActive;\n";
+                        // Predicate and mask updates commit after the whole group; groups without any skip that.
+                        const bool updatesControl =
+                                std::any_of(group.begin(), group.end(), [](const auto &in) { return !in.op3 && (in.raw1 & 12u); });
+                        body += updatesControl ? "{ bool nextPred=pred, nextActive=laneActive;\n" : "{\n";
                         const bool dotGroup = !group.empty() && !group[0].op3 && (group[0].op == OP2_DOT4 || group[0].op == OP2_DOT4_IEEE);
                         const bool cubeGroup = std::any_of(group.begin(), group.end(), [](const auto &in) { return !in.op3 && in.op == OP2_CUBE; });
                         if (cubeGroup) {
@@ -686,7 +742,8 @@ namespace Core::Gfx::Latte {
                                 throw std::runtime_error("whole-quad ALU mask updates require quad execution");
                             for (unsigned operand = 0; operand < (in.op3 ? 3u : 2u); ++operand)
                                 wholeQuadWrites.read(in.src[operand], depth);
-                            body += std::format("bool e{}={};\n", i, in.predSel == 2 ? "!pred" : in.predSel == 3 ? "pred" : "true");
+                            if (predicated(in))
+                                body += std::format("bool e{}={};\n", i, in.predSel == 2 ? "!pred" : "pred");
                             const auto condition = predicateCondition(in, constants);
                             if (!condition.empty())
                                 body += std::format("bool p{}={};\n", i, condition);
@@ -711,7 +768,8 @@ namespace Core::Gfx::Latte {
                                 nextMaskUniform = nextMaskUniform && uniformResults[i] && (!in.predSel || groupPredicateUniform);
                                 nextAllActive = false;
                             }
-                            body += std::format("if(e{}) {{\n", i);
+                            if (predicated(in))
+                                body += std::format("if(e{}) {{\n", i);
                             if (!in.op3 && (in.raw1 & 8u))
                                 body += std::format("nextPred=p{};\n", i);
                             if (!in.op3 && (in.raw1 & 4u))
@@ -733,14 +791,16 @@ namespace Core::Gfx::Latte {
                                 body += std::format("ar[{}]=floatBitsToInt(t{});\n", in.dstChan, i);
                                 constants.addressValid[in.dstChan] = true;
                             }
-                            body += in.scalarSlot ? std::format("ps=t{};\n", i) : std::format("pv[{}]=t{};\n", in.dstChan, i);
-                            body += "}\n";
+                            if (liveResults[groupIndex][resultSlot(in)])
+                                body += in.scalarSlot ? std::format("ps=t{};\n", i) : std::format("pv[{}]=t{};\n", in.dstChan, i);
+                            if (predicated(in))
+                                body += "}\n";
                         }
                         uniformValues.predicate = nextPredicateUniform;
                         maskUniform = nextMaskUniform;
                         varyingControlSeen |= !maskUniform;
                         allActive = nextAllActive;
-                        body += "pred=nextPred; laneActive=nextActive; }\n";
+                        body += updatesControl ? "pred=nextPred; laneActive=nextActive; }\n" : "}\n";
                     }
                     body += "}\n";
                     if (kind == 10)

@@ -4682,6 +4682,27 @@ TEST(LatteLoweringTest, TruncConsumesScalarResultWithoutRegisterWrites)
     }
 }
 
+TEST(LatteLoweringTest, ForwardingAndPredicateBookkeepingAreOnlyEmittedWhenUsed)
+{
+    // SIN writes PS, TRUNC reads PS and writes PV.x, MOV reads PV.x. Only the next group reads each
+    // forwarding write, so the last PV write is dead, and no group is predicated or updates the
+    // predicate: their save/restore and execute flags would only bloat the driver's input.
+    const auto program = decodeProgram({2, (8u << 26) | (2u << 18), 3u << 15, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x80000000u, OP2_SIN << 7,
+                                        0x80000000u | SRC_PS, OP2_TRUNC << 7, 0x80000000u | SRC_PV, (OP2_MOV << 7) | 16u | (3u << 21)});
+    const auto fragment = lowerFragmentShader(*program);
+    ASSERT_TRUE(fragment) << fragment.error;
+    const auto count = [&](std::string_view text) {
+        std::size_t found = 0;
+        for (auto at = fragment.source.find(text); at != std::string::npos; at = fragment.source.find(text, at + 1))
+            ++found;
+        return found;
+    };
+    EXPECT_EQ(count("ps=t"), 1u);
+    EXPECT_EQ(count("pv[0]=t"), 1u);
+    EXPECT_EQ(count("nextPred"), 0u);
+    EXPECT_EQ(count("bool e"), 0u);
+}
+
 TEST(LatteLoweringTest, AddressFloorAndTruncHaveDistinctHardwareOpcodes)
 {
     EXPECT_EQ(unsigned(OP2_TRUNC), 0x11u);
