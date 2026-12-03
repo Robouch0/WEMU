@@ -1443,8 +1443,18 @@ namespace Core::Gfx {
         result->writtenSurfaceCount = m_cpuWrittenSurfaces.size();
         for (const auto &slice: slices) {
             result->sliceRanges.emplace_back(slice.imagePtr, slice.imageSize);
-            result->hasRenderedSources |= m_cpuWrittenSurfaces.contains(slice.imagePtr);
+            const auto written = m_cpuWrittenSurfaces.find(slice.imagePtr);
+            result->hasRenderedSources |= written != m_cpuWrittenSurfaces.end();
+            result->sliceVersions.push_back(written != m_cpuWrittenSurfaces.end() ? written->second.writes + 1 : 0);
         }
+        // A mip chain rendered level by level while sampled (MK8's environment cube) changes one
+        // slice per draw: the earlier snapshot of the view still holds every other slice decoded.
+        std::shared_ptr<const MipSnapshot> donor;
+        if (!blocksOnly)
+            for (const auto &entry: m_mipSnapshots)
+                if (entry->surface == surface && entry->levelCount == count && !entry->blocksOnly &&
+                    entry->sliceVersions.size() == result->sliceVersions.size() && entry->texels.size() == count)
+                    donor = entry;
         result->source = std::move(source);
         result->levels = std::move(levels);
         for (unsigned level = 0; level < count; ++level) {
@@ -1463,8 +1473,16 @@ namespace Core::Gfx {
                 const auto *value = std::getenv("WEMU_VERIFY_SLICE_DECODE");
                 return value && value[0] == '1';
             }();
+            const std::size_t sliceFloats = std::size_t(view.width) * view.height * 4;
             for (unsigned layer = 0; layer < surface.sliceCount; ++layer) {
                 const auto &slice = slices[level * surface.sliceCount + layer];
+                const auto index = level * surface.sliceCount + layer;
+                if (donor && !verifyDecode && result->sliceVersions[index] && donor->sliceVersions[index] == result->sliceVersions[index] &&
+                    donor->texels[level].size() == sliceFloats * surface.sliceCount) {
+                    const auto from = donor->texels[level].begin() + std::ptrdiff_t(sliceFloats * layer);
+                    values.insert(values.end(), from, from + std::ptrdiff_t(sliceFloats));
+                    continue;
+                }
                 const auto start = values.size();
                 const bool decoded = decodeUnormSlice(slice, view.width, view.height, values);
                 if (decoded && !verifyDecode)

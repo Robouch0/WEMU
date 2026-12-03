@@ -452,6 +452,9 @@ namespace Core::Gfx {
                     // Image range of every (level, slice) view: lets a later lookup in the same frame
                     // recheck writes and feedback without recomputing the views.
                     std::vector<std::pair<std::uint32_t, std::uint32_t>> sliceRanges;
+                    // Per (level, slice): 1 + the rendered slice's write count when decoded, 0 if not
+                    // rendered. A later snapshot of the view copies the texels of unchanged slices.
+                    std::vector<std::uint64_t> sliceVersions;
             };
             std::vector<std::shared_ptr<MipSnapshot>> m_mipSnapshots;
             std::unordered_multimap<unsigned, std::weak_ptr<MipSnapshot>> m_retainedMipSnapshots;
