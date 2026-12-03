@@ -513,6 +513,40 @@ TEST(VulkanRasterTest, PixelFrontFaceRegisterFollowsGuestWinding)
     }
 }
 
+TEST(VulkanRasterTest, LinearPixelInputsInterpolateInScreenSpace)
+{
+    // SPI_PS_INPUT_CNTL SEL_LINEAR: the input skips the perspective divide and interpolates linearly in screen space.
+    const std::vector<unsigned> words{0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0x688u};
+    Latte::FragmentShaderCache cache;
+    const auto perspective = cache.get(words);
+    const auto linear = cache.get(words, {}, false, 0, 32, 0, 1);
+    ASSERT_TRUE(*perspective) << perspective->error;
+    ASSERT_TRUE(*linear) << linear->error;
+    EXPECT_NE(linear, perspective);
+    EXPECT_EQ(cache.get(words, {}, false, 0, 32, 0, 1), linear);
+    EXPECT_EQ(perspective->source.find("noperspective"), std::string::npos);
+    EXPECT_NE(linear->source.find("noperspective in vec4 fragmentInput0;"), std::string::npos);
+    EXPECT_EQ(linear->source.find("noperspective in vec4 fragmentInput1;"), std::string::npos);
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    // The far corner (w=4) carries 1, the others 0. At pixel (1,0) the screen weight of that corner
+    // is 0.375; perspective correction shrinks it to 0.09375 / 0.71875 = 0.13.
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {4, 0, {}}, {0, 4, {}}}};
+    vertices[1].reciprocalW = .25f;
+    for (auto &vertex: vertices)
+        vertex.inputs[0] = {0, 0, 0, 1};
+    vertices[1].inputs[0][0] = 1;
+    std::vector<std::uint8_t> target(64);
+    VulkanRasterBackend backend;
+    for (const auto &[shader, expected]: {std::pair{*perspective, 33}, std::pair{*linear, 96}}) {
+        SCOPED_TRACE(expected);
+        RasterDraw draw{shader, vertices, {}, {}, target, 4, 4, 4, {0, 0, 4, 4}, 15, {}};
+        const auto result = backend.render(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        EXPECT_NEAR(result->rgba[4], expected, 2);
+    }
+}
+
 TEST(VulkanRasterTest, CulledFullscreenTrianglesPreservePreviousTarget)
 {
     if (!std::getenv("WEMU_TEST_VULKAN"))

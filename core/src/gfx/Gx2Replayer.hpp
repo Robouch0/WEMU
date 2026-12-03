@@ -551,8 +551,8 @@ namespace Core::Gfx {
                             streamShaders;
                     std::map<std::pair<unsigned, Latte::UniformBufferWindows>, std::shared_ptr<const Latte::VertexShader>> windowedVertexShaders;
                     std::optional<bool> colorOnlyEffects, rejectsEveryPixel;
-                    // Resource types (two bits each), onlyColorZero, colorExport, position register, front face.
-                    std::map<std::tuple<std::uint64_t, bool, unsigned, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>>
+                    // Resource types (two bits each), onlyColorZero, colorExport, position register, front face, linear inputs.
+                    std::map<std::tuple<std::uint64_t, bool, unsigned, unsigned, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>>
                             fragmentShaders;
             };
             [[nodiscard]] static const std::vector<std::uint32_t> &programWords(const std::shared_ptr<ShaderProgram> &program);
@@ -600,6 +600,8 @@ namespace Core::Gfx {
             unsigned m_pixelPositionRegister{32};
             // SPI_PS_IN_CONTROL_1 front-face fields, zero when the facing GPR is not written.
             unsigned m_pixelFrontFace{};
+            // Bit i: pixel input i is interpolated linearly in screen space (SPI_PS_INPUT_CNTL SEL_LINEAR).
+            unsigned m_pixelLinearInputs{};
             // Render target of each color export: exports fill, in order, the targets enabled in
             // CB_SHADER_MASK (one export to target 1 alone when the mask is 0xF0).
             std::array<std::uint8_t, 8> m_pixelExportTargets{0, 1, 2, 3, 4, 5, 6, 7};
@@ -645,7 +647,7 @@ namespace Core::Gfx {
                     bool streamOutEnabled{};
                     std::array<std::uint32_t, 32> vertexSemantics{};
                     std::uint32_t vertexInputCount{4}, pixelInputCount{4};
-                    unsigned pixelPositionRegister{32}, pixelFrontFace{};
+                    unsigned pixelPositionRegister{32}, pixelFrontFace{}, pixelLinearInputs{};
                     std::array<std::uint8_t, 8> pixelExportTargets{0, 1, 2, 3, 4, 5, 6, 7};
                     std::array<std::uint32_t, 32> vertexOutputSemantics{}, pixelInputSemantics{};
                     std::array<float, 4> viewport{};

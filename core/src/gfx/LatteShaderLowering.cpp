@@ -13,20 +13,21 @@
 namespace Core::Gfx::Latte {
     std::shared_ptr<const FragmentShader> FragmentShaderCache::get(const std::vector<std::uint32_t> &words,
                                                                    std::span<const TextureType> resourceTypes, bool onlyColorZero,
-                                                                   unsigned colorExport, unsigned positionRegister, unsigned frontFace)
+                                                                   unsigned colorExport, unsigned positionRegister, unsigned frontFace,
+                                                                   unsigned linearInputs)
     {
         // Missing resource types default to 2D, so trailing defaults are equivalent.
         while (!resourceTypes.empty() && resourceTypes.back() == TextureType::TwoD)
             resourceTypes = resourceTypes.first(resourceTypes.size() - 1);
-        if (const auto found = m_entries.find(KeyView{words, resourceTypes, onlyColorZero, colorExport, positionRegister, frontFace});
+        if (const auto found = m_entries.find(KeyView{words, resourceTypes, onlyColorZero, colorExport, positionRegister, frontFace, linearInputs});
             found != m_entries.end()) {
             ++m_hits;
             return found->second;
         }
         ++m_misses;
-        Key key{words, {resourceTypes.begin(), resourceTypes.end()}, onlyColorZero, colorExport, positionRegister, frontFace};
+        Key key{words, {resourceTypes.begin(), resourceTypes.end()}, onlyColorZero, colorExport, positionRegister, frontFace, linearInputs};
         auto shader = std::make_shared<const FragmentShader>(
-                lowerFragmentShader(*decodeProgram(words), resourceTypes, onlyColorZero, colorExport, positionRegister, frontFace));
+                lowerFragmentShader(*decodeProgram(words), resourceTypes, onlyColorZero, colorExport, positionRegister, frontFace, linearInputs));
         constexpr std::size_t maxBytes = std::size_t{256} * 1024 * 1024;
         const auto bytes = words.size() * sizeof(std::uint32_t) + resourceTypes.size() * sizeof(TextureType) + shader->source.size() +
                            shader->error.size() + shader->textures.size() * sizeof(TextureBinding);
@@ -500,12 +501,31 @@ namespace Core::Gfx::Latte {
                 return "1.0";
             throw std::runtime_error("unsupported component selector");
         }
+
+        // The 16 interpolated values travel as separate variables at locations 0..15, not as one array,
+        // so each fragment input can carry its own interpolation qualifier.
+        std::string interfaceVariables(std::string_view direction, unsigned linearInputs = 0)
+        {
+            std::string declarations;
+            for (unsigned i = 0; i < 16; ++i)
+                declarations += std::format("layout(location={}) {}{} vec4 fragmentInput{};\n", i, linearInputs >> i & 1 ? "noperspective " : "",
+                                            direction, i);
+            return declarations;
+        }
+
+        std::string interfaceCopies()
+        {
+            std::string copies;
+            for (unsigned i = 0; i < 16; ++i)
+                copies += std::format("    fragmentInput{}=inputs[{}];\n", i, i);
+            return copies;
+        }
     } // namespace
 
     static FragmentShader lowerShader(const Program &program, std::span<const TextureType> resourceTypes, bool vertexStage,
                                       bool onlyColorZero = false, unsigned colorExport = 0, unsigned bufferWindow = 0,
                                       const UniformBufferWindows &bufferWindows = {}, const std::array<unsigned, 4> *streamStrides = nullptr,
-                                      unsigned positionRegister = 32, unsigned frontFace = 0)
+                                      unsigned positionRegister = 32, unsigned frontFace = 0, unsigned linearInputs = 0)
     {
         FragmentShader result;
         result.exportsColor = false;
@@ -523,7 +543,7 @@ namespace Core::Gfx::Latte {
                 body += streamStrides
                                 ? std::format("r[{}]={}u<dispatch.inputs ? attributes.values[vertex*dispatch.inputs+{}u] : vec4(0.0);\n", i + 1, i, i)
                         : vertexStage ? std::format("r[{}]=attributes[{}];\n", i + 1, i)
-                                      : std::format("r[{}]=inputs[{}];\n", i, i);
+                                      : std::format("r[{}]=fragmentInput{};\n", i, i);
             if (!vertexStage && positionRegister < 32)
                 body += std::format("r[{}]=gl_FragCoord;\n", positionRegister);
             // FRONT_FACE_ALL_BITS selects 0/1 integer bits; otherwise the sign tells the face (+1 front, -1 back).
@@ -1112,7 +1132,8 @@ namespace Core::Gfx::Latte {
                         result.uniforms.push_back({bank, index});
                 }
             }
-            result.source = "#version 450\nlayout(location=0) in vec4 inputs[16];\nlayout(location=0) out vec4 color;\n"
+            result.source = "#version 450\n" + interfaceVariables("in", linearInputs) +
+                            "layout(location=0) out vec4 color;\n"
                             "layout(set=0,binding=0,std140) uniform Constants { vec4 c[256]; vec4 borders[16]; vec4 sampling[16]; } u;\n"
                             "vec4 cubeReference(float x,float y,float z) { vec3 a=abs(vec3(x,y,z)); "
                             "if(a.z>=a.x && a.z>=a.y) return vec4(-y,z<0.0?-x:x,z*2.0,z<0.0?5.0:4.0); "
@@ -1150,14 +1171,14 @@ namespace Core::Gfx::Latte {
                 result.source.replace(
                         0, end,
                         std::format(
-                                "#version 450\nlayout(location=1) in vec4 attributes[16];\nlayout(location=0) out vec4 inputs[16];\n"
+                                "#version 450\nlayout(location=1) in vec4 attributes[16];\n{}"
                                 "layout(location=16) noperspective out float windowDepth;\n"
                                 "invariant gl_Position; precise gl_Position; precise windowDepth;\n"
                                 "layout(set=0,binding=17,std140) uniform Constants {{ vec4 c[256]; vec4 borders[16]; vec4 sampling[16]; "
                                 "vec4 k[{}]; }} u;\n"
                                 "layout(push_constant) uniform Viewport {{ vec2 scale; float depthEnabled; float unused; vec4 window; vec2 depth; "
                                 "layout(offset=48) ivec4 inputParams[4]; }} viewport;\n",
-                                kUniformVectors));
+                                interfaceVariables("out"), kUniformVectors));
             } else if (!result.uniforms.empty()) {
                 const auto end = result.source.find(" } u;");
                 result.source.insert(end, std::format(" vec4 k[{}];", kUniformVectors));
@@ -1282,9 +1303,8 @@ vec3 cubeDirectionReference(vec3 coord) {
     vec2 screen=viewport.window.xy+(ndc*vec2(1.0,-1.0)+vec2(1.0))*viewport.window.zw;
     windowDepth=(viewport.depth.x+viewport.depth.y)*0.5+(position.z/divisor)*(viewport.depth.y-viewport.depth.x)*0.5;
     gl_Position=wroteOutput ? vec4((screen*viewport.scale-vec2(1.0))*divisor,viewport.depthEnabled!=0.0 ? windowDepth*divisor : 0.0,divisor) : vec4(2.0,2.0,2.0,1.0);
-    for(int i=0;i<16;++i) { int p=viewport.inputParams[i/4][i%4]; inputs[i]=p>=0 ? parameters[p] : vec4(0.0); }
-}
-)";
+    vec4 inputs[16]; for(int i=0;i<16;++i) { int p=viewport.inputParams[i/4][i%4]; inputs[i]=p>=0 ? parameters[p] : vec4(0.0); }
+)" + interfaceCopies() + "}\n";
             else
                 result.source += "if(!wroteOutput||killed) discard;\n}\n";
         } catch (const std::runtime_error &error) {
@@ -1296,9 +1316,9 @@ vec3 cubeDirectionReference(vec3 coord) {
         return result;
     }
     FragmentShader lowerFragmentShader(const Program &program, std::span<const TextureType> resourceTypes, bool onlyColorZero, unsigned colorExport,
-                                       unsigned positionRegister, unsigned frontFace)
+                                       unsigned positionRegister, unsigned frontFace, unsigned linearInputs)
     {
-        return lowerShader(program, resourceTypes, false, onlyColorZero, colorExport, 0, {}, nullptr, positionRegister, frontFace);
+        return lowerShader(program, resourceTypes, false, onlyColorZero, colorExport, 0, {}, nullptr, positionRegister, frontFace, linearInputs);
     }
     FragmentShader lowerStreamOutShader(const Program &program, const std::array<unsigned, 4> &strides, const UniformBufferWindows &bufferWindows)
     {

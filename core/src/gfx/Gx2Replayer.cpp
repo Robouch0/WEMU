@@ -2173,14 +2173,16 @@ namespace Core::Gfx {
         while (!resourceTypes.empty() && resourceTypes.back() == Latte::TextureType::TwoD)
             resourceTypes = resourceTypes.first(resourceTypes.size() - 1);
         if (!m_psShader || resourceTypes.size() > 32)
-            return m_fragmentShaderCache.get(psProgram(), resourceTypes, onlyColorZero, colorExport, m_pixelPositionRegister, m_pixelFrontFace);
+            return m_fragmentShaderCache.get(psProgram(), resourceTypes, onlyColorZero, colorExport, m_pixelPositionRegister, m_pixelFrontFace,
+                                             m_pixelLinearInputs);
         std::uint64_t types{};
         for (std::size_t i = 0; i < resourceTypes.size(); ++i)
             types |= std::uint64_t(resourceTypes[i]) << (i * 2);
-        auto &shader = m_psShader->fragmentShaders[{types, onlyColorZero, colorExport, m_pixelPositionRegister, m_pixelFrontFace}];
+        auto &shader =
+                m_psShader->fragmentShaders[{types, onlyColorZero, colorExport, m_pixelPositionRegister, m_pixelFrontFace, m_pixelLinearInputs}];
         if (!shader)
             shader = m_fragmentShaderCache.get(m_psShader->words, resourceTypes, onlyColorZero, colorExport, m_pixelPositionRegister,
-                                               m_pixelFrontFace);
+                                               m_pixelFrontFace, m_pixelLinearInputs);
         return shader;
     }
 
@@ -4020,11 +4022,17 @@ namespace Core::Gfx {
         };
 
         unsigned interpolatedParamCount = textureParam + 1;
+        // Vertex parameters read by SEL_LINEAR pixel inputs interpolate in screen space.
+        std::uint32_t linearParams{};
         for (unsigned i = 0; i < m_pixelInputCount; ++i) {
             const auto semantic = m_pixelInputSemantics[i];
             const auto it = std::find(m_vertexOutputSemantics.begin(), m_vertexOutputSemantics.end(), semantic);
-            if (semantic != 255 && it != m_vertexOutputSemantics.end())
-                interpolatedParamCount = std::max(interpolatedParamCount, unsigned(std::distance(m_vertexOutputSemantics.begin(), it)) + 1);
+            if (semantic != 255 && it != m_vertexOutputSemantics.end()) {
+                const auto param = unsigned(std::distance(m_vertexOutputSemantics.begin(), it));
+                interpolatedParamCount = std::max(interpolatedParamCount, param + 1);
+                if (i < 16 && m_pixelLinearInputs >> i & 1)
+                    linearParams |= 1u << param;
+            }
         }
         auto interpolateParams = [&](const RasterVertex(&rv)[3], const float w0, const float w1, const float w2) {
             const bool affine = rv[0].reciprocalW == rv[1].reciprocalW && rv[1].reciprocalW == rv[2].reciprocalW;
@@ -4033,9 +4041,12 @@ namespace Core::Gfx {
             const float p1 = affine ? w1 : w1 * rv[1].reciprocalW / total;
             const float p2 = affine ? w2 : w2 * rv[2].reciprocalW / total;
             std::array<std::array<float, 4>, 32> out{};
-            for (unsigned p = 0; p < interpolatedParamCount; p++)
+            for (unsigned p = 0; p < interpolatedParamCount; p++) {
+                const bool linear = linearParams >> p & 1;
                 for (int c = 0; c < 4; c++)
-                    out[p][c] = interpolateValue(rv[0].params[p][c], rv[1].params[p][c], rv[2].params[p][c], p0, p1, p2);
+                    out[p][c] = interpolateValue(rv[0].params[p][c], rv[1].params[p][c], rv[2].params[p][c], linear ? w0 : p0, linear ? w1 : p1,
+                                                 linear ? w2 : p2);
+            }
             return out;
         };
 
@@ -4757,10 +4768,16 @@ namespace Core::Gfx {
                     if ((previousDistance < 0) != (currentDistance < 0)) {
                         const auto t = float(previousDistance / (previousDistance - currentDistance));
                         auto intersection = previous;
+                        // Clip-space t is perspective-correct; screen-linear parameters use the
+                        // matching position along the projected edge.
+                        const float previousW = (*previous.clipPosition)[3], currentW = (*current.clipPosition)[3];
+                        const float intersectionW = std::lerp(previousW, currentW, t);
+                        const float screenT = intersectionW != 0.f ? t * currentW / intersectionW : t;
                         for (unsigned c = 0; c < 4; ++c) {
                             (*intersection.clipPosition)[c] = std::lerp((*previous.clipPosition)[c], (*current.clipPosition)[c], t);
                             for (unsigned p = 0; p < interpolatedParamCount; ++p)
-                                intersection.params[p][c] = std::lerp(previous.params[p][c], current.params[p][c], t);
+                                intersection.params[p][c] =
+                                        std::lerp(previous.params[p][c], current.params[p][c], linearParams >> p & 1 ? screenT : t);
                         }
                         intersection.u = std::lerp(previous.u, current.u, t);
                         intersection.v = std::lerp(previous.v, current.v, t);
@@ -6621,6 +6638,7 @@ namespace Core::Gfx {
         state.pixelInputCount = m_pixelInputCount;
         state.pixelPositionRegister = m_pixelPositionRegister;
         state.pixelFrontFace = m_pixelFrontFace;
+        state.pixelLinearInputs = m_pixelLinearInputs;
         state.pixelExportTargets = m_pixelExportTargets;
         state.vertexOutputSemantics = m_vertexOutputSemantics;
         state.pixelInputSemantics = m_pixelInputSemantics;
@@ -6678,6 +6696,7 @@ namespace Core::Gfx {
         m_pixelInputCount = state.pixelInputCount;
         m_pixelPositionRegister = state.pixelPositionRegister;
         m_pixelFrontFace = state.pixelFrontFace;
+        m_pixelLinearInputs = state.pixelLinearInputs;
         m_pixelExportTargets = state.pixelExportTargets;
         m_vertexOutputSemantics = state.vertexOutputSemantics;
         m_pixelInputSemantics = state.pixelInputSemantics;
@@ -7350,8 +7369,14 @@ namespace Core::Gfx {
                         for (unsigned target = 0, next = 0; target < 8; ++target)
                             if (shaderMask >> (target * 4) & 15)
                                 m_pixelExportTargets[next++] = std::uint8_t(target);
-                    for (unsigned i = 0; i < inputCount; ++i)
-                        m_pixelInputSemantics[i] = m_mem->read<std::uint32_t>(sh + 0x14 + i * 4) & 0xFF;
+                    m_pixelLinearInputs = 0;
+                    for (unsigned i = 0; i < inputCount; ++i) {
+                        // SPI_PS_INPUT_CNTL: SEMANTIC in bits 0-7, SEL_LINEAR (screen-space interpolation) in bit 12.
+                        const auto inputCntl = m_mem->read<std::uint32_t>(sh + 0x14 + i * 4);
+                        m_pixelInputSemantics[i] = inputCntl & 0xFF;
+                        if (i < 16 && inputCntl & 0x1000)
+                            m_pixelLinearInputs |= 1u << i;
+                    }
                     auto it = m_psCache.find(sh);
                     if (it == m_psCache.end()) {
                         std::vector<std::uint32_t> prog;
