@@ -853,11 +853,12 @@ namespace Core::Gfx::Latte {
                             constexpr auto resultMask = 127u | (0xFFFu << 9) | (15u << 28);
                             const unsigned resource = (t0 >> 8) & 255, sampler = (t2 >> 15) & 31;
                             if ((t0 & ~infoMask) || (t1 & ~resultMask) || (t1 & 0x30000000) != 0x30000000 || (t2 & 0x7FFF) ||
-                                (resource < resourceTypes.size() && resourceTypes[resource] != TextureType::TwoD))
+                                (resource < resourceTypes.size() && baseType(resourceTypes[resource]) != TextureType::TwoD))
                                 throw std::runtime_error(std::format("unsupported texture size query words={:08X},{:08X},{:08X}", t0, t1, t2));
                             auto query = std::find_if(result.textures.begin(), result.textures.end(), [&](const auto &b) { return b.resource == resource; });
                             if (query == result.textures.end())
-                                query = result.textures.insert(query, {resource, sampler, unsigned(result.textures.size() + 1), TextureType::TwoD});
+                                query = result.textures.insert(query, {resource, sampler, unsigned(result.textures.size() + 1), TextureType::TwoD,
+                                                                       resource < resourceTypes.size() && isSrgb(resourceTypes[resource])});
                             query->sizeQuery = true;
                             body += std::format("{{ uint level=floatBitsToUint({}); uint levels=uint(u.sampling[{}].w); "
                                                 "uvec2 size=level<levels ? max(uvec2(textureSize(tex{},0))>>min(level,31u),uvec2(1u)) : uvec2(0u); "
@@ -911,11 +912,12 @@ namespace Core::Gfx::Latte {
                         auto binding = std::find_if(result.textures.begin(), result.textures.end(),
                                                     [&](const auto &b) { return b.resource == resource && b.sampler == sampler; });
                         if (binding == result.textures.end()) {
-                            const auto type = resource < resourceTypes.size() ? resourceTypes[resource] : TextureType::TwoD;
+                            const auto declared = resource < resourceTypes.size() ? resourceTypes[resource] : TextureType::TwoD;
+                            const auto type = baseType(declared);
                             if (type != TextureType::TwoD && type != TextureType::TwoDArray && type != TextureType::ThreeD &&
                                 type != TextureType::Cube)
                                 throw std::runtime_error("unsupported texture resource type");
-                            result.textures.push_back({resource, sampler, unsigned(result.textures.size() + 1), type});
+                            result.textures.push_back({resource, sampler, unsigned(result.textures.size() + 1), type, isSrgb(declared)});
                             binding = result.textures.end() - 1;
                         }
                         // The host only takes whole offsets where it computes the level: others sample the base level.
@@ -1040,6 +1042,10 @@ namespace Core::Gfx::Latte {
                         } else {
                             body += std::format("{{ vec4 sampled=textureLod(tex{},vec3({}),{});\n", binding->binding, coords, lod);
                         }
+                        // sRGB resources decode texel colour, not depth comparisons or LOD queries;
+                        // a gather returns four red values.
+                        if (binding->srgb && !compare && !lodQuery)
+                            body += texOp == 0x0F ? "sampled=srgbToLinear4(sampled);\n" : "sampled.rgb=srgbToLinear(sampled.rgb);\n";
                         for (unsigned c = 0; c < 4; ++c) {
                             const auto selector = (t1 >> (9 + c * 3)) & 7;
                             if (selector != 7) {
@@ -1315,6 +1321,8 @@ namespace Core::Gfx::Latte {
                             "return (floatBitsToUint(lod)&0x7f800000u)==0x7f800000u ? 0 : int(clamp(floor(lod+0.5),0.0,float(levels-1))); }\n"
                             "vec2 offsetTexelsReference(vec2 uv,vec2 offset,ivec2 size) { return uv+offset/vec2(size); }\n"
                             "float clampReference(float x) { return isnan(x) ? 0.0 : clamp(x,0.0,1.0); }\n"
+                            "vec3 srgbToLinear(vec3 c) { return mix(c/12.92,pow((c+0.055)/1.055,vec3(2.4)),greaterThan(c,vec3(0.04045))); }\n"
+                            "vec4 srgbToLinear4(vec4 c) { return mix(c/12.92,pow((c+0.055)/1.055,vec4(2.4)),greaterThan(c,vec4(0.04045))); }\n"
                             "float minReference(float a,float b) { return isnan(a) ? b : isnan(b) ? a : min(a,b); }\n"
                             "float maxReference(float a,float b) { return isnan(a) ? b : isnan(b) ? a : max(a,b); }\n"
                             "float roundEvenReference(float x) { if(isnan(x)||isinf(x)) return x; float v=roundEven(x); "

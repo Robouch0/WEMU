@@ -73,6 +73,8 @@ namespace Core::Gfx {
         SetAlphaToMask,
         // Cache flush making earlier color or depth writes visible to texture reads: gpr[0] mode.
         Invalidate,
+        // GX2SetTVBuffer / GX2SetDRCBuffer: gpr[0] scan target (1 TV, 4 DRC), gpr[1] surface format.
+        SetScanBuffer,
 
     };
 

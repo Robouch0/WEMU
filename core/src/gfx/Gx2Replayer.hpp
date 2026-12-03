@@ -193,8 +193,10 @@ namespace Core::Gfx {
 
             using ClearColor = std::array<float, 4>;
             static void buildClearFrame(std::vector<std::uint8_t> &frame, const ClearColor &clear, unsigned coveredWidth = 0, unsigned coveredHeight = 0);
-            // Writes the TV image of `s`, stored at `base`, into `frame`; returns its nonzero telemetry.
-            static std::uint32_t scanOut(const Surface &s, const std::uint8_t *base, const ClearColor &clear, std::vector<std::uint8_t> &frame);
+            // Writes the TV image of `s`, stored at `base`, into `frame` as the scan format asks; returns its
+            // nonzero telemetry.
+            static std::uint32_t scanOut(const Surface &s, const std::uint8_t *base, const ClearColor &clear, std::uint32_t scanFormat,
+                                         std::vector<std::uint8_t> &frame);
             Surface parseSurface(std::uint32_t addr);
             Surface parseSurface(const Gx2Command &cmd); // prefers the call-time struct snapshot
             void dumpSurface(const Surface &s, const char *kind, bool force = false);
@@ -655,6 +657,8 @@ namespace Core::Gfx {
             unsigned m_polygonControl{};
             // Fixed-function alpha test (SX_ALPHA_TEST_CONTROL/SX_ALPHA_REF) and alpha to coverage.
             bool m_alphaTest{}, m_alphaToMask{};
+            // Scan buffer formats (GX2SetTVBuffer/GX2SetDRCBuffer): SRGB ones encode the copied image.
+            std::uint32_t m_tvScanFormat{0x1A}, m_drcScanFormat{0x1A};
             unsigned m_alphaFunction{7};
             float m_alphaReference{};
             // The effective test: alpha to coverage on single-sample targets keeps alpha >= 0.5.
@@ -737,6 +741,7 @@ namespace Core::Gfx {
             void noteLinearWrite(const Surface &surface);
             void stageLinearTargets();
             [[nodiscard]] bool colorOnlyEffects();
+            [[nodiscard]] bool decodesSrgb(const Surface &s) const;
             [[nodiscard]] bool rejectsEveryPixel();
             // Current vertex shader + cache keyed by the guest GX2VertexShader struct address.
             std::shared_ptr<ShaderProgram> m_vsShader;
