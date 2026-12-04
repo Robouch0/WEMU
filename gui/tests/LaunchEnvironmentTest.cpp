@@ -41,6 +41,12 @@ int main()
         || environment.value("WEMU_CONTENT_LAYER") != "/games/base content"
         || environment.value("WEMU_SHARED_FONT") != "/fonts/shared font"
         || desktopLaunchEnvironment(inherited, "/base", {}).contains("WEMU_SHARED_FONT")) return 1;
+    if (environment.contains("WEMU_UNTHROTTLED")) return 1;
+    auto unthrottled = inherited;
+    unthrottled.insert("WEMU_UNTHROTTLED", "1");
+    if (desktopLaunchEnvironment(unthrottled, "/base", {}).value("WEMU_UNTHROTTLED") != "1") return 1;
+    unthrottled.insert("WEMU_UNTHROTTLED", "0");
+    if (desktopLaunchEnvironment(unthrottled, "/base", {}).contains("WEMU_UNTHROTTLED")) return 1;
     inherited.insert("QT_WEMU_INPUT_TRACE", "1");
     if (desktopLaunchEnvironment(inherited, "/base", {}).value("WEMU_VPAD_TRACE") != "1") return 1;
     const auto native = desktopLaunchEnvironment(inherited, "/base", {}, true, "/private/cache with spaces");
