@@ -19,6 +19,9 @@
 #include "cpu/memory/Memory.hpp"
 #include "cpu/types/Instruction.hpp"
 
+// Callouts.cpp and X64Jit.cpp are only compiled for the x86-64 JIT (Linux x86-64).
+#ifdef WEMU_HAS_X64_JIT
+
 namespace {
     constexpr std::uint32_t App = Core::Memory::MemoryMap::ApplicationCode;
     constexpr std::uint32_t Pc = 0x1000; // guest PC relative to the code base
@@ -200,3 +203,5 @@ TEST_F(JitCalloutTest, EveryInstructionDecodesToItselfAndRunsTheSameThroughItsCa
     EXPECT_GT(compared, 400u) << "most instructions must run, not fault";
     RecordProperty("faulted", static_cast<int>(faulted));
 }
+
+#endif // WEMU_HAS_X64_JIT
