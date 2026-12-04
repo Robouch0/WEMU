@@ -6,10 +6,10 @@ Cafe OS en HLE). Ces règles valent pour toute session d'optimisation.
 ## Branches
 
 - `dev` : projet principal (Linux d'abord).
-- `macos` : branche longue durée pour le travail dédié macOS / Apple Silicon.
+- `feat/macos-native-build` : branche longue durée pour le travail dédié macOS / Apple Silicon.
   On y merge `dev` régulièrement (`git merge dev`), jamais l'inverse sans
   décision explicite. Les optimisations spécifiques macOS se font ici.
-- Une amélioration générique (toutes plateformes) faite sur `macos` doit rester
+- Une amélioration générique (toutes plateformes) faite sur `feat/macos-native-build` doit rester
   isolée dans son propre commit, pour pouvoir la cherry-pick vers `dev`.
 
 ## Build et lancement
