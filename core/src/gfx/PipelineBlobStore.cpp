@@ -177,7 +177,12 @@ namespace Core::Gfx {
             if (name.size() != 20 || !name.ends_with(".bin") || ::fstatat(m_directory, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) ||
                 !S_ISREG(info.st_mode))
                 continue;
-            blobs.push_back({info.st_mtim, std::uint64_t(info.st_size), entry->d_name});
+#if defined(__APPLE__)
+            const timespec modified = info.st_mtimespec; // Darwin's name for st_mtim
+#else
+            const timespec modified = info.st_mtim;
+#endif
+            blobs.push_back({modified, std::uint64_t(info.st_size), entry->d_name});
             total += std::uint64_t(info.st_size);
         }
         ::closedir(entries);
