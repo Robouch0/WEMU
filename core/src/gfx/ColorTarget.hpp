@@ -8,13 +8,102 @@
 #include <cstring>
 
 namespace Core::Gfx {
-    enum class ColorFormat { RGBA8, RGBA32Float, R11G11B10Float };
-    constexpr unsigned colorElementBytes(ColorFormat format) { return format == ColorFormat::RGBA32Float ? 16u : 4u; }
-    // 0x820 (R16G16B16A16_FLOAT) stays RGBA8: MK8 renders its environment probe in that format, and
-    // keeping its HDR range overexposed every reflection compared with the console's output.
+    enum class ColorFormat { RGBA8, RGBA32Float, R11G11B10Float, RG32Float, R32Float, R16Float, RG16Float, RGBA16Float };
+    constexpr unsigned colorElementBytes(ColorFormat format)
+    {
+        switch (format) {
+            case ColorFormat::RGBA32Float:
+                return 16;
+            case ColorFormat::RG32Float:
+            case ColorFormat::RGBA16Float:
+                return 8;
+            case ColorFormat::R16Float:
+                return 2;
+            default:
+                return 4;
+        }
+    }
+    // Float formats keep their own range and precision. Eight bits per channel clamped HDR values
+    // and quantized depths: MK8's shadow maps (0x81E, 0x80E) turned into bands and saw teeth, and
+    // its half-float lighting and tone data (0x806, 0x810, 0x820) burnt highlights yellow.
     constexpr ColorFormat colorFormat(unsigned gx2Format)
     {
-        return gx2Format == 0x823 ? ColorFormat::RGBA32Float : gx2Format == 0x816 ? ColorFormat::R11G11B10Float : ColorFormat::RGBA8;
+        switch (gx2Format) {
+            case 0x823:
+                return ColorFormat::RGBA32Float;
+            case 0x816:
+                return ColorFormat::R11G11B10Float;
+            case 0x81E:
+                return ColorFormat::RG32Float;
+            case 0x80E:
+                return ColorFormat::R32Float;
+            case 0x806:
+                return ColorFormat::R16Float;
+            case 0x810:
+                return ColorFormat::RG16Float;
+            case 0x820:
+                return ColorFormat::RGBA16Float;
+            default:
+                return ColorFormat::RGBA8;
+        }
+    }
+    // Stored channels; missing ones read as 0 (and alpha as 1).
+    constexpr unsigned colorChannels(ColorFormat format)
+    {
+        switch (format) {
+            case ColorFormat::R32Float:
+            case ColorFormat::R16Float:
+                return 1;
+            case ColorFormat::RG32Float:
+            case ColorFormat::RG16Float:
+                return 2;
+            case ColorFormat::R11G11B10Float:
+                return 3;
+            default:
+                return 4;
+        }
+    }
+    constexpr bool halfFloatFormat(ColorFormat format)
+    {
+        return format == ColorFormat::R16Float || format == ColorFormat::RG16Float || format == ColorFormat::RGBA16Float;
+    }
+    inline float decodeHalf(std::uint16_t bits)
+    {
+        const std::uint32_t sign = std::uint32_t(bits & 0x8000u) << 16, exponent = (bits >> 10) & 0x1F, mantissa = bits & 0x3FF;
+        if (!exponent) {
+            const float value = std::ldexp(float(mantissa), -24);
+            return sign ? -value : value;
+        }
+        if (exponent == 31)
+            return std::bit_cast<float>(sign | 0x7F800000u | (mantissa << 13));
+        return std::bit_cast<float>(sign | ((exponent + 112) << 23) | (mantissa << 13));
+    }
+    // Round to nearest even; overflow becomes infinity, NaN stays NaN.
+    inline std::uint16_t encodeHalf(float value)
+    {
+        const auto bits = std::bit_cast<std::uint32_t>(value);
+        const std::uint16_t sign = std::uint16_t((bits >> 16) & 0x8000u);
+        const std::uint32_t exponent = (bits >> 23) & 0xFF, mantissa = bits & 0x7FFFFF;
+        if (exponent == 0xFF)
+            return std::uint16_t(sign | 0x7C00u | (mantissa ? 0x200u | (mantissa >> 13) : 0u));
+        const int unbiased = int(exponent) - 127;
+        if (unbiased > 15)
+            return std::uint16_t(sign | 0x7C00u);
+        if (unbiased >= -14) {
+            std::uint32_t half = (std::uint32_t(unbiased + 15) << 10) | (mantissa >> 13);
+            const std::uint32_t rest = mantissa & 0x1FFF;
+            half += rest > 0x1000 || (rest == 0x1000 && (half & 1)); // a carry correctly reaches the exponent
+            return std::uint16_t(sign | half);
+        }
+        if (unbiased < -25)
+            return sign;
+        // Subnormal: the implicit one joins the mantissa before rounding.
+        const std::uint32_t full = mantissa | 0x800000u;
+        const unsigned shift = unsigned(-unbiased - 14 + 13);
+        std::uint32_t half = full >> shift;
+        const std::uint32_t rest = full & ((1u << shift) - 1), halfway = 1u << (shift - 1);
+        half += rest > halfway || (rest == halfway && (half & 1));
+        return std::uint16_t(sign | half);
     }
     // Unsigned five-bit exponent, bias 15; R/G have six fraction bits, B has five.
     inline float decodeUnsignedFloat(unsigned bits, unsigned fractionBits)
@@ -82,8 +171,13 @@ namespace Core::Gfx {
                     std::uint32_t(bytes[0]) | (std::uint32_t(bytes[1]) << 8) | (std::uint32_t(bytes[2]) << 16) | (std::uint32_t(bytes[3]) << 24);
             return {decodeUnsignedFloat(bits & 0x7FF, 6), decodeUnsignedFloat((bits >> 11) & 0x7FF, 6), decodeUnsignedFloat(bits >> 22, 5), 1.f};
         }
-        std::array<float, 4> value;
-        std::memcpy(value.data(), bytes, sizeof(value));
+        std::array<float, 4> value{0, 0, 0, 1};
+        if (halfFloatFormat(format)) {
+            for (unsigned c = 0; c < colorChannels(format); ++c)
+                value[c] = decodeHalf(std::uint16_t(bytes[c * 2] | (bytes[c * 2 + 1] << 8)));
+            return value;
+        }
+        std::memcpy(value.data(), bytes, colorChannels(format) * sizeof(float));
         return value;
     }
     inline void writeFloatColor(std::uint8_t *bytes, const std::array<float, 4> &value, unsigned mask, ColorFormat format = ColorFormat::RGBA32Float)
@@ -98,7 +192,16 @@ namespace Core::Gfx {
                 bytes[b] = bits >> (b * 8);
             return;
         }
-        for (unsigned c = 0; c < 4; ++c)
+        if (halfFloatFormat(format)) {
+            for (unsigned c = 0; c < colorChannels(format); ++c)
+                if (mask & (1u << c)) {
+                    const auto half = encodeHalf(value[c]);
+                    bytes[c * 2] = std::uint8_t(half);
+                    bytes[c * 2 + 1] = std::uint8_t(half >> 8);
+                }
+            return;
+        }
+        for (unsigned c = 0; c < colorChannels(format); ++c)
             if (mask & (1u << c))
                 std::memcpy(bytes + c * sizeof(float), &value[c], sizeof(float));
     }

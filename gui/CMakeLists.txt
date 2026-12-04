@@ -28,6 +28,7 @@ qt_add_executable(appgui
     src/input/InputManager.cpp
     src/input/MenuKeyBridge.cpp
     src/input/InputProfileManager.cpp
+    src/input/PlayerSeats.cpp
     src/library/TitleScanner.cpp
     src/emulator/EmulatorLauncher.cpp
     src/emulator/GameView.cpp
@@ -54,6 +55,7 @@ target_sources(appgui PRIVATE
         src/input/InputProfile.hpp
         src/input/ControllerMapping.hpp
         src/input/InputProfileManager.hpp
+        src/input/PlayerSeats.hpp
         src/library/TitleScanner.hpp
         src/preview/GamePreviews.hpp
         src/preview/PreviewFrames.hpp
@@ -94,6 +96,7 @@ qt_add_qml_module(appgui
         qml/components/SettingsGeneralTab.qml
         qml/components/SettingsLiveInput.qml
         qml/components/SettingsControllersTab.qml
+        qml/components/SettingsPlayersTab.qml
         qml/components/SessionMenuButton.qml
         qml/components/ControllerPreview.qml
         qml/components/ControllerButton.qml
@@ -197,6 +200,10 @@ target_include_directories(wemu_preview_frames_tests PRIVATE src/preview)
 target_link_libraries(wemu_preview_frames_tests PRIVATE Qt6::Gui gtest_main)
 add_test(NAME wemu_preview_frames_tests COMMAND wemu_preview_frames_tests)
 
+add_executable(wemu_player_seats_tests tests/PlayerSeatsTest.cpp src/input/PlayerSeats.cpp src/input/PlayerSeats.hpp)
+target_include_directories(wemu_player_seats_tests PRIVATE src/input)
+target_link_libraries(wemu_player_seats_tests PRIVATE Qt6::Core gtest_main)
+add_test(NAME wemu_player_seats_tests COMMAND wemu_player_seats_tests)
 add_executable(wemu_input_profile_tests tests/InputProfileManagerTest.cpp src/input/InputProfileManager.cpp src/input/InputProfileManager.hpp)
 target_include_directories(wemu_input_profile_tests PRIVATE src/input)
 target_link_libraries(wemu_input_profile_tests PRIVATE Qt6::Core gtest_main)

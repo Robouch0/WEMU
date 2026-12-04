@@ -47,6 +47,15 @@ QString SDLGamepadInput::displayName() const
     return controllerName ? QString::fromUtf8(controllerName) : QStringLiteral("Controller");
 }
 
+QString SDLGamepadInput::guid() const
+{
+    if (!m_controller)
+        return {};
+    char text[33]{};
+    SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(m_controller)), text, sizeof(text));
+    return QString::fromLatin1(text);
+}
+
 SDL_JoystickID SDLGamepadInput::instanceId() const
 {
     return m_instanceId;

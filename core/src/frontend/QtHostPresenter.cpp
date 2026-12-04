@@ -79,11 +79,36 @@ namespace Core::Frontend {
                     m_stopping = true;
             } else if (type == quint32(WemuSession::Type::Gamepad)) {
                 m_gamepad = WemuSession::readGamepad(stream);
+            } else if (type == quint32(WemuSession::Type::Controllers)) {
+                const auto controllers = WemuSession::readControllers(stream);
+                for (std::size_t channel = 0; channel < controllers.size(); ++channel) {
+                    if (controllers[channel] == m_controllers[channel])
+                        continue;
+                    // A stalled guest keeps the most recent transitions, like Action::Buttons.
+                    constexpr std::size_t maximumSamples = 32;
+                    auto &samples = m_controllerSamples[channel];
+                    if (samples.size() == maximumSamples)
+                        samples.pop_front();
+                    samples.push_back(controllers[channel]);
+                    m_controllers[channel] = controllers[channel];
+                }
             } else
                 throw std::runtime_error("Unexpected session control message");
             if (stream.status() != QDataStream::Ok || !stream.atEnd())
                 throw std::runtime_error("Invalid session control payload");
         }
+    }
+
+    Gfx::ControllerState QtHostPresenter::takeController(std::size_t channel)
+    {
+        if (channel >= m_controllers.size())
+            return {};
+        auto &samples = m_controllerSamples[channel];
+        if (samples.empty())
+            return m_controllers[channel];
+        const auto state = samples.front();
+        samples.pop_front();
+        return state;
     }
 
     std::vector<QtHostPresenter::Command> QtHostPresenter::poll(std::chrono::milliseconds wait)

@@ -7,6 +7,7 @@
 #include "gfx/Gx2CommandStream.hpp"
 #include "gfx/Gx2Replayer.hpp"
 #include "gfx/LatteSurfaceLayout.hpp"
+#include "gfx/PrimitiveAssembly.hpp"
 #include "gfx/SpirvCompiler.hpp"
 #include "gfx/SurfaceLayout.hpp"
 #include "gfx/TextureFormat.hpp"
@@ -97,6 +98,57 @@ TEST_F(Gx2CaptureTest, RenderedImageSurvivesCompatibleFormatViews)
         native.replay(gx2Stream(), &cpu->m_memory);
         EXPECT_EQ(native.framebuffer(), pixels);
     }
+}
+
+TEST_F(Gx2CaptureTest, SrgbScanBuffersEncodeTheCopiedColorBuffer)
+{
+    // GX2SetTVBuffer with an SRGB format makes CopyColorBufferToScanBuffer encode the linear colour
+    // buffer (MK8 does this): the display receives sRGB bytes.
+    using namespace Core::Gfx;
+    constexpr unsigned color = 0x28001000, image = 0x28010000;
+    for (const unsigned scanFormat: {0x1Au, 0x41Au}) {
+        SCOPED_TRACE(scanFormat);
+        gx2Stream().clear();
+        cpu->m_gpr[3] = 0x30000000;
+        cpu->m_gpr[4] = 0x708000;
+        cpu->m_gpr[5] = 3;
+        cpu->m_gpr[6] = scanFormat;
+        cpu->m_gpr[7] = 2;
+        call("GX2SetTVBuffer");
+        ASSERT_EQ(gx2Stream().commands().back().type, Gx2Cmd::SetScanBuffer);
+        EXPECT_EQ(gx2Stream().commands().back().gpr[0], 1u);
+        EXPECT_EQ(gx2Stream().commands().back().gpr[1], scanFormat);
+        surface(color, image, 256, 8, 8, 8, 1);
+        cpu->m_gpr[3] = color;
+        cpu->m_fpr[1] = .5;
+        cpu->m_fpr[2] = 0;
+        cpu->m_fpr[3] = 1;
+        cpu->m_fpr[4] = 1;
+        call("GX2ClearColor");
+        cpu->m_gpr[3] = color;
+        cpu->m_gpr[4] = 1;
+        call("GX2CopyColorBufferToScanBuffer");
+        gx2Stream().push(Gx2Command{Gx2Cmd::SwapScanBuffers});
+        Gx2Replayer reference;
+        reference.replay(gx2Stream(), &cpu->m_memory);
+        const auto &pixels = reference.framebuffer();
+        ASSERT_GE(pixels.size(), 4u);
+        // Linear .5 (byte 128) encodes to 188; black and white are fixed points.
+        EXPECT_EQ((std::array{pixels[0], pixels[1], pixels[2]}),
+                  (scanFormat == 0x41A ? std::array<std::uint8_t, 3>{188, 0, 255} : std::array<std::uint8_t, 3>{128, 0, 255}));
+        if (std::getenv("WEMU_TEST_VULKAN") && SpirvCompiler::available()) {
+            Gx2Replayer native;
+            native.setRasterBackend(std::make_shared<VulkanRasterBackend>(true, true));
+            native.replay(gx2Stream(), &cpu->m_memory);
+            EXPECT_EQ(native.framebuffer(), pixels);
+        }
+    }
+    // The GamePad buffer is recorded for its own scan target.
+    gx2Stream().clear();
+    cpu->m_gpr[6] = 0x41A;
+    call("GX2SetDRCBuffer");
+    ASSERT_EQ(gx2Stream().commands().back().type, Gx2Cmd::SetScanBuffer);
+    EXPECT_EQ(gx2Stream().commands().back().gpr[0], 4u);
 }
 
 TEST_F(Gx2CaptureTest, HiZSizeCoversDepthTilesAndScalesWithSurfaceSize)
@@ -794,6 +846,54 @@ TEST_F(Gx2CaptureTest, SubmittedBufferVersionsDetectChangesInEveryByteAndPartial
     }
 }
 
+TEST_F(Gx2CaptureTest, SubmittedMultiPageBuffersFollowEveryWrittenPage)
+{
+    // A capture copies only the pages written since the version it refreshes, which is several
+    // captures old once replay has released it: every capture must match memory, and versions
+    // replay still holds keep their bytes.
+    constexpr std::uint32_t address = 0x28010800, bytes = 4 * 4096; // partial first and last pages
+    const auto fill = [&](std::uint32_t from, std::uint32_t to, std::uint32_t seed) {
+        for (auto at = from; at < to; at += 4)
+            cpu->m_memory.write<std::uint32_t>(address + at, seed + at);
+    };
+    fill(0, bytes + 16, 0);
+    Core::Gfx::Gx2Command bind{Core::Gfx::Gx2Cmd::SetAttribBuffer};
+    bind.gpr = {0, bytes, 4, address};
+    Core::Gfx::Gx2CommandStream stream;
+    stream.push(bind);
+    Core::Gfx::Gx2BufferSnapshots cache;
+    struct Held {
+            Core::Gfx::Gx2BufferSnapshot snapshot;
+            std::vector<std::uint8_t> expected;
+    };
+    std::vector<Held> held;
+    const auto capture = [&] {
+        cache.capture(stream, cpu->m_memory);
+        ASSERT_EQ(stream.bufferSnapshots().size(), 1u);
+        const auto &snapshot = std::as_const(stream).bufferSnapshots()[0];
+        ASSERT_EQ(snapshot.bytes, bytes + 16);
+        const auto *memory = cpu->m_memory.hostPtr(address, snapshot.bytes);
+        held.push_back({snapshot, {memory, memory + snapshot.bytes}});
+        for (const auto &[version, expected]: held)
+            EXPECT_EQ(std::memcmp(std::as_const(version.data).data(), expected.data(), expected.size()), 0);
+    };
+    ASSERT_NO_FATAL_FAILURE(capture());
+    fill(2 * 4096, 3 * 4096, 1000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    fill(0, 16, 2000);
+    fill(bytes - 8, bytes + 16, 3000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    held.erase(held.begin(), held.begin() + 2); // replay releases the two oldest versions
+    fill(3 * 4096 + 100, 3 * 4096 + 200, 4000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    held.clear();
+    fill(4096, 4096 + 4, 5000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    const auto version = held.back().snapshot.hash;
+    ASSERT_NO_FATAL_FAILURE(capture());
+    EXPECT_EQ(held.back().snapshot.hash, version); // unchanged memory keeps its version
+}
+
 TEST_F(Gx2CaptureTest, SubmittedBuffersDetectStoresWithoutWriteTracking)
 {
     constexpr std::uint32_t address = 0x28010000;
@@ -1157,6 +1257,21 @@ TEST_F(Gx2CaptureTest, DefaultAllocatedTextureCopyRoundTrip)
         EXPECT_EQ(cpu->m_memory.read<std::uint32_t>(0x28030000 + i * 4), 0xABCD0000 + i);
 }
 
+TEST(PrimitiveAssemblyTest, RestartIndexSplitsStripsAndFansWithFreshWinding)
+{
+    using namespace Core::Gfx;
+    constexpr std::uint32_t R = 0xFFFF;
+    // Two strips: the second starts its winding over instead of continuing the first.
+    const std::vector<std::uint32_t> strip{0, 1, 2, 3, R, 4, 5, 6, R, 7, 8};
+    EXPECT_EQ(restartTriangleList(6, strip, R), (std::vector<std::uint32_t>{0, 1, 2, 2, 1, 3, 4, 5, 6}));
+    // Fans restart around a new center; an empty run (two restarts in a row) adds nothing.
+    const std::vector<std::uint32_t> fan{0, 1, 2, 3, R, R, 4, 5, 6};
+    EXPECT_EQ(restartTriangleList(5, fan, R), (std::vector<std::uint32_t>{0, 1, 2, 0, 2, 3, 4, 5, 6}));
+    // Without a restart index the list matches plain assembly.
+    const std::vector<std::uint32_t> plain{9, 8, 7, 6};
+    EXPECT_EQ(restartTriangleList(6, plain, R), (std::vector<std::uint32_t>{9, 8, 7, 7, 8, 6}));
+}
+
 TEST(SurfaceLayoutTest, ThinTileAddressesFitAllocatedPlanes)
 {
     using namespace Core::Gfx;
@@ -1186,6 +1301,132 @@ TEST_F(Gx2CaptureTest, TextureCopyMacroTileRoundTrip)
     copySurface(TILED, DST);
     for (unsigned i = 0; i < 512; i++)
         EXPECT_EQ(cpu->m_memory.read<std::uint32_t>(0x28030000 + i * 4), 0xABCD0000 + i);
+}
+
+TEST_F(Gx2CaptureTest, TextureCopyMovesCompressedMipLevelsAndCubeFaces)
+{
+    // Upload path of block-compressed textures: a linear staging surface copied level by level
+    // (and face by face) into a tiled texture, then read back the same way.
+    constexpr std::uint32_t STAGING = 0x28001000, TEXTURE = 0x28002000, BACK = 0x28003000;
+    const auto layout = [&](std::uint32_t header, std::uint32_t dim, std::uint32_t tile, std::uint32_t image, std::uint32_t mips) {
+        surface(header, 0, 0, 64, 64, 0, tile);
+        cpu->m_memory.write<std::uint32_t>(header, dim);
+        cpu->m_memory.write<std::uint32_t>(header + 0xC, dim == 3 ? 6 : 1);
+        cpu->m_memory.write<std::uint32_t>(header + 0x10, 3);
+        cpu->m_memory.write<std::uint32_t>(header + 0x14, 0x33); // BC3: 16-byte blocks
+        cpu->m_gpr[3] = header;
+        call("GX2CalcSurfaceSizeAndAlignment");
+        cpu->m_memory.write<std::uint32_t>(header + 0x24, image);
+        cpu->m_memory.write<std::uint32_t>(header + 0x2C, mips);
+    };
+    const auto copy = [&](std::uint32_t source, std::uint32_t level, std::uint32_t slice, std::uint32_t dest, std::uint32_t destSlice) {
+        cpu->m_gpr[3] = source;
+        cpu->m_gpr[4] = cpu->m_gpr[7] = level;
+        cpu->m_gpr[5] = slice;
+        cpu->m_gpr[6] = dest;
+        cpu->m_gpr[8] = destSlice;
+        call("GX2CopySurface");
+    };
+    layout(STAGING, 1, 16, 0x28100000, 0x28110000);
+    layout(TEXTURE, 3, 4, 0x28200000, 0x28300000);
+    layout(BACK, 1, 16, 0x28400000, 0x28410000);
+    ASSERT_EQ(cpu->m_memory.read<std::uint32_t>(TEXTURE + 0x30), 4u);
+    ASSERT_GT(cpu->m_memory.read<std::uint32_t>(TEXTURE + 0x28), 0u);
+    // Level 1 is 8x8 blocks, level 2 4x4, stored back to back in the linear mip chain.
+    const auto word = [](std::uint32_t level, std::uint32_t face, std::uint32_t i) { return (level << 24) | (face << 16) | i; };
+    const std::array<std::uint32_t, 3> mipOffset{0, 0, 8 * 8 * 16};
+    for (std::uint32_t face = 0; face < 6; ++face)
+        for (std::uint32_t level = 0; level < 3; ++level) {
+            const std::uint32_t blocks = 16 >> level, words = blocks * blocks * 4;
+            const std::uint32_t base = level ? 0x28110000 + mipOffset[level] : 0x28100000;
+            for (std::uint32_t i = 0; i < words; ++i)
+                cpu->m_memory.write<std::uint32_t>(base + i * 4, word(level, face, i));
+            copy(STAGING, level, 0, TEXTURE, face);
+        }
+    for (std::uint32_t face = 0; face < 6; ++face)
+        for (std::uint32_t level = 0; level < 3; ++level) {
+            copy(TEXTURE, level, face, BACK, 0);
+            const std::uint32_t blocks = 16 >> level, words = blocks * blocks * 4;
+            const std::uint32_t base = level ? 0x28410000 + mipOffset[level] : 0x28400000;
+            for (std::uint32_t i = 0; i < words; ++i)
+                ASSERT_EQ(cpu->m_memory.read<std::uint32_t>(base + i * 4), word(level, face, i)) << "level " << level << " face " << face;
+        }
+}
+
+TEST_F(Gx2CaptureTest, AlphaTestRegistersRecordTheirFunctionAndReference)
+{
+    using namespace Core::Gfx;
+    constexpr std::uint32_t reg = 0x28001000;
+    cpu->m_gpr[3] = reg;
+    cpu->m_gpr[4] = 1;
+    cpu->m_gpr[5] = 6; // GEQUAL
+    cpu->m_fpr[1] = .375;
+    call("GX2InitAlphaTestReg");
+    EXPECT_EQ(cpu->m_memory.read<std::uint32_t>(reg), 6u | (1u << 3));
+    EXPECT_EQ(std::bit_cast<float>(cpu->m_memory.read<std::uint32_t>(reg + 4)), .375f);
+    cpu->m_gpr[3] = reg;
+    call("GX2SetAlphaTestReg");
+    cpu->m_gpr[3] = 0;
+    cpu->m_gpr[4] = 3;
+    cpu->m_fpr[1] = .5;
+    call("GX2SetAlphaTest");
+    cpu->m_gpr[3] = 1;
+    call("GX2SetAlphaToMask");
+    const auto &commands = gx2Stream().commands();
+    ASSERT_GE(commands.size(), 3u);
+    const auto &fromReg = commands[commands.size() - 3], &direct = commands[commands.size() - 2], &mask = commands.back();
+    EXPECT_EQ(fromReg.type, Gx2Cmd::SetAlphaTest);
+    EXPECT_EQ(fromReg.gpr[0], 1u);
+    EXPECT_EQ(fromReg.gpr[1], 6u);
+    EXPECT_EQ(float(fromReg.fpr[0]), .375f);
+    EXPECT_EQ(direct.gpr[0], 0u);
+    EXPECT_EQ(direct.gpr[1], 3u);
+    EXPECT_EQ(mask.type, Gx2Cmd::SetAlphaToMask);
+    EXPECT_EQ(mask.gpr[0], 1u);
+}
+
+TEST_F(Gx2CaptureTest, SurfaceQueriesDescribeLevelsSwizzleAndFormats)
+{
+    constexpr std::uint32_t S = 0x28001000;
+    surface(S, 0, 0, 64, 64, 0, 0);
+    cpu->m_memory.write<std::uint32_t>(S + 0x10, 3);
+    cpu->m_memory.write<std::uint32_t>(S + 0x14, 0x31); // BC1: 8-byte blocks
+    cpu->m_gpr[3] = S;
+    call("GX2CalcSurfaceSizeAndAlignment");
+    const auto query = [&](const char *name, std::uint32_t argument) {
+        cpu->m_gpr[3] = S;
+        cpu->m_gpr[4] = argument;
+        call(name);
+        return std::uint32_t(cpu->m_gpr[3]);
+    };
+    EXPECT_EQ(query("GX2GetSurfaceMipPitch", 0), cpu->m_memory.read<std::uint32_t>(S + 0x3C));
+    EXPECT_EQ(query("GX2GetSurfaceMipSliceSize", 0), cpu->m_memory.read<std::uint32_t>(S + 0x20));
+    for (std::uint32_t level = 1; level < 3; ++level) {
+        const auto layout = Core::Gfx::latteSurfaceLayout(64, 64, 1, 0x31, 1, cpu->m_memory.read<std::uint32_t>(S + 0x30), level);
+        ASSERT_TRUE(layout);
+        EXPECT_EQ(query("GX2GetSurfaceMipPitch", level), layout->pitch);
+        EXPECT_EQ(query("GX2GetSurfaceMipSliceSize", level), layout->imageSize);
+    }
+    EXPECT_EQ(query("GX2GetSurfaceMipPitch", 3), 0u); // Past the last level.
+
+    cpu->m_memory.write<std::uint32_t>(S + 0x30, 4);
+    cpu->m_memory.write<std::uint32_t>(S + 0x34, 0x20000); // Macro tiled down to level 2.
+    query("GX2SetSurfaceSwizzle", 5);
+    EXPECT_EQ(cpu->m_memory.read<std::uint32_t>(S + 0x34), 0x20500u);
+    EXPECT_EQ(query("GX2GetSurfaceSwizzle", 0), 5u);
+    EXPECT_EQ(query("GX2GetSurfaceSwizzleOffset", 1), 0x500u);
+    EXPECT_EQ(query("GX2GetSurfaceSwizzleOffset", 2), 0u);
+
+    const auto format = [&](const char *name, std::uint32_t value) {
+        cpu->m_gpr[3] = value;
+        call(name);
+        return std::uint32_t(cpu->m_gpr[3]);
+    };
+    EXPECT_EQ(format("GX2SurfaceIsCompressed", 0x433), 1u);
+    EXPECT_EQ(format("GX2SurfaceIsCompressed", 0x1A), 0u);
+    EXPECT_EQ(format("GX2GetSurfaceFormatBits", 0x31), 4u);
+    EXPECT_EQ(format("GX2GetSurfaceFormatBits", 0x33), 8u);
+    EXPECT_EQ(format("GX2GetSurfaceFormatBits", 0x1A), 32u);
 }
 
 TEST_F(Gx2CaptureTest, TextureCopyRejectsShortAllocationBeforeWriting)
@@ -2601,6 +2842,179 @@ TEST_F(Gx2CaptureTest, EarlyDepthRejectsPointsAndTrianglesButPreservesDepthExpor
             EXPECT_EQ(reference.framebuffer()[center + 1], 255u);
             EXPECT_EQ(native.framebuffer(), reference.framebuffer());
         }
+    }
+}
+
+TEST_F(Gx2CaptureTest, AlphaTestedDepthOnlyPassesWriteDepthOnlyWhereTheTestPasses)
+{
+    // Cut-out depth pre-passes (MK8's baby eye quads) disable color writes and rely on the alpha
+    // test to shape their depth. A color-only shader is dead without color writes, but its
+    // exported alpha still decides which pixels write depth.
+    using namespace Core::Gfx;
+    constexpr unsigned colorHeader = 0x28009000, depthHeader = 0x2800A000, colorImage = 0x28040000, depthImage = 0x28050000;
+    constexpr unsigned vsHeader = 0x28001000, psHeader = 0x28002000, vertices = 0x28010000;
+    const std::vector<std::uint32_t> vs{60u | (1u << 13) | (1u << 15), (0x27u << 23) | 0x688u, (2u << 13) | (2u << 15),
+                                        (0x28u << 23) | (1u << 21) | 0x688u};
+    const std::vector<std::uint32_t> ps{0, (0x28u << 23) | (1u << 21) | 0x688u}; // exports the interpolated color
+    const auto shader = [&](unsigned header, unsigned offset, unsigned ptr, const auto &words) {
+        for (unsigned off = 0; off < 0x200; off += 4)
+            cpu->m_memory.write<std::uint32_t>(header + off, 0);
+        cpu->m_memory.write<std::uint32_t>(header + offset, words.size() * 4);
+        cpu->m_memory.write<std::uint32_t>(header + offset + 4, ptr);
+        for (unsigned i = 0; i < words.size(); ++i)
+            cpu->m_memory.write<std::uint32_t>(ptr + i * 4, std::byteswap(words[i]));
+    };
+    shader(vsHeader, 0xD0, 0x28007000, vs);
+    shader(psHeader, 0xA4, 0x28008000, ps);
+    cpu->m_memory.write<std::uint32_t>(psHeader + 0x10, 1);
+    const auto record = [&](const char *name, std::initializer_list<unsigned> args) {
+        unsigned r = 3;
+        for (auto arg: args)
+            cpu->m_gpr[r++] = arg;
+        call(name);
+    };
+    const auto mesh = [&](unsigned base, float z, const std::array<float, 4> &value) {
+        const float positions[6][2] = {{-1, 1}, {1, 1}, {-1, -1}, {1, 1}, {1, -1}, {-1, -1}};
+        for (unsigned v = 0; v < 6; ++v) {
+            const std::array<float, 8> data{positions[v][0], positions[v][1], z, 1, value[0], value[1], value[2], value[3]};
+            for (unsigned c = 0; c < 8; ++c)
+                cpu->m_memory.write<std::uint32_t>(base + v * 32 + c * 4, std::bit_cast<std::uint32_t>(data[c]));
+        }
+    };
+    for (const bool alphaTest: {true, false}) {
+        SCOPED_TRACE(alphaTest);
+        gx2Stream().clear();
+        surface(colorHeader, colorImage, 256, 8, 8, 8, 1);
+        surface(depthHeader, depthImage, 10 * 8 * 4, 8, 8, 10, 0);
+        cpu->m_memory.write<std::uint32_t>(depthHeader + 0x14, 0x80E);
+        for (auto &f: cpu->m_fpr)
+            f = 0;
+        cpu->m_fpr[4] = 1;
+        cpu->m_fpr[5] = 1;
+        record("GX2ClearBuffersEx", {colorHeader, depthHeader, 0, 1});
+        record("GX2SetColorBuffer", {colorHeader, 0});
+        record("GX2SetDepthBuffer", {depthHeader});
+        cpu->m_fpr[1] = cpu->m_fpr[2] = cpu->m_fpr[5] = 0;
+        cpu->m_fpr[3] = cpu->m_fpr[4] = 8;
+        cpu->m_fpr[6] = 1;
+        record("GX2SetViewport", {});
+        record("GX2SetScissor", {0, 0, 8, 8});
+        Gx2Command fetch{Gx2Cmd::SetFetchShader};
+        fetch.payload = {0, 0, 0, 0x813, 0, 0, 0x00010203, 3, 1, 0, 16, 0x813, 0, 0, 0x00010203, 3};
+        gx2Stream().push(fetch);
+        record("GX2SetVertexShader", {vsHeader});
+        record("GX2SetPixelShader", {psHeader});
+        record("GX2SetDepthOnlyControl", {1, 1, 1}); // LESS, write
+        // Depth-only pre-pass at window depth .5 exporting alpha 0.
+        record("GX2SetColorControl", {0xCC, 0, 0, 0});
+        cpu->m_fpr[1] = .5;
+        record("GX2SetAlphaTest", {alphaTest ? 1u : 0u, 4}); // GREATER .5
+        record("GX2SetAttribBuffer", {0, 6 * 32, 32, vertices});
+        record("GX2DrawEx", {4, 6, 0, 1});
+        // Visible red quad behind it, at window depth .75.
+        record("GX2SetColorControl", {0xCC, 0, 0, 1});
+        record("GX2SetAlphaTest", {0, 7});
+        record("GX2SetAttribBuffer", {0, 6 * 32, 32, vertices + 0x200});
+        record("GX2DrawEx", {4, 6, 0, 1});
+        record("GX2CopyColorBufferToScanBuffer", {colorHeader, 1});
+        gx2Stream().push(Gx2Command{Gx2Cmd::SwapScanBuffers});
+        mesh(vertices, 0, {0, 1, 0, 0});
+        mesh(vertices + 0x200, .5f, {1, 0, 0, 1});
+        Gx2Replayer reference, native;
+        std::shared_ptr<VulkanRasterBackend> backend;
+        if (std::getenv("WEMU_TEST_VULKAN") && SpirvCompiler::available()) {
+            backend = std::make_shared<VulkanRasterBackend>(true, true);
+            native.setRasterBackend(backend);
+        }
+        reference.replay(gx2Stream(), &cpu->m_memory);
+        native.replay(gx2Stream(), &cpu->m_memory);
+        const auto center = scanOffset(4, 4, 8, 8);
+        ASSERT_GT(reference.framebuffer().size(), center + 3);
+        // Failing pixels leave the cleared depth, so the red quad shows; without the test the
+        // pre-pass occludes it.
+        EXPECT_EQ(reference.framebuffer()[center], alphaTest ? 255u : 0u);
+        EXPECT_EQ(native.framebuffer(), reference.framebuffer());
+    }
+}
+
+TEST_F(Gx2CaptureTest, ColorExportsFillTheTargetsEnabledInTheShaderMask)
+{
+    // Latte hands the i-th color export to the i-th render target with a non-zero CB_SHADER_MASK
+    // nibble. MK8's G-buffer shaders export one color with the mask 0xF0: it is the normal written
+    // to target 1, while target 0 stays bound with its channels masked.
+    using namespace Core::Gfx;
+    constexpr unsigned firstHeader = 0x28009000, secondHeader = 0x2800A000, firstImage = 0x28040000, secondImage = 0x28050000;
+    constexpr unsigned vsHeader = 0x28001000, psHeader = 0x28002000, vertices = 0x28010000;
+    const std::vector<std::uint32_t> vs{60u | (1u << 13) | (1u << 15), (0x27u << 23) | 0x688u, (2u << 13) | (2u << 15),
+                                        (0x28u << 23) | (1u << 21) | 0x688u};
+    const std::vector<std::uint32_t> ps{0, (0x28u << 23) | (1u << 21) | 0x688u}; // exports the interpolated color
+    const auto shader = [&](unsigned header, unsigned offset, unsigned ptr, const auto &words) {
+        for (unsigned off = 0; off < 0x200; off += 4)
+            cpu->m_memory.write<std::uint32_t>(header + off, 0);
+        cpu->m_memory.write<std::uint32_t>(header + offset, words.size() * 4);
+        cpu->m_memory.write<std::uint32_t>(header + offset + 4, ptr);
+        for (unsigned i = 0; i < words.size(); ++i)
+            cpu->m_memory.write<std::uint32_t>(ptr + i * 4, std::byteswap(words[i]));
+    };
+    const auto record = [&](const char *name, std::initializer_list<unsigned> args) {
+        unsigned r = 3;
+        for (auto arg: args)
+            cpu->m_gpr[r++] = arg;
+        call(name);
+    };
+    const float positions[6][2] = {{-1, 1}, {1, 1}, {-1, -1}, {1, 1}, {1, -1}, {-1, -1}};
+    for (unsigned v = 0; v < 6; ++v) {
+        const std::array<float, 8> data{positions[v][0], positions[v][1], 0, 1, 0, 1, 0, 1};
+        for (unsigned c = 0; c < 8; ++c)
+            cpu->m_memory.write<std::uint32_t>(vertices + v * 32 + c * 4, std::bit_cast<std::uint32_t>(data[c]));
+    }
+    for (const unsigned shaderMask: {0xF0u, 0x0Fu}) {
+        SCOPED_TRACE(shaderMask);
+        gx2Stream().clear();
+        shader(vsHeader, 0xD0, 0x28007000, vs);
+        shader(psHeader, 0xA4, 0x28008000, ps);
+        cpu->m_memory.write<std::uint32_t>(psHeader + 0x10, 1);
+        cpu->m_memory.write<std::uint32_t>(psHeader + 0x94, shaderMask); // CB_SHADER_MASK
+        surface(firstHeader, firstImage, 256, 8, 8, 8, 1);
+        surface(secondHeader, secondImage, 256, 8, 8, 8, 1);
+        for (auto &f: cpu->m_fpr)
+            f = 0;
+        cpu->m_fpr[4] = 1;
+        record("GX2ClearColor", {firstHeader});
+        record("GX2ClearColor", {secondHeader});
+        record("GX2SetColorBuffer", {firstHeader, 0});
+        record("GX2SetColorBuffer", {secondHeader, 1});
+        cpu->m_fpr[1] = cpu->m_fpr[2] = cpu->m_fpr[5] = 0;
+        cpu->m_fpr[3] = cpu->m_fpr[4] = 8;
+        cpu->m_fpr[6] = 1;
+        record("GX2SetViewport", {});
+        record("GX2SetScissor", {0, 0, 8, 8});
+        Gx2Command fetch{Gx2Cmd::SetFetchShader};
+        fetch.payload = {0, 0, 0, 0x813, 0, 0, 0x00010203, 3, 1, 0, 16, 0x813, 0, 0, 0x00010203, 3};
+        gx2Stream().push(fetch);
+        record("GX2SetVertexShader", {vsHeader});
+        record("GX2SetPixelShader", {psHeader});
+        record("GX2SetDepthOnlyControl", {0, 0, 7});
+        record("GX2SetColorControl", {0xCC, 0, 0, 1});
+        // Target 0 is masked: only the shader mask decides whether the export reaches target 1.
+        record("GX2SetTargetChannelMasks", {0, 0xF, 0, 0, 0, 0, 0, 0});
+        record("GX2SetAttribBuffer", {0, 6 * 32, 32, vertices});
+        record("GX2DrawEx", {4, 6, 0, 1});
+        record("GX2CopyColorBufferToScanBuffer", {secondHeader, 1});
+        gx2Stream().push(Gx2Command{Gx2Cmd::SwapScanBuffers});
+        Gx2Replayer reference, native;
+        std::shared_ptr<VulkanRasterBackend> backend;
+        if (std::getenv("WEMU_TEST_VULKAN") && SpirvCompiler::available()) {
+            backend = std::make_shared<VulkanRasterBackend>(true, true);
+            native.setRasterBackend(backend);
+        }
+        reference.replay(gx2Stream(), &cpu->m_memory);
+        native.replay(gx2Stream(), &cpu->m_memory);
+        const auto center = scanOffset(4, 4, 8, 8);
+        ASSERT_GT(reference.framebuffer().size(), center + 3);
+        // Green in target 1 only when the mask routes the single export there.
+        EXPECT_EQ(reference.framebuffer()[center + 1], shaderMask == 0xF0 ? 255u : 0u);
+        EXPECT_EQ(native.framebuffer(), reference.framebuffer());
     }
 }
 

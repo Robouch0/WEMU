@@ -31,6 +31,9 @@
 namespace Core::Jit {
     namespace {
         constexpr std::size_t kCodeBytes = std::size_t{256} << 20;
+        // Block bodies fill the start of the code, their out-of-line paths (about 2.5 times as
+        // large, rarely run) the rest.
+        constexpr std::size_t kHotBytes = std::size_t{96} << 20;
         // Upper bound of one block's code (at most 64 instructions); a compile needs this much room.
         constexpr std::size_t kBlockReserve = std::size_t{64} * 1024;
         constexpr std::size_t kStubReserve = 4096;
@@ -111,6 +114,8 @@ namespace Core::Jit {
             std::size_t slotCount{};
             std::uint8_t *codeStart{};
             std::uint8_t *cursor{};
+            std::uint8_t *coldStart{};
+            std::uint8_t *coldCursor{};
             GuestLayout layout{};
             std::uint64_t seenEpoch{~std::uint64_t{0}};
             std::size_t seenHooks{~std::size_t{0}};
@@ -127,6 +132,9 @@ namespace Core::Jit {
             {
                 if (!buffer.valid())
                     return false;
+                // Growing the maps rehashes every block at once, a frame-long stall with 100k blocks.
+                blocks.reserve(kBlockSlots);
+                unlinked.reserve(kBlockSlots);
                 table = reinterpret_cast<TableEntry *>(buffer.data());
                 slots = reinterpret_cast<BlockSlot *>(buffer.data() + kTableBytes);
                 context.gprBase = reinterpret_cast<std::uint8_t *>(&cpu.m_gpr[0]);
@@ -136,6 +144,9 @@ namespace Core::Jit {
                 context.ramBias = reinterpret_cast<std::uint8_t *>(ramBias); // NOLINT(performance-no-int-to-ptr)
                 context.stackHost = cpu.m_memory.hostPtr(Memory::STACK_BASE, Memory::STACK_SIZE);
                 context.slowPages = cpu.m_memory.slowPages();
+                context.lockedCache = cpu.m_memory.lockedCacheData();
+                context.codePages = cpu.m_memory.codePageBits();
+                context.pageWrites = cpu.m_memory.pageWriteCounters();
                 layout.cpu = offset(&cpu);
                 layout.pc = offset(&cpu.m_pc);
                 layout.nextPc = offset(&cpu.m_nextPc);
@@ -160,6 +171,7 @@ namespace Core::Jit {
                     Emitter e(buffer.code(), kStubReserve, layout, stubs);
                     e.emitStubs(stubs, table);
                     codeStart = cursor = buffer.code() + ((e.getSize() + 63) & ~std::size_t{63});
+                    coldStart = coldCursor = buffer.code() + kHotBytes;
                     name(buffer.code(), e.getSize(), "wemu_jit_stubs");
                 }
                 if (!buffer.executable(buffer.code(), kStubReserve))
@@ -240,6 +252,7 @@ namespace Core::Jit {
                 unlinked.clear();
                 slotCount = 0;
                 cursor = codeStart;
+                coldCursor = coldStart;
                 resetTable();
                 ++stats.flushes;
             }
@@ -332,27 +345,37 @@ namespace Core::Jit {
         if (instrs.empty() || (pc & 3))
             return false;
         const auto started = std::chrono::steady_clock::now();
-        if (d.slotCount == kBlockSlots || static_cast<std::size_t>(d.buffer.code() + d.buffer.codeBytes() - d.cursor) < kBlockReserve)
+        if (d.slotCount == kBlockSlots || static_cast<std::size_t>(d.coldStart - d.cursor) < kBlockReserve ||
+            static_cast<std::size_t>(d.buffer.code() + d.buffer.codeBytes() - d.coldCursor) < kBlockReserve)
             d.flush();
         BlockSlot *slot = &d.slots[d.slotCount];
         *slot = {0};
-        if (!d.buffer.writable(d.cursor, kBlockReserve))
+        if (!d.buffer.writable(d.cursor, kBlockReserve) || !d.buffer.writable(d.coldCursor, kBlockReserve))
             return false;
-        std::size_t size = 0;
+        std::size_t hotSize = 0, coldSize = 0, coldOffset = 0;
         std::uint32_t calloutCount = 0;
         std::vector<Link> links;
+        std::vector<std::size_t> offsets;
+        std::vector<std::pair<std::uint32_t, std::size_t>> coldPieces;
         try {
-            Emitter e(d.cursor, kBlockReserve, d.layout, d.stubs);
+            const auto coldAt = static_cast<std::size_t>(d.coldCursor - d.cursor);
+            Emitter e(d.cursor, coldAt + kBlockReserve, d.layout, d.stubs, coldAt);
             e.emitBlock(pc, instrs, stores, slot);
-            size = e.getSize();
+            hotSize = e.hotSize();
+            coldSize = e.coldSize();
+            coldOffset = e.coldOffset();
             links = e.links();
             calloutCount = e.callouts();
+            if (d.perfMap) {
+                offsets = e.instructionOffsets();
+                coldPieces = e.coldOffsets();
+            }
             d.stats.instructions += instrs.size();
             d.stats.callouts += e.callouts();
         } catch (const Xbyak::Error &error) {
             Utils::Log::error("[X64JIT] cannot compile block at 0x{:08X}: {}", pc + Memory::ApplicationCode, error.what());
         }
-        if (!d.buffer.executable(d.cursor, kBlockReserve) || !size)
+        if (!d.buffer.executable(d.cursor, kBlockReserve) || !d.buffer.executable(d.coldCursor, kBlockReserve) || !hotSize)
             return false;
         Impl::Block block{{}, {}, d.cursor, slot, stores};
         block.callouts = calloutCount;
@@ -362,7 +385,28 @@ namespace Core::Jit {
             block.memoryWords.push_back(std::byteswap(instr.raw));
             block.ids.push_back(instr.id);
         }
-        d.name(block.code, size, std::format("ppc_{:08x}", pc + Memory::ApplicationCode));
+        if (d.perfMap && !offsets.empty()) {
+            // One symbol per guest instruction (block, instruction pc, mnemonic), then the block's
+            // out-of-line code, so samples resolve to the instructions that cost them.
+            const auto guestPc = pc + Memory::ApplicationCode;
+            for (std::size_t i = 0; i < offsets.size(); ++i) {
+                const auto end = i + 1 < offsets.size() ? offsets[i + 1] : hotSize;
+                if (end > offsets[i])
+                    d.name(block.code + offsets[i], end - offsets[i],
+                           std::format("ppc_{:08x}+{:08x}_{}", guestPc, guestPc + i * kInstructionBytes, instructionIDToString(instrs[i].id)));
+            }
+            for (std::size_t i = 0; i < coldPieces.size(); ++i) {
+                const auto [index, at] = coldPieces[i];
+                const auto end = i + 1 < coldPieces.size() ? coldPieces[i + 1].second : coldOffset + coldSize;
+                if (end > at)
+                    d.name(block.code + at, end - at,
+                           std::format("ppc_{:08x}+{:08x}_{}_cold", guestPc, guestPc + index * kInstructionBytes,
+                                       index < instrs.size() ? instructionIDToString(instrs[index].id) : "exit"));
+            }
+        } else if (d.perfMap) {
+            d.name(block.code, hotSize, std::format("ppc_{:08x}", pc + Memory::ApplicationCode));
+            d.name(block.code + coldOffset, coldSize, std::format("ppc_{:08x}_cold", pc + Memory::ApplicationCode));
+        }
         d.install(pc, block.code);
         Impl::Block &stored = d.blocks.insert_or_assign(pc, std::move(block)).first->second;
         // Link this block's exits to compiled targets (itself included), and the jumps that
@@ -380,8 +424,9 @@ namespace Core::Jit {
         d.relink(pc, stored, jumps);
         d.patch(jumps);
         ++d.slotCount;
-        d.cursor += (size + 15) & ~std::size_t{15};
-        d.stats.codeBytes += size;
+        d.cursor += (hotSize + 15) & ~std::size_t{15};
+        d.coldCursor += (coldSize + 15) & ~std::size_t{15};
+        d.stats.codeBytes += hotSize + coldSize;
         ++d.stats.compiled;
         d.stats.compileNanoseconds +=
                 static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());

@@ -17,6 +17,13 @@
 #include <thread>
 #include <unistd.h>
 
+#ifdef WEMU_EMBEDDED_GLSLANG
+    #include <SPIRV/GlslangToSpv.h>
+    #include <glslang/Public/ResourceLimits.h>
+    #include <glslang/Public/ShaderLang.h>
+    #include <mutex>
+#endif
+
 extern char **environ;
 
 namespace Core::Gfx {
@@ -99,6 +106,42 @@ namespace Core::Gfx {
                 throw std::runtime_error("Shader tool failed: " + diagnostics(log));
         }
     } // namespace
+
+#ifdef WEMU_EMBEDDED_GLSLANG
+    namespace {
+        // What `glslangValidator -V --target-env vulkan1.0` produces, without launching it (and
+        // without its -Os size pass: drivers optimize the module themselves).
+        std::vector<std::uint32_t> compileEmbedded(ShaderStage stage, std::string_view source)
+        {
+            static std::once_flag initialized;
+            std::call_once(initialized, [] { glslang::InitializeProcess(); });
+            const auto language = stage == ShaderStage::Vertex ? EShLangVertex : stage == ShaderStage::Fragment ? EShLangFragment : EShLangCompute;
+            // EShMessages is a set of bit flags, so combinations are outside its enumerators.
+            // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+            const auto messages = EShMessages(EShMsgSpvRules | EShMsgVulkanRules);
+            glslang::TShader shader(language);
+            const char *text = source.data();
+            const int length = int(source.size());
+            shader.setStringsWithLengths(&text, &length, 1);
+            shader.setEnvInput(glslang::EShSourceGlsl, language, glslang::EShClientVulkan, 100);
+            shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
+            shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
+            if (!shader.parse(GetDefaultResources(), 100, false, messages))
+                throw std::runtime_error(std::string("Shader tool failed: ") + shader.getInfoLog());
+            glslang::TProgram program;
+            program.addShader(&shader);
+            if (!program.link(messages))
+                throw std::runtime_error(std::string("Shader tool failed: ") + program.getInfoLog());
+            std::vector<unsigned> words;
+            glslang::SpvOptions options;
+            options.disableOptimizer = true;
+            glslang::GlslangToSpv(*program.getIntermediate(language), words, &options);
+            if (words.size() < 5 || words[0] != 0x07230203u)
+                throw std::runtime_error("Invalid SPIR-V output");
+            return {words.begin(), words.end()};
+        }
+    } // namespace
+#endif
 
     namespace {
         constexpr char kCacheMagic[8]{'W', 'E', 'M', 'U', 'S', 'P', 'V', '1'};
@@ -240,7 +283,9 @@ namespace Core::Gfx {
 
     bool SpirvCompiler::available() noexcept
     {
-#if defined(WEMU_RUNTIME_GLSLANG) && defined(WEMU_RUNTIME_SPIRV_VAL)
+#if defined(WEMU_EMBEDDED_GLSLANG)
+        return true;
+#elif defined(WEMU_RUNTIME_GLSLANG) && defined(WEMU_RUNTIME_SPIRV_VAL)
         return access(WEMU_RUNTIME_GLSLANG, X_OK) == 0 && access(WEMU_RUNTIME_SPIRV_VAL, X_OK) == 0;
 #else
         return false;
@@ -283,7 +328,31 @@ namespace Core::Gfx {
             result->error = "glslangValidator and spirv-val were not found or are no longer executable";
             return result;
         }
-#if defined(WEMU_RUNTIME_GLSLANG) && defined(WEMU_RUNTIME_SPIRV_VAL)
+#if defined(WEMU_EMBEDDED_GLSLANG)
+        try {
+            result->words = compileEmbedded(stage, source);
+    #if defined(WEMU_RUNTIME_SPIRV_VAL)
+            // The translated shader still passes the validator before any driver sees it.
+            if (access(WEMU_RUNTIME_SPIRV_VAL, X_OK) == 0) {
+                TemporaryDirectory temporary;
+                const auto module = temporary.path / "shader.spv";
+                const auto log = temporary.path / "tool.log";
+                std::ofstream file(module, std::ios::binary);
+                file.write(reinterpret_cast<const char *>(result->words.data()), std::streamsize(result->words.size() * 4));
+                file.close();
+                if (!file)
+                    throw std::runtime_error("Cannot write compiled shader");
+                execute({WEMU_RUNTIME_SPIRV_VAL, "--target-env", "vulkan1.0", module.string()}, log);
+            }
+    #endif
+            result->id = g_nextModuleId++;
+            storeCached(stage, source, *result);
+            return remember(result);
+        } catch (const std::exception &error) {
+            result->words.clear();
+            result->error = error.what();
+        }
+#elif defined(WEMU_RUNTIME_GLSLANG) && defined(WEMU_RUNTIME_SPIRV_VAL)
         try {
             TemporaryDirectory temporary;
             const auto input = temporary.path / (stage == ShaderStage::Vertex     ? "shader.vert"

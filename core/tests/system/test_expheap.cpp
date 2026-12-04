@@ -1,3 +1,7 @@
+#include <map>
+#include <random>
+#include <vector>
+
 #include "TestFixture.hpp"
 #include "cpu/interpreter/SyscallHandler.hpp"
 #include "hle/Coreinit.hpp"
@@ -267,4 +271,83 @@ TEST_F(ExpHeapTest, FrameHeapSizeCanBeAllocated)
     cpu->m_gpr[4] = 0x100;
     call("MEMGetAllocatableSizeForFrmHeapEx");
     EXPECT_EQ(cpu->m_gpr[3], 0u);
+}
+
+// The heap chooses the same first-fit block as a plain address-ordered walk of the free list,
+// from the bottom and from the top (negative alignment), through thousands of fragmenting
+// allocations and coalescing frees.
+TEST_F(ExpHeapTest, FirstFitMatchesAddressOrderedWalkOnFragmentedHeap)
+{
+    constexpr std::uint32_t BASE = 0x29000000, SIZE = 0x400000, DATA = BASE + 0x80;
+    ASSERT_EQ(createHeap(BASE, SIZE), BASE);
+    std::map<std::uint32_t, std::uint32_t> free{{DATA, BASE + SIZE - DATA}}, used;
+    const auto reference = [&](std::uint32_t size, std::int32_t alignSigned) -> std::uint32_t {
+        const bool fromTop = alignSigned < 0;
+        std::uint32_t align = std::max<std::uint32_t>(fromTop ? -alignSigned : alignSigned, 4);
+        size = (std::max(size, 1u) + 3) & ~3u;
+        const auto carve = [&](std::uint32_t start, std::uint32_t len, std::uint32_t p) {
+            free.erase(start);
+            if (p > start)
+                free[start] = p - start;
+            if (start + len > p + size)
+                free[p + size] = start + len - (p + size);
+            used[p] = size;
+            return p;
+        };
+        if (!fromTop) {
+            for (const auto [start, len]: free)
+                if (const auto p = (start + align - 1) & ~(align - 1); p + size <= start + len && p + size > p)
+                    return carve(start, len, p);
+        } else {
+            for (auto it = free.rbegin(); it != free.rend(); ++it)
+                if (const auto end = it->first + it->second; end >= size)
+                    if (const auto p = (end - size) & ~(align - 1); p >= it->first)
+                        return carve(it->first, it->second, p);
+        }
+        return 0;
+    };
+    const auto release = [&](std::uint32_t p) {
+        const auto size = used.at(p);
+        used.erase(p);
+        const auto [at, inserted] = free.emplace(p, size);
+        ASSERT_TRUE(inserted);
+        if (const auto next = std::next(at); next != free.end() && at->first + at->second == next->first) {
+            at->second += next->second;
+            free.erase(next);
+        }
+        if (at != free.begin())
+            if (const auto prev = std::prev(at); prev->first + prev->second == at->first) {
+                prev->second += at->second;
+                free.erase(at);
+            }
+    };
+    std::mt19937 random(1234);
+    std::vector<std::uint32_t> live;
+    for (int step = 0; step < 6000; ++step) {
+        if (live.empty() || random() % 5 < 3) {
+            const std::uint32_t size = random() % 4 ? random() % 0x400 : random() % 0x8000;
+            const std::int32_t alignments[]{4, 8, 0x20, 0x40, 0x100, 0x1000, -4, -0x20, -0x100};
+            const auto align = alignments[random() % std::size(alignments)];
+            const auto expected = reference(size, align);
+            ASSERT_EQ(alloc(BASE, size, std::uint32_t(align)), expected) << "step " << step;
+            if (expected)
+                live.push_back(expected);
+        } else {
+            const auto index = random() % live.size();
+            const auto p = live[index];
+            live[index] = live.back();
+            live.pop_back();
+            release(p);
+            cpu->m_gpr[3] = BASE;
+            cpu->m_gpr[4] = p;
+            call("MEMFreeToExpHeap");
+        }
+    }
+    std::uint32_t total = 0;
+    for (const auto [start, len]: free)
+        total += len;
+    cpu->m_gpr[3] = BASE;
+    call("MEMGetTotalFreeSizeForExpHeap");
+    EXPECT_EQ(cpu->m_gpr[3], total);
+    EXPECT_GT(free.size(), 100u); // the walk really was fragmented
 }

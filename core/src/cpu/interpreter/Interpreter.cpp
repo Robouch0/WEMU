@@ -33,6 +33,9 @@
 Core::Interpreter::Interpreter(Core::Binary binary) : m_binary(std::move(binary)), m_memory(m_binary.m_memory)
 {
     initInstructionMap();
+    // Games decode hundreds of thousands of blocks: growing the cache rehashes every block at
+    // once, which stalled a frame for 16 ms at 170k blocks.
+    m_blockCache.reserve(std::size_t{1} << 19);
     for (const auto &sym: m_binary.symbols)
         if (sym.raw.header.st_value >= 0xC0000000u && !sym.name.empty())
             m_importBySentinel.emplace(sym.raw.header.st_value, &sym.name);
@@ -612,7 +615,9 @@ void Core::Interpreter::run()
             bool ready = jit.prepare(m_pc);
             if (!ready) {
                 const Block &blk = getBlock(instructionDecoder, m_pc);
-                if (!blk.instrs.empty()) {
+                if (blk.jitVisits < kCompileAfterVisits)
+                    ++blk.jitVisits;
+                if (!blk.instrs.empty() && blk.jitVisits == kCompileAfterVisits) {
                     Profile::Scope compiling(Profile::Stage::Compile);
                     std::array<Jit::GuestInstruction, 64> guest;
                     for (std::size_t i = 0; i < blk.instrs.size(); ++i)
@@ -923,6 +928,7 @@ Core::Interpreter::SyscallFn Core::Interpreter::syscallFor(const std::string &na
 {
     if (m_syscallCacheVersion != syscallHandler.version) {
         m_syscallCache.clear();
+        m_symbolSyscalls.clear();
         m_syscallCacheVersion = syscallHandler.version;
     }
     const auto [it, inserted] = m_syscallCache.try_emplace(&name, nullptr);
@@ -931,6 +937,17 @@ Core::Interpreter::SyscallFn Core::Interpreter::syscallFor(const std::string &na
         it->second = found != syscallHandler.syscallTable.end() ? found->second : nullptr;
     }
     return it->second;
+}
+
+Core::Interpreter::SyscallFn Core::Interpreter::syscallForSymbol(std::size_t index, const std::string &name)
+{
+    if (m_syscallCacheVersion == syscallHandler.version && index < m_symbolSyscalls.size() && m_symbolSyscalls[index].name == &name)
+        return m_symbolSyscalls[index].handler;
+    const auto handler = syscallFor(name); // also drops both caches after a registration
+    if (index >= m_symbolSyscalls.size())
+        m_symbolSyscalls.resize(index + 1);
+    m_symbolSyscalls[index] = {&name, handler};
+    return handler;
 }
 
 bool Core::Interpreter::handleBlockException(const Core::Exception &e)

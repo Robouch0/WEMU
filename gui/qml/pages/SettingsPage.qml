@@ -8,7 +8,7 @@ Rectangle {
     color: Theme.bg
     anchors.fill: parent
 
-    readonly property var tabs: [qsTr("General"), qsTr("Appearance"), qsTr("Audio"), qsTr("Controllers"), qsTr("Mobile GamePad")]
+    readonly property var tabs: [qsTr("General"), qsTr("Appearance"), qsTr("Audio"), qsTr("Players"), qsTr("Controllers"), qsTr("Mobile GamePad")]
     readonly property string listeningFor: controllersTab.listeningFor
 
     function leaveTab() {
@@ -28,6 +28,7 @@ Rectangle {
         const next = rail.currentIndex + step
         if (next < 0 || next >= tabs.length) return
         controllersTab.cancelInputModes()
+        playersTab.cancelMove()
         rail.currentIndex = next
         rail.forceActiveFocus()
     }
@@ -176,6 +177,7 @@ Rectangle {
                 Text {
                     Layout.fillWidth: true
                     text: controllersTab.testing ? qsTr("Hold B to exit test mode")
+                        : playersTab.moving ? qsTr("← → move player · A drop · B cancel")
                         : page.listeningFor !== "" ? qsTr("Waiting for a button")
                         : rail.activeFocus ? qsTr("Down open · LB / RB tabs · B library")
                         : qsTr("A select · LB / RB tabs · B back")
@@ -203,6 +205,10 @@ Rectangle {
             SettingsGeneralTab { onLeaveRequested: page.leaveTab() }
             SettingsAppearanceTab { onLeaveRequested: page.leaveTab() }
             SettingsAudioTab { onLeaveRequested: page.leaveTab() }
+            SettingsPlayersTab {
+                id: playersTab
+                onLeaveRequested: page.leaveTab()
+            }
             SettingsControllersTab {
                 id: controllersTab
                 onLeaveRequested: page.leaveTab()

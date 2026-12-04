@@ -6,6 +6,7 @@
 #include <cstring>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 #include "cpu/memory/Memory.hpp"
 #include "gfx/Gx2CommandStream.hpp"
@@ -28,7 +29,7 @@ namespace Core::Gfx {
                             produced.push_back(range);
                 };
                 rememberBindings();
-                for (const auto &command: stream.commands()) {
+                stream.forEachBufferCommand([&](const Gx2Command &command) {
                     if (command.type == Gx2Cmd::SetContextState) {
                         if (m_context)
                             m_contexts[m_context] = m_state;
@@ -64,7 +65,7 @@ namespace Core::Gfx {
                                                    std::uint64_t(command.gpr[3]) + std::uint64_t(count) * (type == 1 || type == 9 ? 4 : 2));
                         }
                     }
-                }
+                });
                 std::sort(requested.begin(), requested.end());
                 std::vector<Range> ranges;
                 for (const auto &[begin, end]: requested) {
@@ -89,7 +90,8 @@ namespace Core::Gfx {
                     const auto generation = memory.writeGeneration(address, bytes);
                     auto &entry = m_entries[key];
                     if (entry.data.empty() || (!generation || generation != entry.generation)) {
-                        if (entry.data.empty() || std::memcmp(source, std::as_const(entry.data).data(), bytes)) {
+                        const bool stamped = generation && memory.pageWriteStamps(address, bytes, m_stamps);
+                        if (differs(entry, source, address, bytes, stamped)) {
                             if (m_bytes + bytes > 128ull * 1024 * 1024) {
                                 // Keep in-flight snapshots alive through their shared owners.
                                 m_entries.clear();
@@ -102,11 +104,14 @@ namespace Core::Gfx {
                             m_bytes += entry.data.empty() ? bytes : 0;
                             // The previous version is usually still being replayed: write into the one
                             // before it, which replay has released, instead of a new zeroed buffer.
-                            if (entry.data.shared())
+                            if (entry.data.shared()) {
                                 std::swap(entry.data, entry.spare);
-                            std::memcpy(entry.data.overwrite((bytes + 3) / 4).data(), source, bytes);
+                                std::swap(entry.dataStamps, entry.spareStamps);
+                            }
+                            refresh(entry.data, entry.dataStamps, source, address, bytes, stamped);
                             entry.hash = ++m_version;
-                        }
+                        } else if (stamped)
+                            entry.dataStamps = m_stamps;
                         entry.generation = generation;
                     }
                     snapshots.push_back({address, bytes, entry.data, entry.hash});
@@ -114,16 +119,66 @@ namespace Core::Gfx {
             }
 
         private:
+            struct Entry;
+            // Calls `visit(offset, bytes)` for the parts of a range on the 4 KiB pages whose write
+            // stamps differ from `stamps`, or for the whole range without comparable stamps.
+            template<typename Visit>
+            bool forChangedPages(const std::vector<std::uint32_t> &stamps, std::uint32_t address, std::size_t bytes, bool stamped,
+                                 const Visit &visit) const
+            {
+                if (!stamped || stamps.size() != m_stamps.size())
+                    return visit(0, bytes);
+                for (std::size_t page = 0; page < m_stamps.size(); ++page) {
+                    if (stamps[page] == m_stamps[page])
+                        continue;
+                    const auto from = page ? (std::size_t(address >> 12) + page) * 4096 - address : 0;
+                    const auto to = std::min(bytes, (std::size_t(address >> 12) + page + 1) * 4096 - address);
+                    if (visit(from, to - from))
+                        return true;
+                }
+                return false;
+            }
+            // Whether memory differs from the latest version: only pages written since it was
+            // copied can (a frame writes a few percent of the pages of its dynamic buffers).
+            bool differs(const Entry &entry, const std::uint8_t *source, std::uint32_t address, std::size_t bytes, bool stamped) const
+            {
+                if (entry.data.empty())
+                    return true;
+                const auto *copy = reinterpret_cast<const std::uint8_t *>(std::as_const(entry.data).data());
+                return forChangedPages(entry.dataStamps, address, bytes, stamped, [&](std::size_t offset, std::size_t length) {
+                    return std::memcmp(source + offset, copy + offset, length) != 0;
+                });
+            }
+            // Brings a version up to date with memory, copying only the pages written since it was
+            // copied when it is not shared and its stamps are comparable.
+            void refresh(Gx2Payload &data, std::vector<std::uint32_t> &stamps, const std::uint8_t *source, std::uint32_t address, std::size_t bytes,
+                         bool stamped)
+            {
+                const auto words = (bytes + 3) / 4;
+                if (data.shared() || data.size() != words)
+                    stamps.clear();
+                auto *copy = reinterpret_cast<std::uint8_t *>(data.overwrite(words).data());
+                forChangedPages(stamps, address, bytes, stamped, [&](std::size_t offset, std::size_t length) {
+                    std::memcpy(copy + offset, source + offset, length);
+                    return false;
+                });
+                if (stamped)
+                    stamps = m_stamps;
+                else
+                    stamps.clear();
+            }
             struct State {
                     std::array<std::pair<std::uint64_t, std::uint64_t>, 8> attributes{};
                     std::array<std::pair<std::uint64_t, std::uint64_t>, 4> outputs{};
             };
             struct Entry {
                     Gx2Payload data, spare; // spare: the version before, recycled once replay drops it
+                    std::vector<std::uint32_t> dataStamps, spareStamps; // page write stamps each version matches
                     std::optional<std::uint64_t> generation;
                     std::uint64_t hash{};
             };
             std::unordered_map<std::uint64_t, Entry> m_entries;
+            std::vector<std::uint32_t> m_stamps; // the range being captured
             std::uint64_t m_bytes{};
             // Versions identify snapshot bytes for the frame-identical skip: hashing every changed
             // buffer cost milliseconds per frame, and changed bytes never repeat a version.

@@ -82,6 +82,14 @@ namespace Core::Gfx {
                     bool renderedDepth{};
                     std::span<const std::uint8_t> rgba32Bytes;
                     unsigned rgba32Pitch{};
+                    // Little-endian RG32 float texels (B 0, A 1 before component mapping), pitch in texels.
+                    std::span<const std::uint8_t> rg32Bytes;
+                    unsigned rg32Pitch{};
+                    // Little-endian half-float texels in halfFormat (missing channels read 0, alpha 1),
+                    // pitch in texels.
+                    std::span<const std::uint8_t> halfBytes;
+                    unsigned halfPitch{};
+                    ColorFormat halfFormat{ColorFormat::RGBA16Float};
                     // Original guest resource, independent of the base-only upload.
                     // Zero mip count means unknown, so it cannot prove LOD invariance.
                     unsigned sourceMipCount{}, sourceFirstMip{};
@@ -154,6 +162,8 @@ namespace Core::Gfx {
             // Triangle-list indices into vertices; empty draws vertices in order. Shared corners are
             // then built and uploaded once per draw.
             std::span<const std::uint32_t> indices;
+            // When not 0, every index is below it (known by whoever built `indices`).
+            std::uint32_t indexBound{};
             ColorFormat colorFormat{ColorFormat::RGBA8};
             struct VertexStage {
                     std::shared_ptr<const Latte::VertexShader> shader;
@@ -186,6 +196,12 @@ namespace Core::Gfx {
                     bool enabled{};
                     float constant{}, slope{}, clamp{};
             } depthBias;
+            // Fixed-function alpha test on the exported color: fragments failing `alpha FUNCTION
+            // reference` are discarded (GX2 compare functions; 7 = always passes).
+            struct AlphaTest {
+                    unsigned function{7};
+                    float reference{};
+            } alphaTest;
     };
 
     // Owns all data/resources needed after renderDeferred returns. Materialization
@@ -200,6 +216,13 @@ namespace Core::Gfx {
             }
             std::size_t size() const { return m_size; }
             const std::shared_ptr<const RasterImage> &image() const { return m_image; }
+            // Scan-out of an RGBA8 target: its width x height pixels without padding, the RGB bytes
+            // mapped through `rgbTable` when given, read directly from the backend image (the
+            // version stays unresolved).
+            using ScanOut = std::function<std::vector<std::uint8_t>(const std::array<std::uint8_t, 256> *rgbTable)>;
+            void setScanOut(ScanOut scan) { m_scan = std::move(scan); }
+            bool canScanOut() const { return m_scan && !m_error && m_read; }
+            std::vector<std::uint8_t> scanOut(const std::array<std::uint8_t, 256> *rgbTable) const { return m_scan(rgbTable); }
             const std::vector<std::uint8_t> &resolve()
             {
                 if (m_error)
@@ -223,6 +246,7 @@ namespace Core::Gfx {
         private:
             std::size_t m_size;
             std::function<std::vector<std::uint8_t>()> m_read;
+            ScanOut m_scan;
             std::vector<std::uint8_t> m_pixels;
             std::exception_ptr m_error;
             std::shared_ptr<const RasterImage> m_image;

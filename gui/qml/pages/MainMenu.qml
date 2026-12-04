@@ -126,7 +126,7 @@ Rectangle {
                 id: phoneButton
                 Layout.leftMargin: Theme.space2
                 KeyNavigation.right: folderButton
-                onClicked: page.openSettings(4)
+                onClicked: page.openSettings(5)
             }
 
             Item { Layout.fillWidth: true }

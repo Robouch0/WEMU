@@ -64,6 +64,13 @@ namespace Core::Gfx {
             void replay(const Gx2CommandStream &stream, Core::Memory *mem = nullptr);
 
             [[nodiscard]] const std::vector<std::uint8_t> &framebuffer() const noexcept { return m_fb; }
+            // Swaps the finished TV and GamePad images with the caller's buffers. The next replay
+            // rewrites both images completely, whatever buffers it is given.
+            void exchangeFramebuffers(std::vector<std::uint8_t> &tv, std::vector<std::uint8_t> &drc) noexcept
+            {
+                m_fb.swap(tv);
+                m_drcFb.swap(drc);
+            }
             // GamePad (DRC) scan-out, kDrcWidth*kDrcHeight RGBX. Built only while capture is enabled
             // (a remote GamePad is attached) and empty until the title scans a surface out to the DRC.
             void setDrcCapture(bool on) noexcept { m_drcCapture = on; }
@@ -176,6 +183,9 @@ namespace Core::Gfx {
                     std::vector<std::uint8_t> stencil;
                     std::shared_ptr<RasterReadback> pendingStencil;
                     std::optional<std::uint8_t> stencilClear;
+                    // Color was drawn over this memory since the last depth write: texture reads use
+                    // the color. Kept rather than erased, as queued draws may still read the pixels.
+                    bool aliasedByColor{};
                     // Identity of the current pixels for the backend's upload cache (snapshotOwner).
                     // Dropped whenever pixels change, so an unchanged depth texture skips re-upload
                     // and byte comparison.
@@ -190,6 +200,8 @@ namespace Core::Gfx {
                     DepthFormat format{DepthFormat::Float32};
             };
             // applyClear = false leaves a pending clear in DepthBacking::clear (pixels are stale).
+            void dropDepthAliases(const Surface &color);
+            [[nodiscard]] bool liveDepthBacking(const SurfaceKey &key) const;
             DepthBacking *depthBacking(const Surface &s, bool resolve = true, bool applyClear = true) const;
             // Current versions of an array view's layers when at least one was rendered as its own
             // surface (a pending GPU version); layers never rendered come from guest memory.
@@ -229,12 +241,15 @@ namespace Core::Gfx {
                     bool valid{};
             };
             AttributeFetch prepareAttributeFetch() const;
-            const std::uint8_t *bufferBytes(std::uint32_t address, std::size_t bytes = 1) const;
+            // version: the submitted snapshot's identity (Gx2BufferSnapshot::hash) when the range
+            // is read from one, else 0. Equal versions mean equal bytes.
+            const std::uint8_t *bufferBytes(std::uint32_t address, std::size_t bytes = 1, std::uint64_t *version = nullptr) const;
             std::vector<Gx2BufferSnapshot> m_bufferSnapshots;
             // Compact inputs and triangle indices of a draw with a GPU vertex program.
             struct DirectVertices {
                     std::vector<std::array<float, 4>> attributes;
                     std::vector<std::uint32_t> indices;
+                    std::uint32_t indexBound{}; // RasterDraw::indexBound of `indices` (0: not computed)
             };
             // DirectVertices reused across draws and frames while the indices, fetch state and
             // guest vertex bytes they were converted from are unchanged.
@@ -245,6 +260,10 @@ namespace Core::Gfx {
                     std::array<Attrib, 8> attribs{};
                     unsigned attributeStride{}, mode{};
                     std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> sources; // guest ranges read
+                    std::vector<std::uint64_t> sourceVersions; // their snapshot versions when compared (0: none)
+                    std::uint64_t indexVersion{}; // snapshot version of the index words behind sourceIndices
+                    // Draw words that select the index list: count, index type, index address, base vertex.
+                    std::array<std::uint32_t, 4> indexDraw{};
                     std::shared_ptr<const DirectVertices> vertices;
                     std::uint32_t validatedFrame{~0u};
                     std::uint64_t streamOutEpoch{};
@@ -253,6 +272,21 @@ namespace Core::Gfx {
             };
             std::unordered_map<std::uint64_t, DirectVertexEntry> m_directVertexCache;
             std::unordered_map<std::uint64_t, std::uint8_t> m_directVertexSeen; // key -> sightings, then changes
+            // Content hashes of guest ranges read this frame, by address and size. A frame's bytes
+            // stay fixed while it replays, except where stream output writes them, so split-screen
+            // and shadow passes that draw the same buffers again reuse the first hash. Ranges read
+            // from a submitted snapshot also keep their hash across frames while its version holds:
+            // static geometry is then hashed once instead of every frame.
+            std::uint64_t rangeHash(std::uint32_t address, std::size_t size, const std::uint8_t *bytes, std::uint64_t version = 0);
+            std::unordered_map<std::uint64_t, std::uint64_t> m_rangeHashes;
+            // Direct-mapped by range: a colliding range only costs its hash again.
+            struct VersionHash {
+                    std::uint64_t range{~std::uint64_t{0}}, version{}, hash{};
+            };
+            static constexpr unsigned kVersionHashBits = 14;
+            std::vector<VersionHash> m_versionHashes = std::vector<VersionHash>(std::size_t{1} << kVersionHashBits);
+            std::uint32_t m_rangeHashFrame{~0u};
+            std::uint64_t m_rangeHashEpoch{};
             std::uint64_t m_directVertexBytes{}, m_directVertexClock{};
             // Skinning changes palettes every frame, while its fetched geometry often stays fixed.
             // Validate raw source bytes independently of the shader/constants and retain conversion.
@@ -300,6 +334,10 @@ namespace Core::Gfx {
 
             // Nearest-neighbour sample of a guest surface at normalized uv (RGBA out, 0..255).
             std::array<std::uint8_t, 4> sample(const Surface &s, float u, float v) const;
+            // A whole UNORM slice decoded from guest memory exactly as sampleTexture reads each texel
+            // (component-mapped floats appended to `values`); false when sampleTexture would read
+            // another source for it (a rendered or depth backing, float or special formats).
+            bool decodeUnormSlice(const Surface &slice, unsigned width, unsigned height, std::vector<float> &values) const;
             std::array<float, 4> sampleTexture(const Surface &s, const TextureSampler &sampler, float u, float v, float layer = 0,
                                                const std::vector<std::uint8_t> *feedback = nullptr, bool gather = false,
                                                const std::vector<float> *depthFeedback = nullptr) const;
@@ -345,12 +383,21 @@ namespace Core::Gfx {
                     Surface surface;
                     std::vector<std::uint8_t> source, rgba;
                     std::uint32_t validatedFrame{~0u}; // source compared against guest memory during this present
-                    // Alias checks passed with this many view backings and CPU-written images; both
-                    // only grow, so equal counts in the same present skip the checks.
-                    std::size_t checkedBackings{}, checkedCpuWrites{};
+                    // Alias checks passed at this backing layout and count of CPU-written images
+                    // (which only grows): while both hold, later presents skip the checks.
+                    std::uint64_t checkedBackings{};
+                    std::size_t checkedCpuWrites{};
                     WriteValidation writes;
             };
             std::vector<std::shared_ptr<ArraySnapshot>> m_arraySnapshots;
+            // Arrays found to alias rendered or CPU-written surfaces, under the same validity as a
+            // snapshot's alias checks: every draw sampling them would otherwise rescan all backings.
+            struct ArrayRejection {
+                    Surface surface;
+                    std::uint64_t backings{};
+                    std::size_t cpuWrites{};
+            };
+            std::vector<ArrayRejection> m_arrayRejections;
             // Raw canonical bytes of an array whose layers all live in view backings, packed layer
             // after layer without row padding. Rebuilt when any layer is written again.
             struct DecodedTexture;
@@ -373,6 +420,7 @@ namespace Core::Gfx {
             std::optional<Surface> arraySlice(const Surface &surface, unsigned relative) const;
             Surface attachmentSurface(const Surface &surface) const;
             std::optional<Surface> mipSurface(const Surface &surface, unsigned level) const;
+            struct WrittenSurface;
             struct MipSnapshot {
                     Surface surface;
                     unsigned levelCount{}, validatedFrame{};
@@ -382,6 +430,13 @@ namespace Core::Gfx {
                     std::vector<std::vector<std::uint8_t>> blockTexels;
                     bool blocksOnly{}, hasRenderedSources{};
                     std::size_t writtenSurfaceCount{};
+                    // Rendered-source checks passed at this m_surfaceWrites and bound color target.
+                    std::uint64_t checkedSurfaceWrites{~0ull}, checkedColorBytes{};
+                    // Each slice range's write record (or none), resolved while the table of
+                    // written surfaces has this many entries; records are never removed.
+                    std::vector<const WrittenSurface *> sliceWritten;
+                    std::size_t sliceWrittenCount{~std::size_t{0}};
+                    std::uint32_t checkedColor{};
                     WriteValidation baseWrites, mipWrites;
                     std::size_t bytes() const
                     {
@@ -397,6 +452,9 @@ namespace Core::Gfx {
                     // Image range of every (level, slice) view: lets a later lookup in the same frame
                     // recheck writes and feedback without recomputing the views.
                     std::vector<std::pair<std::uint32_t, std::uint32_t>> sliceRanges;
+                    // Per (level, slice): 1 + the rendered slice's write count when decoded, 0 if not
+                    // rendered. A later snapshot of the view copies the texels of unchanged slices.
+                    std::vector<std::uint64_t> sliceVersions;
             };
             std::vector<std::shared_ptr<MipSnapshot>> m_mipSnapshots;
             std::unordered_multimap<unsigned, std::weak_ptr<MipSnapshot>> m_retainedMipSnapshots;
@@ -468,6 +526,17 @@ namespace Core::Gfx {
             bool m_colorWriteEnable{true};
             bool m_multiWriteEnable{};
             unsigned m_polygonControl{};
+            // Fixed-function alpha test (SX_ALPHA_TEST_CONTROL/SX_ALPHA_REF) and alpha to coverage.
+            bool m_alphaTest{}, m_alphaToMask{};
+            // Scan buffer formats (GX2SetTVBuffer/GX2SetDRCBuffer): SRGB ones encode the copied image.
+            std::uint32_t m_tvScanFormat{0x1A}, m_drcScanFormat{0x1A};
+            unsigned m_alphaFunction{7};
+            float m_alphaReference{};
+            // The effective test: alpha to coverage on single-sample targets keeps alpha >= 0.5.
+            [[nodiscard]] std::pair<unsigned, float> alphaTestState() const
+            {
+                return m_alphaTest ? std::pair{m_alphaFunction, m_alphaReference} : m_alphaToMask ? std::pair{6u, .5f} : std::pair{7u, 0.f};
+            }
             std::array<float, 5> m_polygonOffset{};
             bool m_rasterizerEnabled{true}, m_zClipEnabled{true}, m_halfZ{}; // GX2Init enables Z clipping
             // Vertex-shader uniform registers (GX2SetVertexUniformReg). MK8's UI places its unit
@@ -485,8 +554,9 @@ namespace Core::Gfx {
                             streamShaders;
                     std::map<std::pair<unsigned, Latte::UniformBufferWindows>, std::shared_ptr<const Latte::VertexShader>> windowedVertexShaders;
                     std::optional<bool> colorOnlyEffects, rejectsEveryPixel;
-                    // Resource types (two bits each), onlyColorZero, colorExport.
-                    std::map<std::tuple<std::uint64_t, bool, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>> fragmentShaders;
+                    // Resource types (two bits each), onlyColorZero, colorExport, position register, front face, linear inputs.
+                    std::map<std::tuple<std::uint64_t, bool, unsigned, unsigned, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>>
+                            fragmentShaders;
             };
             [[nodiscard]] static const std::vector<std::uint32_t> &programWords(const std::shared_ptr<ShaderProgram> &program);
             [[nodiscard]] const std::vector<std::uint32_t> &vsProgram() const { return programWords(m_vsShader); }
@@ -497,6 +567,7 @@ namespace Core::Gfx {
             [[nodiscard]] std::shared_ptr<const Latte::VertexShader> vertexShader(unsigned bufferWindow = 0,
                                                                                   const Latte::UniformBufferWindows &bufferWindows = {});
             [[nodiscard]] bool colorOnlyEffects();
+            [[nodiscard]] bool decodesSrgb(const Surface &s) const;
             [[nodiscard]] bool rejectsEveryPixel();
             // Current vertex shader + cache keyed by the guest GX2VertexShader struct address.
             std::shared_ptr<ShaderProgram> m_vsShader;
@@ -530,6 +601,13 @@ namespace Core::Gfx {
             std::uint32_t m_vertexInputCount{4};
             std::uint32_t m_pixelInputCount{4};
             unsigned m_pixelPositionRegister{32};
+            // SPI_PS_IN_CONTROL_1 front-face fields, zero when the facing GPR is not written.
+            unsigned m_pixelFrontFace{};
+            // Bit i: pixel input i is interpolated linearly in screen space (SPI_PS_INPUT_CNTL SEL_LINEAR).
+            unsigned m_pixelLinearInputs{};
+            // Render target of each color export: exports fill, in order, the targets enabled in
+            // CB_SHADER_MASK (one export to target 1 alone when the mask is 0xF0).
+            std::array<std::uint8_t, 8> m_pixelExportTargets{0, 1, 2, 3, 4, 5, 6, 7};
             std::array<std::uint32_t, 32> m_vertexOutputSemantics{0, 1, 2, 3};
             std::array<std::uint32_t, 32> m_pixelInputSemantics{0, 1, 2, 3};
             float m_vp[4]{0.0f, 0.0f, static_cast<float>(kWidth), static_cast<float>(kHeight)}; // x,y,w,h
@@ -557,6 +635,9 @@ namespace Core::Gfx {
                     bool colorWriteEnable{};
                     bool multiWriteEnable{};
                     unsigned polygonControl{};
+                    bool alphaTest{}, alphaToMask{};
+                    unsigned alphaFunction{7};
+                    float alphaReference{};
                     std::array<float, 5> polygonOffset{};
                     bool rasterizerEnabled{true}, zClipEnabled{true}, halfZ{};
                     std::array<float, 256> vsRegs{}, psRegs{};
@@ -569,7 +650,8 @@ namespace Core::Gfx {
                     bool streamOutEnabled{};
                     std::array<std::uint32_t, 32> vertexSemantics{};
                     std::uint32_t vertexInputCount{4}, pixelInputCount{4};
-                    unsigned pixelPositionRegister{32};
+                    unsigned pixelPositionRegister{32}, pixelFrontFace{}, pixelLinearInputs{};
+                    std::array<std::uint8_t, 8> pixelExportTargets{0, 1, 2, 3, 4, 5, 6, 7};
                     std::array<std::uint32_t, 32> vertexOutputSemantics{}, pixelInputSemantics{};
                     std::array<float, 4> viewport{};
                     float viewportNear{}, viewportFar{};
@@ -605,8 +687,12 @@ namespace Core::Gfx {
                     std::uint32_t writes{0};
             };
             std::unordered_map<std::uint32_t, WrittenSurface> m_cpuWrittenSurfaces;
+            std::uint64_t m_surfaceWrites{}; // advances with every WrittenSurface::writes
             std::unordered_set<std::uint64_t> m_surfaceAliasTraced;
             mutable std::unordered_map<SurfaceKey, std::vector<std::uint8_t>, SurfaceKeyHash> m_viewBackings;
+            // Bumped when a view backing is added or resized (backings are never removed): the
+            // guest ranges they cover are unchanged while it holds.
+            std::uint64_t m_backingLayout{};
             // Content version of each view backing, bumped by every write path (draws, clears,
             // resolved GPU versions). Textures read from a backing share one upload per version.
             struct BackingOwner {

@@ -21,6 +21,8 @@ public:
         QString displayName() const;
 
         SDL_JoystickID instanceId() const;
+        // The model's SDL GUID: identical controllers share it.
+        QString guid() const;
 
         signals:
             void buttonStateChanged(QString button, bool pressed);

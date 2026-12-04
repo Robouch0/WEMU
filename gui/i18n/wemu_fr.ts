@@ -17,22 +17,22 @@
         <translation>L&apos;émulation s&apos;est arrêtée (code %1). Consultez le journal de session.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="162"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="165"/>
         <source>Game files are missing. Choose the games folder again.</source>
         <translation>Des fichiers du jeu sont manquants. Choisissez à nouveau le dossier des jeux.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="182"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="185"/>
         <source>The WEMU core executable was not found.</source>
         <translation>L&apos;exécutable du cœur WEMU est introuvable.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="215"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="218"/>
         <source>Cannot create the session log directory.</source>
         <translation>Impossible de créer le dossier des journaux de session.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="228"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="231"/>
         <source>Cannot open the game display channel: %1</source>
         <translation>Impossible d&apos;ouvrir le canal d&apos;affichage du jeu : %1</translation>
     </message>
@@ -40,103 +40,103 @@
 <context>
     <name>GameSessionView</name>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="160"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="170"/>
         <source>GamePad connected · %1</source>
         <translation>GamePad connecté · %1</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="160"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="170"/>
         <source>GamePad disconnected</source>
         <translation>GamePad déconnecté</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="194"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="204"/>
         <source>Starting %1</source>
         <translation>Lancement de %1</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="205"/>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="215"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Return to library</source>
         <translation>Retour à la bibliothèque</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="236"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
         <source>Returning to library…</source>
         <translation>Retour à la bibliothèque…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="236"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
         <source>Resuming…</source>
         <translation>Reprise…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="236"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
         <source>Pausing…</source>
         <translation>Mise en pause…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="236"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
         <source>Return to library?</source>
         <translation>Retourner à la bibliothèque ?</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="236"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
         <source>Game paused</source>
         <translation>Jeu en pause</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="243"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="253"/>
         <source>The game will stop. Unsaved progress will be lost.</source>
         <translation>Le jeu va s&apos;arrêter. La progression non sauvegardée sera perdue.</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="243"/>
-        <source>O, Escape or the controller&apos;s Guide button to resume.</source>
-        <translation>O, Échap ou le bouton Guide de la manette pour reprendre.</translation>
+        <location filename="../qml/pages/GameSessionView.qml" line="253"/>
+        <source>O, Escape or the controller&apos;s Menu button to resume.</source>
+        <translation>O, Échap ou le bouton Menu de la manette pour reprendre.</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Cancel</source>
         <translation>Annuler</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Stop and return to library</source>
         <translation>Arrêter et revenir à la bibliothèque</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Resume</source>
         <translation>Reprendre</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Show FPS: %1</source>
         <translation>Afficher les FPS : %1</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>On</source>
         <translation>Activé</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
         <source>Off</source>
         <translation>Désactivé</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="262"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="272"/>
         <source>Volume</source>
         <translation>Volume</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="273"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="283"/>
         <source>Muted</source>
         <translation>Muet</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="282"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="292"/>
         <source>↑ / ↓ select     Enter or A accept     ← / → volume</source>
         <translation>↑ / ↓ choisir     Entrée ou A valider     ← / → volume</translation>
     </message>
@@ -294,6 +294,36 @@
         <location filename="../qml/components/MenuSwitch.qml" line="10"/>
         <source>Off</source>
         <translation>Désactivé</translation>
+    </message>
+</context>
+<context>
+    <name>PlayerSeats</name>
+    <message>
+        <location filename="../src/input/PlayerSeats.cpp" line="110"/>
+        <location filename="../src/input/PlayerSeats.cpp" line="166"/>
+        <source>%1 joined as Player %2</source>
+        <translation>%1 rejoint la partie : Joueur %2</translation>
+    </message>
+    <message>
+        <location filename="../src/input/PlayerSeats.cpp" line="130"/>
+        <location filename="../src/input/PlayerSeats.cpp" line="191"/>
+        <source>%1 is now Player %2</source>
+        <translation>%1 est maintenant Joueur %2</translation>
+    </message>
+    <message>
+        <location filename="../src/input/PlayerSeats.cpp" line="130"/>
+        <source>%1 left Player %2</source>
+        <translation>%1 a quitté la place du Joueur %2</translation>
+    </message>
+    <message>
+        <location filename="../src/input/PlayerSeats.cpp" line="144"/>
+        <source>Player %1 disconnected</source>
+        <translation>Joueur %1 déconnecté</translation>
+    </message>
+    <message>
+        <location filename="../src/input/PlayerSeats.cpp" line="224"/>
+        <source>Keyboard</source>
+        <translation>Clavier</translation>
     </message>
 </context>
 <context>
@@ -878,29 +908,179 @@
         <translation>Apparence</translation>
     </message>
     <message>
-        <location filename="../qml/pages/SettingsPage.qml" line="92"/>
+        <location filename="../qml/pages/SettingsPage.qml" line="11"/>
+        <source>Players</source>
+        <translation>Joueurs</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/SettingsPage.qml" line="93"/>
         <source>← Library</source>
         <translation>← Bibliothèque</translation>
     </message>
     <message>
-        <location filename="../qml/pages/SettingsPage.qml" line="178"/>
+        <location filename="../qml/pages/SettingsPage.qml" line="179"/>
         <source>Hold B to exit test mode</source>
         <translation>Maintenez B pour quitter le test</translation>
     </message>
     <message>
-        <location filename="../qml/pages/SettingsPage.qml" line="179"/>
+        <location filename="../qml/pages/SettingsPage.qml" line="180"/>
+        <source>← → move player · A drop · B cancel</source>
+        <translation>← → déplacer le joueur · A poser · B annuler</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/SettingsPage.qml" line="181"/>
         <source>Waiting for a button</source>
         <translation>En attente d&apos;un bouton</translation>
     </message>
     <message>
-        <location filename="../qml/pages/SettingsPage.qml" line="180"/>
+        <location filename="../qml/pages/SettingsPage.qml" line="182"/>
         <source>Down open · LB / RB tabs · B library</source>
         <translation>Bas ouvrir · LB / RB onglets · B bibliothèque</translation>
     </message>
     <message>
-        <location filename="../qml/pages/SettingsPage.qml" line="181"/>
+        <location filename="../qml/pages/SettingsPage.qml" line="183"/>
         <source>A select · LB / RB tabs · B back</source>
         <translation>A choisir · LB / RB onglets · B retour</translation>
+    </message>
+</context>
+<context>
+    <name>SettingsPlayersTab</name>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="296"/>
+        <source>PLAYER 1 · GAMEPAD</source>
+        <translation>JOUEUR 1 · GAMEPAD</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="296"/>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="384"/>
+        <source>PLAYER %1</source>
+        <translation>JOUEUR %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="322"/>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="353"/>
+        <source>Keyboard</source>
+        <translation>Clavier</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="333"/>
+        <source>Pro Controller</source>
+        <translation>Manette Pro</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="334"/>
+        <source>Mobile GamePad · screen and touch</source>
+        <translation>GamePad mobile · écran et tactile</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="335"/>
+        <source>GamePad buttons and sticks</source>
+        <translation>Boutons et sticks du GamePad</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="336"/>
+        <source>Plug in a controller or pair a phone</source>
+        <translation>Branchez une manette ou associez un téléphone</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="407"/>
+        <source>Move here</source>
+        <translation>Déplacer ici</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="407"/>
+        <source>Press A on a controller to join</source>
+        <translation>Appuyez sur A sur une manette pour rejoindre</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="407"/>
+        <source>Open seat</source>
+        <translation>Place libre</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="428"/>
+        <source>Leave</source>
+        <translation>Quitter</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="543"/>
+        <source>Players</source>
+        <translation>Joueurs</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="550"/>
+        <source>Player 1 holds the GamePad: the phone app, the keyboard and one controller share it. Players 2 to 5 are Pro Controllers in the game.</source>
+        <translation>Le joueur 1 tient le GamePad : l&apos;application mobile, le clavier et une manette le partagent. Les joueurs 2 à 5 jouent avec des Manettes Pro dans le jeu.</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="560"/>
+        <source>Seat new controllers automatically</source>
+        <translation>Placer automatiquement les nouvelles manettes</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="561"/>
+        <source>Off: a controller waits until you press A on it here.</source>
+        <translation>Désactivé : une manette attend que vous appuyiez sur A ici.</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="584"/>
+        <source>Drop here</source>
+        <translation>Poser ici</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="584"/>
+        <source>Pick up a player</source>
+        <translation>Prendre un joueur</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="588"/>
+        <source>Move</source>
+        <translation>Déplacer</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="588"/>
+        <source>Seats</source>
+        <translation>Places</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="590"/>
+        <source>Cancel</source>
+        <translation>Annuler</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="590"/>
+        <source>Leave seat</source>
+        <translation>Libérer la place</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="597"/>
+        <source>Devices</source>
+        <translation>Appareils</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="617"/>
+        <source>No controller connected. Plug one in: it takes the next open seat.</source>
+        <translation>Aucune manette connectée. Branchez-en une : elle prend la prochaine place libre.</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="685"/>
+        <source>Mobile GamePad · always player 1</source>
+        <translation>GamePad mobile · toujours joueur 1</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="686"/>
+        <source>Always player 1</source>
+        <translation>Toujours joueur 1</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="687"/>
+        <source>Player %1</source>
+        <translation>Joueur %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/components/SettingsPlayersTab.qml" line="688"/>
+        <source>Not playing · menus only</source>
+        <translation>Ne joue pas · menus uniquement</translation>
     </message>
 </context>
 </TS>

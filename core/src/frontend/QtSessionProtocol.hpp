@@ -5,16 +5,18 @@
 #include <QIODevice>
 #include <QtEndian>
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 #include "gfx/HostPresenter.hpp"
 
 namespace WemuSession {
-    constexpr quint32 version = 5;
+    constexpr quint32 version = 6;
     constexpr quint32 maximumMessage = 4096u * 4096u * 4u + 128u;
     // Frame/DrcFrame: core -> window. Gamepad: window -> core, the analog GamePad state
     // (sticks, touch, motion) of a remote GamePad; its buttons use Command/Buttons.
-    enum class Type : quint32 { Hello = 1, Frame, PauseState, Command, FrameAck, DrcFrame, Gamepad };
+    // Controllers: window -> core, every extra controller (local multiplayer), see writeControllers.
+    enum class Type : quint32 { Hello = 1, Frame, PauseState, Command, FrameAck, DrcFrame, Gamepad, Controllers };
     constexpr quint32 drcWidth = 854, drcHeight = 480;
     inline void configure(QDataStream &stream)
     {
@@ -82,5 +84,30 @@ namespace WemuSession {
         state.touchX = std::min<quint16>(x, drcWidth - 1);
         state.touchY = std::min<quint16>(y, drcHeight - 1);
         return state;
+    }
+    using Controllers = std::array<Core::Gfx::ControllerState, Core::Gfx::maxControllers>;
+    inline void writeControllers(QDataStream &stream, const Controllers &controllers)
+    {
+        for (const auto &controller: controllers)
+            stream << quint8(controller.connected) << quint32(controller.buttons) << controller.leftStick[0] << controller.leftStick[1]
+                   << controller.rightStick[0] << controller.rightStick[1];
+    }
+    // Same clamping as readGamepad; a disconnected channel carries no input.
+    inline Controllers readControllers(QDataStream &stream)
+    {
+        Controllers controllers;
+        for (auto &controller: controllers) {
+            quint8 connected{};
+            quint32 buttons{};
+            stream >> connected >> buttons >> controller.leftStick[0] >> controller.leftStick[1] >> controller.rightStick[0] >>
+                    controller.rightStick[1];
+            for (float *axis: {&controller.leftStick[0], &controller.leftStick[1], &controller.rightStick[0], &controller.rightStick[1]})
+                *axis = *axis == *axis ? std::clamp(*axis, -1.0f, 1.0f) : 0.0f;
+            controller.connected = connected != 0;
+            controller.buttons = controller.connected ? buttons : 0;
+            if (!controller.connected)
+                controller.leftStick = controller.rightStick = {};
+        }
+        return controllers;
     }
 } // namespace WemuSession

@@ -137,4 +137,35 @@ namespace Core::Gfx::Latte {
         return result;
     }
 
+    std::optional<std::vector<unsigned>> sampledTextureResources(std::span<const std::uint32_t> words)
+    {
+        constexpr std::uint32_t CF_CALL = 0x12;
+        std::vector<unsigned> resources;
+        for (std::size_t cf = 0; cf + 1 < words.size(); cf += 2) {
+            const auto w0 = words[cf], w1 = words[cf + 1];
+            if (isAluClause(w1))
+                continue;
+            const auto op = cfInst(w1);
+            if (op == CF_CALL)
+                return std::nullopt;
+            if (op == CF_TEX) {
+                const auto slots = (((w1 >> 10) & 7) | ((w1 >> 16) & 8)) + 1;
+                for (unsigned slot = 0; slot < slots; ++slot) {
+                    const auto offset = std::uint64_t(w0) * 2 + std::uint64_t(slot) * 4;
+                    if (offset >= words.size())
+                        return std::nullopt;
+                    const auto t0 = words[offset], resource = (t0 >> 8) & 255;
+                    // Op 0 is a vertex fetch; buffer ids from 128 are uniform blocks.
+                    if ((t0 & 31) == 0 && resource >= 128)
+                        continue;
+                    if (std::ranges::find(resources, resource) == resources.end())
+                        resources.push_back(resource);
+                }
+            }
+            if (cfEop(w1) || op == CF_RETURN)
+                return resources;
+        }
+        return std::nullopt; // no end marker
+    }
+
 } // namespace Core::Gfx::Latte

@@ -80,6 +80,16 @@ Core::Gfx::GamepadState Renderer::gamepad_state() const
     return m_hostPresenter->gamepad();
 }
 
+Core::Gfx::ControllerState Renderer::take_controller(std::size_t channel)
+{
+    if (!m_hostPresenter)
+        return {};
+    auto state = m_hostPresenter->takeController(channel);
+    if (m_pauseMenu.state() != Core::UI::PauseMenu::State::Running)
+        state = {.connected = state.connected};
+    return state;
+}
+
 void Renderer::presentFrame(const std::uint8_t *rgbx, std::uint32_t w, std::uint32_t h, bool guestFrame, unsigned swapInterval)
 {
     // The slot's previous submission must release both its upload memory and
@@ -231,11 +241,19 @@ void Renderer::pacePresentation(unsigned swapInterval)
         const auto *setting = std::getenv("WEMU_UNTHROTTLED");
         return setting && setting[0] == '1';
     }();
-    const auto elapsed = Clock::now() - m_lastFlip;
-    const auto target = Core::Timing::swapDuration(swapInterval);
-    if (!unthrottled && m_pacingReady && elapsed < target)
-        std::this_thread::sleep_for(target - elapsed);
-    m_lastFlip = Clock::now();
+    // Presents follow a fixed cadence: a frame that ran late lets the next ones present early
+    // until they are back on schedule, so frames costing about one refresh each still average
+    // the full rate. At most one refresh of delay is made up; longer stalls restart the cadence.
+    const auto target = std::chrono::duration_cast<Clock::duration>(Core::Timing::swapDuration(swapInterval));
+    const auto now = Clock::now();
+    if (unthrottled || !m_pacingReady) {
+        m_lastFlip = now;
+    } else {
+        const auto deadline = m_lastFlip + target;
+        if (now < deadline)
+            std::this_thread::sleep_until(deadline);
+        m_lastFlip = std::max(deadline, now - target);
+    }
     m_pacingReady = true;
 }
 

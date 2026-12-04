@@ -172,6 +172,29 @@ TEST(VulkanPointsTest, PackedHdrBlendsPreservesPaddingAndSamplesResidentAndForei
     EXPECT_FALSE(backend.render(sampleDraw));
 }
 
+TEST(LatteLoweringTest, SrgbResourcesDecodeSampledColorToLinear)
+{
+    const std::vector<std::uint32_t> words{
+            2, 1u << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x13, 0x30000000u | (1u << 12) | (2u << 15) | (3u << 18), 1u << 23, 0};
+    const std::array srgb{TextureType::TwoDSrgb};
+    const auto decoded = lowerFragmentShader(*decodeProgram(words), srgb);
+    const auto plain = lowerFragmentShader(*decodeProgram(words));
+    ASSERT_TRUE(decoded) << decoded.error;
+    ASSERT_TRUE(plain) << plain.error;
+    // The binding keeps its base type; only the sampled colour is decoded.
+    ASSERT_EQ(decoded.textures.size(), 1u);
+    EXPECT_EQ(decoded.textures[0].type, TextureType::TwoD);
+    EXPECT_TRUE(decoded.textures[0].srgb);
+    EXPECT_FALSE(plain.textures[0].srgb);
+    EXPECT_NE(decoded.source.find("sampled.rgb=srgbToLinear(sampled.rgb);"), std::string::npos);
+    EXPECT_EQ(plain.source.find("sampled.rgb=srgbToLinear(sampled.rgb);"), std::string::npos);
+    EXPECT_EQ(baseType(TextureType::CubeSrgb), TextureType::Cube);
+    EXPECT_EQ(srgbType(TextureType::TwoDArray), TextureType::TwoDArraySrgb);
+    // The cache keys the variants apart.
+    FragmentShaderCache cache;
+    EXPECT_NE(cache.get(words, srgb)->sourceHash, cache.get(words)->sourceHash);
+}
+
 TEST(LatteLoweringTest, UnsupportedExportsIdentifyTheirEncoding)
 {
     const auto shader = lowerFragmentShader(*decodeProgram({61, (0x28u << 23) | (1u << 21) | 0x688u}));
@@ -2986,6 +3009,35 @@ void main() {
     EXPECT_FALSE(lowerFragmentShader(*decodeProgram(invalid))); // non-ACTIVE condition
 }
 
+TEST(LatteLoweringTest, JumpsThatOnlySkipInactiveLanesLowerWithoutSkipGuards)
+{
+    // if/else: the JUMP and the ELSE skip clauses only for lanes whose mask is off there, so
+    // falling through computes the same values and the clauses need no skip guards.
+    const auto structured = lowerFragmentShader(
+            *decodeProgram({6, 9u << 26, 3, 0x0Au << 23, 7, 8u << 26, 5, (0x0Du << 23) | 1u, 8, 10u << 26, 3u << 15,
+                            (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x80000000u | (1u << 13), (OP2_PRED_SETGT << 7) | 12u, 0x80000000u | SRC_1,
+                            (OP2_MOV << 7) | 16u | (3u << 21), 0x80000000u | SRC_1, (OP2_MOV << 7) | 16u | (3u << 21) | (1u << 29)}));
+    ASSERT_TRUE(structured) << structured.error;
+    EXPECT_EQ(structured.source.find("if(pc<="), std::string::npos);
+
+    // The JUMP skips a NOP, a clause the proof does not model: the guards stay.
+    const auto program =
+            decodeProgram({6, 9u << 26, 3, 0x0Au << 23, 0, 0, 7, 10u << 26, 3u << 15, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0, 0,
+                           0x80000000u | (1u << 13), (OP2_PRED_SETGT << 7) | 12u, 0x80000000u | SRC_1, (OP2_MOV << 7) | 16u | (3u << 21)});
+    const auto guarded = lowerFragmentShader(*program);
+    ASSERT_TRUE(guarded) << guarded.error;
+    EXPECT_NE(guarded.source.find("if(pc<="), std::string::npos);
+    for (bool condition: {false, true}) {
+        VulkanFragmentProbe::Inputs inputs{};
+        inputs[0][0] = condition ? 2.f : 0.f;
+        inputs[1][0] = 1.f;
+        const auto out = Core::Gfx::LatteVsInterp::runPixel(*program, inputs, nullptr, 0, {});
+        ASSERT_TRUE(out.colorValid);
+        EXPECT_EQ(out.color[0], condition ? 1.f : 0.f);
+        ASSERT_NO_FATAL_FAILURE(compareNativeControlFlow(*program, inputs, out.color));
+    }
+}
+
 TEST(LatteLoweringTest, AluElseAfterPreservesParentAndRunsBothBranchBodies)
 {
     const auto program = decodeProgram({6,
@@ -3493,6 +3545,176 @@ TEST(VulkanPointsTest, FloatPointsBlendWithoutClampingAndPreserveMasksPaddingAnd
     const auto result = backend.render(sampleDraw);
     ASSERT_TRUE(result) << backend.lastError();
     EXPECT_EQ(readFloatColor(result->rgba.data()), (std::array{1.25f, -.75f, 4.5f, .125f}));
+}
+
+TEST(VulkanPointsTest, AlphaTestDiscardsFragmentsBeforeTheyWrite)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(shader) << shader.error;
+    std::array<RasterDraw::Vertex, 2> points{{{.5f, .5f, {}}, {1.5f, .5f, {}}}};
+    points[0].inputs[0] = {1.f, 0.f, 0.f, .25f};
+    points[1].inputs[0] = {0.f, 1.f, 0.f, .75f};
+    VulkanRasterBackend backend;
+    for (const auto [function, first, second]:
+         {std::tuple{4u, false, true}, std::tuple{1u, true, false}, std::tuple{7u, true, true}, std::tuple{0u, false, false}}) {
+        SCOPED_TRACE(std::format("function={}", function));
+        std::vector<std::uint8_t> target(2 * 4, 9);
+        RasterDraw draw{shader, points, {}, {}, target, 2, 1, 2, {0, 0, 2, 1}, 15, {}};
+        draw.topology = RasterDraw::Topology::Points;
+        draw.alphaTest = {function, .5f};
+        const auto result = backend.render(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        EXPECT_EQ(result->rgba[0], first ? 255 : 9);
+        EXPECT_EQ(result->rgba[5], second ? 255 : 9);
+    }
+    // Export 0's alpha decides even when only export 1 is written (G-buffer passes cut out by the
+    // albedo's alpha while writing normals): r0 goes to target 0, r1 to target 1.
+    const auto burst = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | (1u << 17) | 0x688u}), {}, true, 1);
+    ASSERT_TRUE(burst) << burst.error;
+    for (auto &point: points)
+        point.inputs[1] = {0.f, 0.f, 1.f, 1.f};
+    std::vector<std::uint8_t> target(2 * 4, 9);
+    RasterDraw draw{burst, points, {}, {}, target, 2, 1, 2, {0, 0, 2, 1}, 15, {}};
+    draw.topology = RasterDraw::Topology::Points;
+    draw.alphaTest = {4, .5f};
+    const auto result = backend.render(draw);
+    ASSERT_TRUE(result) << backend.lastError();
+    EXPECT_EQ(result->rgba[2], 9); // export 0 alpha .25: discarded despite export 1's alpha of 1
+    EXPECT_EQ(result->rgba[6], 255);
+}
+
+TEST(ColorTargetTest, HalfFloatsRoundToNearestEvenAndKeepSpecialValues)
+{
+    using namespace Core::Gfx;
+    EXPECT_EQ(colorFormat(0x806), ColorFormat::R16Float);
+    EXPECT_EQ(colorFormat(0x810), ColorFormat::RG16Float);
+    EXPECT_EQ(colorFormat(0x820), ColorFormat::RGBA16Float);
+    EXPECT_EQ(colorElementBytes(ColorFormat::R16Float), 2u);
+    EXPECT_EQ(colorElementBytes(ColorFormat::RGBA16Float), 8u);
+    for (const float value: {0.f, 1.f, -2.5f, 1000.f, 65504.f, 0.000060975552f, 5.9604645e-8f, 1.f / 3.f})
+        EXPECT_FLOAT_EQ(decodeHalf(encodeHalf(value)), std::abs(value) < 1e-7f ? value : decodeHalf(encodeHalf(value))) << value;
+    EXPECT_EQ(encodeHalf(1.f), 0x3C00);
+    EXPECT_EQ(encodeHalf(-2.f), 0xC000);
+    EXPECT_EQ(encodeHalf(65504.f), 0x7BFF);
+    EXPECT_EQ(encodeHalf(70000.f), 0x7C00); // overflow to infinity
+    EXPECT_EQ(encodeHalf(1.f + 1.f / 2048), 0x3C00); // halfway between 1 and the next half: ties to even
+    EXPECT_EQ(encodeHalf(1.f + 3.f / 2048), 0x3C02);
+    EXPECT_EQ(encodeHalf(5.9604645e-8f), 0x0001); // smallest subnormal
+    EXPECT_EQ(encodeHalf(0.000060975552f), 0x03FF); // largest subnormal
+    EXPECT_TRUE(std::isnan(decodeHalf(encodeHalf(std::numeric_limits<float>::quiet_NaN()))));
+    EXPECT_EQ(decodeHalf(0x3555), 0.333251953125f);
+    std::array<std::uint8_t, 8> bytes{};
+    writeFloatColor(bytes.data(), {2.5f, -.75f, 1000.f, .125f}, 0b1011, ColorFormat::RGBA16Float);
+    EXPECT_EQ(readFloatColor(bytes.data(), ColorFormat::RGBA16Float), (std::array{2.5f, -.75f, 0.f, .125f}));
+    EXPECT_EQ(readFloatColor(bytes.data(), ColorFormat::RG16Float), (std::array{2.5f, -.75f, 0.f, 1.f}));
+}
+
+TEST(VulkanPointsTest, HalfFloatTargetsKeepHdrValuesAndSampleBack)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(shader) << shader.error;
+    std::array<RasterDraw::Vertex, 1> point{{{.5f, .5f, {}}}};
+    point[0].inputs[0] = {2.5f, -.75f, 1000.f, .125f};
+    std::vector<std::uint8_t> target(2 * 8);
+    RasterDraw draw{shader, point, {}, {}, target, 2, 1, 2, {0, 0, 2, 1}, 15, {}};
+    draw.topology = RasterDraw::Topology::Points;
+    draw.colorFormat = ColorFormat::RGBA16Float;
+    VulkanRasterBackend backend(true, true);
+    auto rendered = backend.renderDeferred(draw);
+    ASSERT_TRUE(rendered) << backend.lastError();
+    ASSERT_TRUE(rendered->readback);
+    // A second pass over the first one's result, as titles render into the same target again.
+    draw.renderedTarget = rendered->readback;
+    auto again = backend.renderDeferred(draw);
+    ASSERT_TRUE(again) << backend.lastError();
+    rendered->resolve();
+    again->resolve();
+    EXPECT_EQ(readFloatColor(rendered->rgba.data(), ColorFormat::RGBA16Float), (std::array{2.5f, -.75f, 1000.f, .125f}));
+    const auto sampled = lowerFragmentShader(*decodeProgram(
+            {2, 1u << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x13, 0x30000000u | (1u << 12) | (2u << 15) | (3u << 18), 1u << 23, 0}));
+    ASSERT_TRUE(sampled) << sampled.error;
+    RasterDraw::Texture texture{sampled.textures[0], 2, 1, {}, [](unsigned, unsigned) { return std::array<float, 4>{}; }};
+    texture.rendered = draw.renderedTarget;
+    texture.renderedFormat = ColorFormat::RGBA16Float;
+    texture.unorm8Pitch = 2;
+    texture.unorm8Map = 0x00010203;
+    std::array<RasterDraw::Vertex, 1> one{{{.5f, .5f, {}}}};
+    one[0].inputs[0] = {.25f, .5f, 0, 1};
+    std::vector<std::uint8_t> output(16);
+    RasterDraw sampleDraw{sampled, one, {}, std::span{&texture, 1}, output, 1, 1, 1, {0, 0, 1, 1}, 15, {}};
+    sampleDraw.topology = RasterDraw::Topology::Points;
+    sampleDraw.colorFormat = ColorFormat::RGBA32Float;
+    const auto result = backend.render(sampleDraw);
+    ASSERT_TRUE(result) << backend.lastError();
+    EXPECT_EQ(readFloatColor(result->rgba.data()), (std::array{2.5f, -.75f, 1000.f, .125f}));
+}
+
+TEST(VulkanPointsTest, Rg32FloatTargetsKeepFullPrecisionAndSampleAsTwoChannels)
+{
+    using namespace Core::Gfx;
+    // Shadow depths need more than eight bits: GX2 0x81E is R32G32_FLOAT.
+    EXPECT_EQ(colorFormat(0x81E), ColorFormat::RG32Float);
+    EXPECT_EQ(colorElementBytes(ColorFormat::RG32Float), 8u);
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(shader) << shader.error;
+    std::array<RasterDraw::Vertex, 4> points{{{1.5f, .5f, {}}, {1.5f, .5f, {}}, {3.5f, 1.5f, {}}, {-.5f, .5f, {}}}};
+    for (auto &v: points)
+        v.inputs[0] = {2.f, -.5f, .25f, 1.f};
+    std::vector<std::uint8_t> target(6 * 2 * 8);
+    for (unsigned i = 0; i < 12; ++i)
+        writeFloatColor(target.data() + i * 8, {.3333333f, 12345.678f, .75f, .125f}, 15, ColorFormat::RG32Float);
+    RasterDraw draw{shader, points, {}, {}, target, 4, 2, 6, {1, 0, 2, 2}, 7, {true, 1, 1, 0, 1, 1, 0, {}}};
+    draw.topology = RasterDraw::Topology::Points;
+    draw.colorFormat = ColorFormat::RG32Float;
+    VulkanRasterBackend backend(true, true);
+    auto first = backend.renderDeferred(draw);
+    ASSERT_TRUE(first) << backend.lastError();
+    ASSERT_TRUE(first->readback);
+    draw.renderedTarget = first->readback;
+    auto second = backend.renderDeferred(draw);
+    ASSERT_TRUE(second) << backend.lastError();
+    first->resolve();
+    second->resolve();
+    // Additive blending in full float precision (two points hit texel 1 per draw); only R and G exist.
+    const auto add = [](std::array<float, 4> value, unsigned times) {
+        for (unsigned i = 0; i < times; ++i)
+            value = {value[0] + 2.f, value[1] - .5f, 0.f, 1.f};
+        return value;
+    };
+    const std::array<float, 4> initial{.3333333f, 12345.678f, 0.f, 1.f};
+    for (unsigned i = 0; i < 12; ++i) {
+        const auto a = readFloatColor(first->rgba.data() + i * 8, ColorFormat::RG32Float);
+        const auto b = readFloatColor(second->rgba.data() + i * 8, ColorFormat::RG32Float);
+        EXPECT_EQ(a, i == 1 ? add(initial, 2) : initial);
+        EXPECT_EQ(b, i == 1 ? add(initial, 4) : initial);
+    }
+    // Sampled as a texture: R and G, then B 0 and A 1, here swapped by the component map.
+    const auto sampled = lowerFragmentShader(*decodeProgram(
+            {2, 1u << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x13, 0x30000000u | (1u << 12) | (2u << 15) | (3u << 18), 1u << 23, 0}));
+    ASSERT_TRUE(sampled) << sampled.error;
+    RasterDraw::Texture texture{sampled.textures[0], 4, 2, {}, [](unsigned, unsigned) { return std::array<float, 4>{}; }};
+    texture.rendered = draw.renderedTarget;
+    texture.renderedFormat = ColorFormat::RG32Float;
+    texture.unorm8Pitch = 6;
+    texture.unorm8Map = 0x03010002;
+    std::array<RasterDraw::Vertex, 1> one{{{.5f, .5f, {}}}};
+    one[0].inputs[0] = {.375f, .25f, 0, 1};
+    std::vector<std::uint8_t> output(16);
+    RasterDraw sampleDraw{sampled, one, {}, std::span{&texture, 1}, output, 1, 1, 1, {0, 0, 1, 1}, 15, {}};
+    sampleDraw.topology = RasterDraw::Topology::Points;
+    sampleDraw.colorFormat = ColorFormat::RGBA32Float;
+    const auto result = backend.render(sampleDraw);
+    ASSERT_TRUE(result) << backend.lastError();
+    const auto texel = add(initial, 2);
+    EXPECT_EQ(readFloatColor(result->rgba.data()), (std::array{1.f, texel[1], texel[0], 0.f}));
 }
 
 TEST(LatteLoweringTest, FragmentKcacheWindowsUseBanksAndOffsetsWhileConstantFileStaysIndependent)
@@ -4487,6 +4709,27 @@ TEST(LatteLoweringTest, TruncConsumesScalarResultWithoutRegisterWrites)
         EXPECT_EQ(reference.color, (std::array{expected, 0.f, 0.f, 0.f}));
         ASSERT_NO_FATAL_FAILURE(compareNativeControlFlow(*program, inputs, reference.color));
     }
+}
+
+TEST(LatteLoweringTest, ForwardingAndPredicateBookkeepingAreOnlyEmittedWhenUsed)
+{
+    // SIN writes PS, TRUNC reads PS and writes PV.x, MOV reads PV.x. Only the next group reads each
+    // forwarding write, so the last PV write is dead, and no group is predicated or updates the
+    // predicate: their save/restore and execute flags would only bloat the driver's input.
+    const auto program = decodeProgram({2, (8u << 26) | (2u << 18), 3u << 15, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x80000000u, OP2_SIN << 7,
+                                        0x80000000u | SRC_PS, OP2_TRUNC << 7, 0x80000000u | SRC_PV, (OP2_MOV << 7) | 16u | (3u << 21)});
+    const auto fragment = lowerFragmentShader(*program);
+    ASSERT_TRUE(fragment) << fragment.error;
+    const auto count = [&](std::string_view text) {
+        std::size_t found = 0;
+        for (auto at = fragment.source.find(text); at != std::string::npos; at = fragment.source.find(text, at + 1))
+            ++found;
+        return found;
+    };
+    EXPECT_EQ(count("ps=t"), 1u);
+    EXPECT_EQ(count("pv[0]=t"), 1u);
+    EXPECT_EQ(count("nextPred"), 0u);
+    EXPECT_EQ(count("bool e"), 0u);
 }
 
 TEST(LatteLoweringTest, AddressFloorAndTruncHaveDistinctHardwareOpcodes)
