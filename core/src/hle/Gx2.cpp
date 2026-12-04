@@ -2288,6 +2288,12 @@ void RegisterGx2Functions()
     });
     Core::syscallHandler.registerSyscall("GX2DrawEx", gx2_rec<C::DrawEx>);
     Core::syscallHandler.registerSyscall("GX2DrawIndexedEx", gx2_rec<C::DrawIndexedEx>);
+    // GX2DrawEx2(mode, count, offset, instances, baseInstance) and
+    // GX2DrawIndexedEx2(mode, count, indexType, indices, offset, instances, baseInstance) are the
+    // Ex draws plus a base instance (SQ_VTX_START_INST_LOC). The recorded arguments keep the Ex
+    // layout; the base instance is the next argument register.
+    Core::syscallHandler.registerSyscall("GX2DrawEx2", gx2_rec<C::DrawEx>);
+    Core::syscallHandler.registerSyscall("GX2DrawIndexedEx2", gx2_rec<C::DrawIndexedEx>);
     Core::syscallHandler.registerSyscall("GX2CopyColorBufferToScanBuffer", gx2_rec<C::CopyColorBufferToScanBuffer>);
     Core::syscallHandler.registerSyscall("GX2SwapScanBuffers", gx2_swap); // replays + presents the frame
     Core::syscallHandler.registerSyscall("GX2GetSwapStatus", gx2_GetSwapStatus);
