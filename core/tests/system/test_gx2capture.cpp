@@ -846,6 +846,54 @@ TEST_F(Gx2CaptureTest, SubmittedBufferVersionsDetectChangesInEveryByteAndPartial
     }
 }
 
+TEST_F(Gx2CaptureTest, SubmittedMultiPageBuffersFollowEveryWrittenPage)
+{
+    // A capture copies only the pages written since the version it refreshes, which is several
+    // captures old once replay has released it: every capture must match memory, and versions
+    // replay still holds keep their bytes.
+    constexpr std::uint32_t address = 0x28010800, bytes = 4 * 4096; // partial first and last pages
+    const auto fill = [&](std::uint32_t from, std::uint32_t to, std::uint32_t seed) {
+        for (auto at = from; at < to; at += 4)
+            cpu->m_memory.write<std::uint32_t>(address + at, seed + at);
+    };
+    fill(0, bytes + 16, 0);
+    Core::Gfx::Gx2Command bind{Core::Gfx::Gx2Cmd::SetAttribBuffer};
+    bind.gpr = {0, bytes, 4, address};
+    Core::Gfx::Gx2CommandStream stream;
+    stream.push(bind);
+    Core::Gfx::Gx2BufferSnapshots cache;
+    struct Held {
+            Core::Gfx::Gx2BufferSnapshot snapshot;
+            std::vector<std::uint8_t> expected;
+    };
+    std::vector<Held> held;
+    const auto capture = [&] {
+        cache.capture(stream, cpu->m_memory);
+        ASSERT_EQ(stream.bufferSnapshots().size(), 1u);
+        const auto &snapshot = std::as_const(stream).bufferSnapshots()[0];
+        ASSERT_EQ(snapshot.bytes, bytes + 16);
+        const auto *memory = cpu->m_memory.hostPtr(address, snapshot.bytes);
+        held.push_back({snapshot, {memory, memory + snapshot.bytes}});
+        for (const auto &[version, expected]: held)
+            EXPECT_EQ(std::memcmp(std::as_const(version.data).data(), expected.data(), expected.size()), 0);
+    };
+    ASSERT_NO_FATAL_FAILURE(capture());
+    fill(2 * 4096, 3 * 4096, 1000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    fill(0, 16, 2000);
+    fill(bytes - 8, bytes + 16, 3000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    held.erase(held.begin(), held.begin() + 2); // replay releases the two oldest versions
+    fill(3 * 4096 + 100, 3 * 4096 + 200, 4000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    held.clear();
+    fill(4096, 4096 + 4, 5000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    const auto version = held.back().snapshot.hash;
+    ASSERT_NO_FATAL_FAILURE(capture());
+    EXPECT_EQ(held.back().snapshot.hash, version); // unchanged memory keeps its version
+}
+
 TEST_F(Gx2CaptureTest, SubmittedBuffersDetectStoresWithoutWriteTracking)
 {
     constexpr std::uint32_t address = 0x28010000;

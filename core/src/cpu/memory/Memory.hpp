@@ -229,6 +229,19 @@ namespace Core {
                     generation += m_tracking->pageWrites[page].load(std::memory_order_acquire);
                 return generation;
             }
+            // The write counter of each 4 KiB page of a range, whose sum writeGeneration() reports:
+            // a copy of the range only differs from memory in pages whose counters moved since it
+            // was taken. False where writeGeneration() reports nothing.
+            [[nodiscard]] bool pageWriteStamps(const std::uint32_t address, const std::size_t bytes, std::vector<std::uint32_t> &stamps) const
+            {
+                if (!writeGeneration(address, bytes))
+                    return false;
+                const auto pages = mainPages(address, bytes);
+                stamps.resize(pages->second - pages->first + 1);
+                for (auto page = pages->first; page <= pages->second; ++page)
+                    stamps[page - pages->first] = m_tracking->pageWrites[page].load(std::memory_order_acquire);
+                return true;
+            }
             void setUntrackedStores(const bool untracked) noexcept { m_tracking->untracked.store(untracked, std::memory_order_relaxed); }
             // One bit per main-RAM page holding decoded code or watched data. Generated code stores
             // directly only into clear pages and sends the others through write().
