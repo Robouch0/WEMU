@@ -58,7 +58,7 @@ WEMU employs a layered testing strategy balancing fast local feedback, automated
 
 `TitleBootTest` (`core/tests/system/test_title_boot.cpp`) covers a full flow rather than one function: it loads `games/{pong,tetris,pacman,mario}/code/*.rpx` with the real loader, hands the module to the interpreter with the same stack, small-data bases and `argv` as `main.cpp`, lets the HLE layer answer every OS call, and records the frames the title presents through a host presenter that closes the window after 30 frames. A title fails if it faults, stops presenting, or never shows a frame with more than one colour.
 
-The four titles run in the same process on purpose: that is how the test found BOOT-01 on its first run, a heap registry that survived from one guest memory to the next ([regressions.md](regressions.md#6-defects-found-by-the-end-to-end-boot-test-2026-12-04)). It is part of `wemu_tests`, so it runs in every CI job that runs the core tests, macOS included.
+The four titles run in the same process on purpose: that is how the test found BOOT-01 on its first run, a heap registry that survived from one guest memory to the next ([regressions.md](regressions.md#6-defects-found-by-the-end-to-end-boot-test-2026-12-04)). It is part of `wemu_tests`, so it runs in every CI job that runs the core tests (Linux; macOS is checked locally since the macOS jobs left CI, [tech-debt.md](tech-debt.md) item 21).
 
 ### Functional suite (RPX)
 
@@ -280,7 +280,6 @@ The CI pipeline runs on every push and PR targeting `dev` or `main`:
 |---|---|---|
 | **Full Build (core + gui)** | Ubuntu 26.04 (GCC 14) | Full release build; executes core and GUI tests using headless Vulkan (lavapipe). |
 | **Unit Tests** | Ubuntu 26.04 (LLVM OFF) & Ubuntu 24.04 (LLVM ON, LLVM 19) | Standalone core build and test execution across compiler/LLVM matrix. |
-| **macOS arm64** | macOS 15 (Ninja, LLVM ON/OFF) | Cross-platform build and unit tests with MoltenVK. |
 | **clang-format** | Ubuntu 24.04 (clang-format 19.1.1, from apt) | Validates code formatting across `core/src` and `core/tests` (`--dry-run --Werror`). |
 | **clang-tidy** | Ubuntu 24.04 (clang-tidy 19, GCC 14) | Static analysis on `core/src` with warnings as errors (`-warnings-as-errors='*'`). |
 | **Core coverage** (`coverage.yml`, on demand) | Ubuntu 26.04 (GCC 14, lcov) | Debug `--coverage` build, every core test, critical-path summary and HTML report as an artifact. Started by the `coverage` label or by hand. |

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Makes every job of .github/workflows/wemu-checks.yml a required status check on `dev`
 # (ruleset "Dev protection"), so a pull request that fails formatting, static analysis or the
-# macOS build can no longer be merged. Needs a GitHub account with admin rights on the
+# LLVM unit-test matrix can no longer be merged. Keep the list in step with the workflow: a
+# required check that no job reports blocks every pull request. Needs a GitHub account with admin rights on the
 # repository (check with `gh auth status`). Pass --dry-run to print the new rules only.
 set -euo pipefail
 
@@ -11,8 +12,6 @@ checks=(
     "Full Build (core + gui)"
     "Unit Tests (ubuntu-26.04, OFF)"
     "Unit Tests (ubuntu-24.04, ON)"
-    "macOS arm64 (LLVM OFF)"
-    "macOS arm64 (LLVM ON)"
     "clang-format"
     "clang-tidy"
 )

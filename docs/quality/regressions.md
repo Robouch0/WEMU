@@ -90,7 +90,7 @@ GitHub Actions (`.github/workflows/wemu-checks.yml`) runs the unit tests, clang-
 - **Caught by:** both `macOS arm64` jobs of run [`47353949419`](https://github.com/Robouch0/WEMU/actions/runs/47353949419): `Undefined symbols for architecture arm64: "Core::Jit::callout(InstructionID)", "Core::Jit::takePendingException()"`.
 - **What it would have broken:** `Callouts.cpp` and `X64Jit.cpp` are compiled only for the x86-64 JIT, so `wemu_tests` no longer built on macOS: every macOS developer would have lost the whole unit-test suite. The Linux jobs, the only required check, were green.
 - **Fix:** `4e1c0f8` "fix(tests): build the JIT callout test only with the x86-64 JIT" (guarded by `WEMU_HAS_X64_JIT`, like the other x64 JIT tests).
-- **Blocked, then passed:** red on 2026-12-04 14:34 and 14:37; run [`47362542737`](https://github.com/Robouch0/WEMU/actions/runs/47362542737) passed both macOS jobs. This case is also why every CI job should be required on `dev` ([tech-debt.md](tech-debt.md) item 14).
+- **Blocked, then passed:** red on 2026-12-04 14:34 and 14:37; run [`47362542737`](https://github.com/Robouch0/WEMU/actions/runs/47362542737) passed both macOS jobs. This case is also why every CI job should be required on `dev` ([tech-debt.md](tech-debt.md) item 14). The macOS jobs were removed from CI on 2026-12-05, so this class of error is no longer caught automatically ([tech-debt.md](tech-debt.md) item 21).
 
 ---
 

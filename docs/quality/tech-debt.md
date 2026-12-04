@@ -32,6 +32,7 @@ Costs are estimated as **S** ($< 2$ days), **M** ($2\text{--}5$ days), or **L** 
 | **18. Remaining Stubs** | Low: `__os_snprintf` writes an empty string; `OSGetTitleID` returns 0; `nn::act` ID getters return constants. Not tested on purpose: a test would only freeze placeholder behaviour. | Implemented as needed to boot titles. | **S** | `@Robouch0` |
 | **19. Compiler Runs With Default Warnings** | Low: `-Wall -Wextra` are not enabled, so unused variables, sign comparisons and missing overrides go unreported; the GCC warning count in [static-analysis.md](static-analysis.md) is a floor. | The project never set warning flags, and enabling them now would surface a backlog to triage first. | **M** | `@Robouch0` |
 | **20. Log Levels Used as a Visibility Switch** | Low: the default level shows errors only, so status lines (`[X64JIT] enabled`, `[GX2] swap #0`) are logged as `[ERROR]`, and about 170 traces bypass `Utils::Log` (`printf`, `std::cout`) and carry no time. Real errors are harder to spot in a session log. | Levels were bent to keep bring-up output visible without changing `WEMU_LOG_LEVEL`. | **M** | `@Robouch0` |
+| **21. No macOS Job in CI** | Medium: since 2026-12-05 nothing checks that WEMU still builds and passes its tests on macOS, the platform most of the team develops on. The same evening `dev` stopped compiling there (`st_mtim` in `PipelineBlobStore.cpp`). | The jobs were removed in `25fc9b3` (no reason recorded), probably for their run time. | **S** | `@NicolasMelet` |
 
 ---
 
@@ -106,7 +107,7 @@ Costs are estimated as **S** ($< 2$ days), **M** ($2\text{--}5$ days), or **L** 
 
 ### Item 14: CI Checks Not Listed as Required Status Checks (partly resolved 2026-11-12)
 - **Now:** the `Dev protection` ruleset requires 1 approving review and the `Full Build (core + gui)` check, which builds everything and runs the core and GUI tests. A pull request with failing tests can no longer be merged into `dev`.
-- **Still advisory:** `clang-format`, `clang-tidy`, `Unit Tests` (Linux LLVM matrix) and `macOS arm64` on `dev`; `main` requires only `check-source-branch` (its changes come from `dev`).
+- **Still advisory:** `clang-format`, `clang-tidy` and `Unit Tests` (Linux LLVM matrix) on `dev`; `main` requires only `check-source-branch` (its changes come from `dev`).
 - **Why it matters:** pull request #297 was red on `clang-format` and both `macOS arm64` jobs on 2026-12-04 and could still have been merged ([CI-04 and CI-05](regressions.md#3-regressions-caught-by-ci-before-merge)).
 - **Remediation:** add every job of `wemu-checks.yml` to the `Dev protection` ruleset. Only a repository admin can do it, in *Settings → Rules → Dev protection → Require status checks*, or with [`tools/require-dev-checks.sh`](../../tools/require-dev-checks.sh).
 
@@ -136,3 +137,9 @@ Costs are estimated as **S** ($< 2$ days), **M** ($2\text{--}5$ days), or **L** 
 ### Item 20: Log Levels Used as a Visibility Switch
 - **Detail:** `WEMU_LOG_LEVEL` defaults to 4 (errors only). Status and telemetry lines are therefore logged with `Utils::Log::error`, and debugging traces use `printf`/`std::cout` (89 + 69 calls in `core/src`, 2026-11-15), which have no time prefix.
 - **Remediation:** default the GUI session to `info`, move status lines to `info` and telemetry to `debug`, and route the traces through `Utils::Log` with their subsystem tag.
+
+### Item 21: No macOS Job in CI
+- **Detail:** commit `25fc9b3` (2026-12-05) removed the two `macOS arm64` jobs from `wemu-checks.yml`. Only Linux builds and tests are checked on each pull request.
+- **Risk:** a Linux-only API or a test that only links with the x86-64 JIT reaches `dev` unnoticed. Both happened: CI-05 was stopped by the macOS jobs on 2026-12-04, and after they were removed `dev` stopped compiling on macOS (`stat::st_mtim` in `core/src/gfx/PipelineBlobStore.cpp`, which Darwin names `st_mtimespec`). That was found when merging `dev` into pull request #297 and fixed there with an `__APPLE__` branch.
+- **Remediation:** restore one macOS job (LLVM off is enough) as a required check, or run it nightly if its time is the concern.
+
