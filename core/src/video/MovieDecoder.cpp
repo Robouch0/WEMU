@@ -108,7 +108,10 @@ namespace Core::Video {
         const auto *stream = impl->format->streams[impl->stream];
         const long double ticks =
                 static_cast<long double>(seconds) / av_q2d(stream->time_base) + (stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time);
-        if (!std::isfinite(ticks) || ticks < std::numeric_limits<std::int64_t>::min() || ticks > std::numeric_limits<std::int64_t>::max())
+        // INT64_MAX is not representable where long double is a double (2^63 after rounding), so
+        // compare against -INT64_MIN = 2^63, which is exact: the cast below stays defined.
+        constexpr long double int64Min = static_cast<long double>(std::numeric_limits<std::int64_t>::min());
+        if (!std::isfinite(ticks) || ticks < int64Min || ticks >= -int64Min)
             throw std::runtime_error("Movie seek position exceeds timestamp range");
         const auto target = static_cast<std::int64_t>(ticks);
         if (av_seek_frame(impl->format, impl->stream, target, AVSEEK_FLAG_BACKWARD) < 0)
