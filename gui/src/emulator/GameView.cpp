@@ -5,6 +5,15 @@
 #include <QSGSimpleTextureNode>
 #include <utility>
 
+namespace {
+// WEMU_UNTHROTTLED=1 measures the core, not the display.
+bool unthrottled()
+{
+    static const bool value = qEnvironmentVariableIntValue("WEMU_UNTHROTTLED") == 1;
+    return value;
+}
+} // namespace
+
 GameView::GameView(QQuickItem *parent) : QQuickItem(parent)
 {
     setFlag(ItemHasContents, true);
@@ -12,7 +21,7 @@ GameView::GameView(QQuickItem *parent) : QQuickItem(parent)
             this, &GameView::frameUploaded, this,
             [this](quint64 sequence, quint64 revision) {
                 // These callbacks and all revision/sequence writes run on the GUI thread.
-                if (revision == m_revision && sequence == m_sequence)
+                if (!unthrottled() && revision == m_revision && sequence == m_sequence)
                     m_ready = sequence;
             },
             Qt::QueuedConnection);
@@ -53,6 +62,13 @@ void GameView::setFrame(const QImage &image, quint64 sequence)
     if (!sequence)
         m_ready = 0;
     update();
+    // Unthrottled: acknowledge on receipt (the image is already a private copy) so the
+    // window's refresh rate does not pace the core. Each refresh shows the newest frame.
+    if (unthrottled() && sequence) {
+        m_ready = 0;
+        QMetaObject::invokeMethod(this, [this, sequence] { emit framePresented(sequence); }, Qt::QueuedConnection);
+        return;
+    }
     if (window() && !window()->isExposed() && sequence)
         emit framePresented(sequence);
 }
