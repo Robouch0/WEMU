@@ -1814,7 +1814,7 @@ namespace Core::Gfx {
         if (!m_mem || !surface.imagePtr || !surface.width || !surface.height || !surface.depth || surface.depth > 256 || surface.firstMip ||
             surface.pitch < surface.width || !surface.imageSize || surface.imageSize % surface.depth ||
             std::uint64_t(surface.width) * surface.height * surface.depth > 4ull * 1024 * 1024 ||
-            (!linear && surface.tileMode != 2 && surface.tileMode != 4) || (format != 0x16 && format != 0x1A && format != 0x06))
+            (!linear && surface.tileMode != 2 && surface.tileMode != 4) || (format != 0x16 && format != 0x1A && format != 0x06 && format != 0x20))
             return {};
         const auto *base = m_mem->hostPtr(surface.imagePtr);
         const auto *last = std::uint64_t(surface.imagePtr) + surface.imageSize <= 0x100000000ull
@@ -1831,6 +1831,8 @@ namespace Core::Gfx {
                 return mantissa ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
             return std::ldexp(1.0f + fraction, int(exponent) - 15);
         };
+        // 16_16_16_16_FLOAT volumes (colour grading LUTs) have 8-byte elements; the others 4.
+        const unsigned elementBytes = format == 0x20 ? 8 : 4;
         const std::uint32_t stride = surface.imageSize / surface.depth;
         std::vector<float> texels(std::size_t(surface.width) * surface.height * surface.depth * 4);
         for (unsigned z = 0; z < surface.depth; ++z) {
@@ -1849,24 +1851,31 @@ namespace Core::Gfx {
             for (unsigned y = 0; y < surface.height; ++y)
                 for (unsigned x = 0; x < surface.width; ++x) {
                     const std::uint64_t offset =
-                            std::uint64_t(z) * stride + (linear ? (std::uint64_t(y) * surface.pitch + x) * 4
-                                                                : tiledElementOffset(x, y, surface.pitch, 32, surface.tileMode, swizzle));
-                    if (offset + 4 > std::uint64_t(z + 1) * stride)
+                            std::uint64_t(z) * stride + (linear ? (std::uint64_t(y) * surface.pitch + x) * elementBytes
+                                                                : tiledElementOffset(x, y, surface.pitch, elementBytes * 8, surface.tileMode, swizzle));
+                    if (offset + elementBytes > std::uint64_t(z + 1) * stride)
                         return {};
                     const std::uint32_t word =
                             base[offset] | (base[offset + 1] << 8) | (base[offset + 2] << 16) | (std::uint32_t(base[offset + 3]) << 24);
                     std::array<float, 4> raw{0, 0, 0, 1};
                     if (rendered) {
-                        const auto local = (std::size_t(y) * surface.pitch + x) * 4;
-                        if (local + 4 > rendered->size())
+                        // Rendered backings keep RGBA8, or the colour target's own float layout.
+                        const std::size_t texelsPerSlice = std::size_t(surface.pitch) * surface.height;
+                        const bool halfBacking = format == 0x20 && rendered->size() == texelsPerSlice * 8;
+                        const auto local = (std::size_t(y) * surface.pitch + x) * (halfBacking ? 8 : 4);
+                        if (local + (halfBacking ? 8 : 4) > rendered->size())
                             return {};
-                        if (surface.format == 0x816)
+                        if (halfBacking)
+                            raw = readFloatColor(rendered->data() + local, ColorFormat::RGBA16Float);
+                        else if (surface.format == 0x816)
                             raw = readFloatColor(rendered->data() + local, ColorFormat::R11G11B10Float);
                         else
                             for (unsigned c = 0; c < 4; ++c)
                                 raw[c] = float((*rendered)[local + c]) / 255.f;
                     } else if (format == 0x16) { // R11G11B10_FLOAT
                         raw = {smallFloat(word & 0x7FF, 6), smallFloat((word >> 11) & 0x7FF, 6), smallFloat(word >> 22, 5), 1.0f};
+                    } else if (format == 0x20) { // 16_16_16_16_FLOAT, little-endian halves
+                        raw = readFloatColor(base + offset, ColorFormat::RGBA16Float);
                     } else if (format == 0x06) { // R32_FLOAT
                         raw[0] = asFloat(word);
                     } else {
