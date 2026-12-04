@@ -1,0 +1,72 @@
+name: Coverage
+
+# Measures core unit-test coverage with the same commands as docs/quality/testing-policy.md
+# section 3. It is not run on every pull request (a Debug --coverage build and test run take
+# about half an hour on a hosted runner): add the `coverage` label to a pull request, or start
+# it by hand from the Actions tab.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [dev, main]
+    types: [labeled, synchronize, opened, reopened]
+
+jobs:
+  coverage:
+    name: Core coverage (GCC 14, lcov)
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'coverage')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake build-essential g++-14 pkg-config lcov \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
+            zlib1g-dev libsdl2-dev libvulkan-dev vulkan-tools vulkan-validationlayers libglm-dev libglfw3-dev \
+            glslang-tools spirv-tools mesa-vulkan-drivers
+
+      - name: Configure core (Debug, coverage, LLVM off)
+        run: cmake -S core -B build-cov -DCMAKE_BUILD_TYPE=Debug -DENABLE_COVERAGE=ON -DWEMU_ENABLE_LLVM=OFF -DCMAKE_CXX_COMPILER=g++-14
+
+      # More parallel jobs run out of memory with --coverage -O0 -g.
+      - name: Build the core tests
+        run: cmake --build build-cov --target wemu_tests -j3
+
+      - name: Run every core test with headless Vulkan
+        run: |
+          export WEMU_TEST_VULKAN=1
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name '*lvp*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          find build-cov -name '*.gcda' -delete
+          ./build-cov/tests/wemu_tests --gtest_brief=1
+
+      - name: Collect coverage (core/src, documented exclusions)
+        run: |
+          lcov --gcov-tool gcov-14 --capture --directory build-cov -o build-cov/cov.info --ignore-errors inconsistent,corrupt,mismatch,negative,unused -q
+          lcov --gcov-tool gcov-14 --extract build-cov/cov.info "$PWD/core/src/*" -o build-cov/cov-core.info --ignore-errors inconsistent,unused -q
+          lcov --gcov-tool gcov-14 --remove build-cov/cov-core.info '*stb_image*' '*/core/src/gfx/init/*' -o build-cov/cov-wemu.info --ignore-errors inconsistent,unused -q
+          lcov --summary build-cov/cov-wemu.info --ignore-errors inconsistent
+          lcov --list build-cov/cov-wemu.info --ignore-errors inconsistent > build-cov/coverage.txt
+          genhtml build-cov/cov-wemu.info -o build-cov/coverage_report --ignore-errors inconsistent,corrupt -q
+
+      - name: Critical-path summary
+        run: |
+          {
+            echo "## Core coverage (commit ${GITHUB_SHA::7})"
+            echo
+            python3 tests/coverage/critical_path.py build-cov/cov-wemu.info
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            build-cov/coverage_report
+            build-cov/coverage.txt
+            build-cov/cov-wemu.info
+          retention-days: 90
