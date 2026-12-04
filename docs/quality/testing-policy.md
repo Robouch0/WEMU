@@ -41,13 +41,13 @@ WEMU employs a layered testing strategy balancing fast local feedback, automated
        |   (12 Qt/lifecycle/protocol test programs)  |
        +---------------------------------------------+
        |            Core Unit Tests                  |
-       |     (~1,305 GoogleTest cases, CI gates)     |
+       |     (~1,318 GoogleTest cases, CI gates)     |
        +---------------------------------------------+
 ```
 
 | Level | Scope | Framework / Tool | Automation | Rationale & Scope |
 |---|---|---|---|---|
-| **Core Unit Tests** | CPU instructions, registers, memory maps, JIT blocks, math utilities | GoogleTest | Automated (CI + local `ctest`) | ~1,305 test cases across 12 areas (`arithmetic`, `binary`, `branch`, `float`, `interpreter`, `jit`, `load`, `logical`, `shift`, `spr`, `store`, `system`). Deterministic; the whole binary takes about 2 minutes in a Debug coverage build, most of it in `system`. |
+| **Core Unit Tests** | CPU instructions, registers, memory maps, JIT blocks, math utilities | GoogleTest | Automated (CI + local `ctest`) | ~1,318 test cases across 12 areas (`arithmetic`, `binary`, `branch`, `float`, `interpreter`, `jit`, `load`, `logical`, `shift`, `spr`, `store`, `system`). Deterministic; the whole binary takes about 2 minutes in a Debug coverage build, most of it in `system`. |
 | **GUI Tests** | Remote protocol, launch environment, profile manager, title scanner, preferences, session lifecycle | Qt Test / Custom runners | Automated (CI + local `ctest`) | 12 test binaries verifying GUI configuration, state transitions, and background process management using headless Vulkan (lavapipe). |
 | **Integration (title boot)** | Full flow: RPX file $\rightarrow$ Loader $\rightarrow$ CPU $\rightarrow$ HLE $\rightarrow$ host presenter | GoogleTest, `core/tests/system/test_title_boot.cpp` | Automated (CI + local `ctest`) | Boots the four homebrew titles in `games/` one after the other in one process, as `core/src/main.cpp` does; each must run 30 frames without a fault and present a drawn frame. About 2.5 s, no GPU needed, so it runs on every pull request. See [below](#automated-integration-test). |
 | **Functional / Integration** | Full pipeline: Loader $\rightarrow$ CPU $\rightarrow$ HLE $\rightarrow$ GX2 $\rightarrow$ Vulkan $\rightarrow$ Framebuffer | Homebrew RPX suite (`tests/rpx-suite/`) | Automated locally (`run.py`), manual in CI | Exercises 13 scenes under retail-like workloads. Evaluates pixel color probes, multi-core determinism, frame pacing, and memory stability against baselines. |
@@ -75,14 +75,14 @@ The four titles run in the same process on purpose: that is how the test found B
 
 ## 3. Code Coverage
 
-### Current Coverage Figures (Verified 2026-11-15)
+### Current Coverage Figures (Final measurement, 2026-12-04)
 
-Measured locally with `gcov-14` / `lcov` on the `core` unit tests (1,305 tests, commit `d9502bd`), with the [exclusions](#coverage-exclusions) below. Report: [analysis/coverage-report-2026-11-15.pdf](analysis/coverage-report-2026-11-15.pdf) (cover with the critical-path figures, then the lcov summary and every file); plain-text list: [analysis/coverage-2026-11-15.txt](analysis/coverage-2026-11-15.txt).
+Measured in CI by the [Coverage workflow](#coverage-in-ci), run [`47362558344`](https://github.com/Robouch0/WEMU/actions/runs/47362558344): `gcov-14` / `lcov` on the `core` unit tests (1,318 tests: 1,313 passed, 5 skipped, 0 failed), with the [exclusions](#coverage-exclusions) below. Per-file list: [analysis/coverage-2026-12-04.txt](analysis/coverage-2026-12-04.txt); the HTML report is the run's `coverage-report` artifact. The previous measurement (2026-11-15, taken locally) is in [analysis/coverage-report-2026-11-15.pdf](analysis/coverage-report-2026-11-15.pdf) and [analysis/coverage-2026-11-15.txt](analysis/coverage-2026-11-15.txt).
 
 | Scope | Lines | Functions | Target |
 |---|---|---|---|
-| **Critical path** (stages 1–6 of §1, core side) | **82.5%** (16,240 of 19,675) | **88.3%** | $\ge 80\%$: met |
-| **All WEMU core code** | **82.6%** (20,310 of 24,603) | **80.8%** | $\ge 70\%$: met |
+| **Critical path** (stages 1–6 of §1, core side) | **82.7%** (16,311 of 19,724) | **89.0%** | $\ge 80\%$: met |
+| **All WEMU core code** | **82.2%** (20,380 of 24,783) | **80.5%** | $\ge 70\%$: met |
 
 The critical path is 80% of the measured core code. Stage 6 is counted for `core/src/video/` only: the GUI side (`gui/src/emulator/`) is tested by the GUI test binaries, whose coverage is not measured ([tech-debt.md](tech-debt.md) item 12).
 
@@ -90,19 +90,18 @@ The critical path is 80% of the measured core code. Stage 6 is counted for `core
 
 | Stage | Lines | Functions |
 |---|---|---|
-| 1. Game loading (`binary/Loader.cpp`) | 98.6% | 100% |
-| 2. PowerPC execution (`cpu/interpreter`, `jit`, `instructions`, `memory`) | 95.0% | 98.8% |
-| 3. OS emulation (`Coreinit`, `CoreinitExtra`, `Fs`, `MemHeap`) | 88.6% | 76.2% |
-| 4. GX2 command processing (`hle/Gx2.cpp`, `gfx/Gx2Replayer.cpp`) | 68.7% | 81.0% |
-| 5. Shader translation and Vulkan (`Latte*`, `SpirvCompiler`, `VulkanRasterBackend`) | 87.5% | 93.9% |
-| 6. Presentation, core side (`video/`) | 81.8% | 95.7% |
+| 1. Game loading (`binary/Loader.cpp`) | 99.4% | 100% |
+| 2. PowerPC execution (`cpu/interpreter`, `jit`, `instructions`, `memory`) | 94.9% | 98.6% |
+| 3. OS emulation (`Coreinit`, `CoreinitExtra`, `Fs`, `MemHeap`) | 89.2% | 78.2% |
+| 4. GX2 command processing (`hle/Gx2.cpp`, `gfx/Gx2Replayer.cpp`) | 68.7% | 78.4% |
+| 5. Shader translation and Vulkan (`Latte*`, `SpirvCompiler`, `VulkanRasterBackend`) | 87.7% | 94.5% |
+| 6. Presentation, core side (`video/`) | 81.9% | 95.7% |
 
 #### Critical-Path Files Below 80%
 
 | File | Lines | What is not covered | Checked instead by |
 |---|---|---|---|
 | `gfx/Gx2Replayer.cpp` | 65.7% of 5,612 | The software rasteriser's rarely used paths: tiling layouts, stream-out and texture formats no test title uses yet | The RPX suite (texture, shadow, post-processing and stream-out scenes) |
-| `gfx/SpirvCompiler.cpp` | 75.7% | System-call failures around the shader compiler subprocess (spawn, pipe, reap, 15 s deadline) and the on-disk SPIR-V cache's I/O errors | Each failure throws or skips the cache with a message; a working machine never takes these paths |
 | `cpu/jit/X64Jit.cpp` | 76.6% | Debugging switches (`WEMU_JIT_CALLOUT` family masks, the `WEMU_JIT_PERF_MAP` symbol map, the end-of-run report) and the block-compile failure path | A failed block falls back to the interpreter, which is covered |
 | `video/H264Sps.hpp` | 69.7% | Malformed-header errors and H.264 header fields (scaling lists, picture order type 1) the tested streams do not use | Menu movies in the GUI; a malformed header is rejected, not decoded |
 
@@ -113,16 +112,17 @@ The critical path is 80% of the measured core code. Stage 6 is counted for `core
 | 2026-11-06 | 69.1% | First measurement (61.0% with `stb_image.h`) |
 | 2026-11-12 | 82.5% | Loader validation, Fs, coreinit, run loop, GX2, JIT callout, diagnostics, AX and heap tests; game-specific and legacy GPU code removed |
 | 2026-11-15 | 82.6% | Calloc overflow and symbol-index fixes, audio and sync tests |
+| 2026-12-04 | 82.2% | First measurement in CI: end-to-end title boot test, heap-registry fix. The CI runner has the shader tools, so `SpirvCompiler.cpp` rose to 84.3%. The critical path rose to 82.7%; the overall figure moved 0.4 points because 180 more lines are measured (24,783), mostly outside the critical path |
 
-| Critical-path file | 2026-11-06 | 2026-11-12 | 2026-11-15 |
-|---|---|---|---|
-| `binary/Loader.cpp` | 64.7% | 98.6% | 98.6% |
-| `hle/Fs.cpp` | 58.3% | 92.7% | 92.7% |
-| `hle/Coreinit.cpp` | 56.0% | 81.3% | 82.4% |
-| `hle/CoreinitExtra.cpp` | 56.4% | 91.7% | 92.4% |
-| `cpu/interpreter/Interpreter.cpp` | 60.3% | 85.3% | 88.8% |
-| `hle/Gx2.cpp` | 68.5% | 81.3% | 81.4% |
-| `gfx/Gx2Replayer.cpp` | 65.2% | 65.2% | 65.7% |
+| Critical-path file | 2026-11-06 | 2026-11-12 | 2026-11-15 | 2026-12-04 |
+|---|---|---|---|---|
+| `binary/Loader.cpp` | 64.7% | 98.6% | 98.6% | 99.4% |
+| `hle/Fs.cpp` | 58.3% | 92.7% | 92.7% | 92.7% |
+| `hle/Coreinit.cpp` | 56.0% | 81.3% | 82.4% | 83.8% |
+| `hle/CoreinitExtra.cpp` | 56.4% | 91.7% | 92.4% | 92.4% |
+| `cpu/interpreter/Interpreter.cpp` | 60.3% | 85.3% | 88.8% | 88.8% |
+| `hle/Gx2.cpp` | 68.5% | 81.3% | 81.4% | 81.4% |
+| `gfx/Gx2Replayer.cpp` | 65.2% | 65.2% | 65.7% | 65.7% |
 
 WEMU contains no game-specific patches or addresses (tech-debt item 15): every title runs the same code.
 
@@ -167,7 +167,7 @@ Not excluded on purpose: `cpu/recompiler/` (compiled only with LLVM; measure it 
 
 ### Coverage in CI
 
-`.github/workflows/coverage.yml` runs the commands above on a hosted Ubuntu 26.04 runner (GCC 14, lcov) and writes the critical-path table to the job summary with [`tests/coverage/critical_path.py`](../../tests/coverage/critical_path.py); the HTML report, the per-file list and the tracefile are kept 90 days as the `coverage-report` artifact. It runs when a pull request gets the `coverage` label (remove and re-add it to measure a later commit) or by hand from the Actions tab. It is not run on every pull request: the Debug coverage build takes about half an hour, which the team does not want on every change ([tech-debt.md](tech-debt.md) item 12).
+`.github/workflows/coverage.yml` runs the commands above on a hosted Ubuntu 26.04 runner (GCC 14, lcov) and writes the critical-path table to the job summary with [`tests/coverage/critical_path.py`](../../tests/coverage/critical_path.py); the HTML report, the per-file list and the tracefile are kept 90 days as the `coverage-report` artifact. It runs when a pull request gets the `coverage` label (remove and re-add it to measure a later commit) or by hand from the Actions tab. It is not run on every pull request: a run takes about 70 minutes on a hosted runner (8 to build, 63 to run the tests under the software Vulkan driver), which the team does not want on every change ([tech-debt.md](tech-debt.md) item 12).
 
 ---
 

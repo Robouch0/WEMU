@@ -2,9 +2,12 @@
 """Summarise an lcov tracefile by critical-path stage.
 
 The stages are the ones defined in docs/quality/testing-policy.md section 1. Prints a
-Markdown table, so CI can append it to the job summary:
+Markdown table of line coverage, so CI can append it to the job summary:
 
     tests/coverage/critical_path.py build-cov/cov-wemu.info >> "$GITHUB_STEP_SUMMARY"
+
+Lines only: lcov 2 counts functions per template instance in its summary and listing, which
+the per-file FNF/FNH records do not match, so function rates are read from `lcov --list`.
 """
 
 import fnmatch
@@ -59,17 +62,17 @@ def main():
                 break
     critical = [sum(values[i] for values in stages.values()) for i in range(4)]
 
-    print("| Scope | Lines | Functions | Target |")
-    print("|---|---|---|---|")
+    print("| Scope | Lines | Target |")
+    print("|---|---|---|")
     for label, values, target in (("Critical path", critical, TARGET_CRITICAL), ("All WEMU core code", overall, TARGET_ALL)):
         lines = percent(values[1], values[0])
         status = "met" if lines >= target else "NOT met"
-        print(f"| **{label}** | **{lines:.1f}%** ({values[1]:,} of {values[0]:,}) | {percent(values[3], values[2]):.1f}% | >= {target:.0f}%: {status} |")
+        print(f"| **{label}** | **{lines:.1f}%** ({values[1]:,} of {values[0]:,}) | >= {target:.0f}%: {status} |")
     print()
-    print("| Stage | Lines | Functions |")
-    print("|---|---|---|")
+    print("| Stage | Lines |")
+    print("|---|---|")
     for name, values in stages.items():
-        print(f"| {name} | {percent(values[1], values[0]):.1f}% ({values[0]:,} lines) | {percent(values[3], values[2]):.1f}% |")
+        print(f"| {name} | {percent(values[1], values[0]):.1f}% ({values[0]:,} lines) |")
 
 
 if __name__ == "__main__":

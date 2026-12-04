@@ -117,16 +117,17 @@ The same run found a test that did not link on macOS ([CI-05](regressions.md#ci-
 
 ## 6. Final measurement
 
-| Measurement | Initial (`50025a4`, 2026-04-29) | Before this round (`19ac5f7`, 2026-11-14) | Final (2026-11-15) |
-|---|---|---|---|
-| Source files checked (`core/src` + `core/tests`) | 131 | 326 | 326 |
-| clang-tidy findings, as CI ran it | 2 | 0 | **0** |
-| clang-tidy findings, headers included | 7 | 26 | **0** ([clang-tidy-final.txt](analysis/clang-tidy-final.txt)) |
-| clang-format differences | 1,257 in 77 files | 9 in 2 files | **0** |
-| GCC 14 warnings (default flags) | not measured | 7 | **0** |
-| Inline suppressions (`NOLINT`) | 0 | 10 | 12 |
+| Measurement | Initial (`50025a4`, 2026-04-29) | Before this round (`19ac5f7`, 2026-11-14) | 2026-11-15 | Final (2026-12-04) |
+|---|---|---|---|---|
+| Source files checked (`core/src` + `core/tests`) | 131 | 326 | 326 | 327 |
+| clang-tidy findings, as CI ran it | 2 | 0 | 0 | **0** (headers included since 2026-11-15; run [`47362542737`](https://github.com/Robouch0/WEMU/actions/runs/47362542737)) |
+| clang-tidy findings, headers included | 7 | 26 | 0 ([clang-tidy-final.txt](analysis/clang-tidy-final.txt)) | **0** |
+| clang-format differences | 1,257 in 77 files (19.1.7) | 9 in 2 files (19.1.7) | 0 with 19.1.7, **8 lines with CI's 19.1.1** (§5b) | **0** with 19.1.1 and 19.1.7 |
+| GCC 14 warnings (default flags) | not measured | 7 | 0 | **0** (clean Debug build in the Coverage job) |
+| Apple clang warnings in WEMU code (default flags) | not measured | not measured | 3 | **0** |
+| Inline suppressions (`NOLINT`) | 0 | 10 | 11 | 11 |
 
-The code grew from 131 to 326 files over the term with the rules enforced on every change, and ends with no finding in any of the three tools.
+The code grew from 131 to 327 files over the term with the rules enforced on every change, and ends with no finding in any of the tools, as CI runs them.
 
 ### Not covered yet
 

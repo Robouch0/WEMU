@@ -2,7 +2,7 @@ name: Coverage
 
 # Measures core unit-test coverage with the same commands as docs/quality/testing-policy.md
 # section 3. It is not run on every pull request (a Debug --coverage build and test run take
-# about half an hour on a hosted runner): add the `coverage` label to a pull request (remove and
+# about 70 minutes on a hosted runner, most of it in the tests under lavapipe): add the `coverage` label to a pull request (remove and
 # add it again to measure a later commit), or start it by hand from the Actions tab.
 on:
   workflow_dispatch:
