@@ -7,20 +7,27 @@
 #include <chrono>
 #include <cmath>
 #include <compare>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <format>
+#include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 #include <vulkan/vulkan.h>
 
+#include "gfx/PipelineBlobStore.hpp"
 #include "gfx/SpirvCompiler.hpp"
 #include "gfx/VulkanPortability.hpp"
 #include "utils/FrameProfiler.hpp"
@@ -192,9 +199,20 @@ namespace Core::Gfx {
         {
             return format == ColorFormat::RGBA32Float      ? VK_FORMAT_R32G32B32A32_SFLOAT
                    : format == ColorFormat::R11G11B10Float ? VK_FORMAT_B10G11R11_UFLOAT_PACK32
+                   : format == ColorFormat::RG32Float      ? VK_FORMAT_R32G32_SFLOAT
+                   : format == ColorFormat::R32Float       ? VK_FORMAT_R32_SFLOAT
+                   : format == ColorFormat::R16Float       ? VK_FORMAT_R16_SFLOAT
+                   : format == ColorFormat::RG16Float      ? VK_FORMAT_R16G16_SFLOAT
+                   : format == ColorFormat::RGBA16Float    ? VK_FORMAT_R16G16B16A16_SFLOAT
                                                            : VK_FORMAT_R8G8B8A8_UNORM;
         }
-        unsigned imageElementBytes(VkFormat format) { return format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16u : 4u; }
+        unsigned imageElementBytes(VkFormat format)
+        {
+            return format == VK_FORMAT_R32G32B32A32_SFLOAT                                        ? 16u
+                   : format == VK_FORMAT_R32G32_SFLOAT || format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u
+                   : format == VK_FORMAT_R16_SFLOAT                                               ? 2u
+                                                                                                  : 4u;
+        }
         VkFormat blockVkFormat(TextureBlockFormat format)
         {
             switch (format) {
@@ -309,6 +327,68 @@ namespace Core::Gfx {
                 }
         };
 
+        // Compiles pipelines ahead of the draws that need them: a new shader can take the driver
+        // hundreds of milliseconds, and the draws of one frame then compile in parallel.
+        class PipelineCompiler {
+            public:
+                explicit PipelineCompiler(unsigned threads)
+                {
+                    for (unsigned i = 0; i < threads; ++i)
+                        m_threads.emplace_back([this] { run(); });
+                }
+                ~PipelineCompiler() { stop(); }
+                PipelineCompiler(const PipelineCompiler &) = delete;
+                PipelineCompiler &operator=(const PipelineCompiler &) = delete;
+                void push(std::function<void()> task)
+                {
+                    {
+                        std::lock_guard lock(m_mutex);
+                        m_tasks.push_back(std::move(task));
+                    }
+                    m_work.notify_one();
+                }
+                // Runs every pushed task, then joins the threads.
+                void stop() noexcept
+                {
+                    {
+                        std::lock_guard lock(m_mutex);
+                        m_stopping = true;
+                    }
+                    m_work.notify_all();
+                    for (auto &thread: m_threads)
+                        if (thread.joinable())
+                            thread.join();
+                }
+                // WEMU_PIPELINE_THREADS (0 compiles on the record thread only), else a quarter of
+                // the hardware threads, between 1 and 4.
+                static unsigned defaultThreads()
+                {
+                    if (const char *configured = std::getenv("WEMU_PIPELINE_THREADS"))
+                        return unsigned(std::min(16ul, std::strtoul(configured, nullptr, 10)));
+                    return std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
+                }
+
+            private:
+                void run()
+                {
+                    for (;;) {
+                        std::unique_lock lock(m_mutex);
+                        m_work.wait(lock, [&] { return m_stopping || !m_tasks.empty(); });
+                        if (m_tasks.empty())
+                            return;
+                        auto task = std::move(m_tasks.front());
+                        m_tasks.pop_front();
+                        lock.unlock();
+                        task(); // a packaged task: failures reach whoever waits for it
+                    }
+                }
+                std::mutex m_mutex;
+                std::condition_variable m_work;
+                std::deque<std::function<void()>> m_tasks;
+                bool m_stopping{};
+                std::vector<std::thread> m_threads;
+        };
+
         struct Context {
                 struct BatchFence {
                         VkDevice device{};
@@ -327,12 +407,16 @@ namespace Core::Gfx {
                     const auto *value = std::getenv("WEMU_NATIVE_BATCH_SUBMITS");
                     return value ? std::size_t(std::strtoul(value, nullptr, 10)) : std::size_t{8};
                 }();
+                // Direct draws are recorded and submitted on their own thread, while readbacks, bundles
+                // and stream output still submit and wait from the replay thread.
+                std::recursive_mutex submission;
                 std::vector<VkCommandBuffer> pendingCommands;
                 std::shared_ptr<BatchFence> pendingBatch;
                 std::vector<std::shared_ptr<BatchFence>> batches;
                 std::uint64_t queueSubmissions{}, submittedCommands{}, submissionWaits{};
                 std::shared_ptr<BatchFence> enqueue(VkCommandBuffer command)
                 {
+                    std::lock_guard lock(submission);
                     if (!pendingBatch) {
                         for (const auto &batch: batches) {
                             if (batch.use_count() != 1 || !batch->completed)
@@ -358,6 +442,7 @@ namespace Core::Gfx {
                 }
                 void flush()
                 {
+                    std::lock_guard lock(submission);
                     if (pendingCommands.empty())
                         return;
                     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -372,12 +457,18 @@ namespace Core::Gfx {
                 }
                 void wait(const std::shared_ptr<BatchFence> &batch, bool profile = true)
                 {
-                    if (!batch || batch->completed)
+                    if (!batch)
+                        return;
+                    std::unique_lock lock(submission);
+                    if (batch->completed)
                         return;
                     Profile::Scope waiting(Profile::Stage::GpuWait, profile);
                     if (!batch->submitted)
                         flush();
+                    // The batch cannot be reused before it completes, so its fence stays valid unlocked.
+                    lock.unlock();
                     check(vkWaitForFences(device, 1, &batch->fence, VK_TRUE, UINT64_MAX), "wait draw batch");
+                    lock.lock();
                     ++submissionWaits;
                     batch->completed = true;
                 }
@@ -410,7 +501,10 @@ namespace Core::Gfx {
                 std::uint64_t readbackTransfers{}, residentTextureCopies{}, directTextureBindings{}, directTextureBytes{}, residentVertexHits{},
                         assembledTextureHits{};
                 std::uint64_t targetUploadTransfers{}, targetCopyTransfers{}, fullOverwriteDraws{}, targetClears{}, depthClears{};
-                std::uint64_t pipelineCreations{};
+                std::atomic<std::uint64_t> pipelineCreations{}, storedPipelineHits{};
+                // Driver binaries of created pipelines, reused by later runs (see pipelineBlobKey).
+                PipelineBlobStore pipelineBlobs{PipelineBlobStore::defaultDirectory()};
+                std::uint64_t deviceSignature{};
                 VkDescriptorSetLayout depthQuantizeSetLayout{};
                 VkPipelineLayout depthQuantizeLayout{};
                 VkPipeline depthQuantizePipeline{};
@@ -419,8 +513,11 @@ namespace Core::Gfx {
                 unsigned timestampBits{};
                 float timestampPeriod{}, maxSamplerLodBias{};
                 std::unordered_map<VkFormat, VkFormatProperties> formatPropertiesCache;
+                std::mutex formatPropertiesMutex;
                 const VkFormatProperties &formatProperties(VkFormat format)
                 {
+                    // Entries are never erased, so references stay valid after unlocking.
+                    std::lock_guard lock(formatPropertiesMutex);
                     auto [entry, inserted] = formatPropertiesCache.try_emplace(format);
                     if (inserted)
                         vkGetPhysicalDeviceFormatProperties(physical, format, &entry->second);
@@ -463,6 +560,7 @@ namespace Core::Gfx {
                 }
                 void drainNoThrow() noexcept
                 {
+                    std::lock_guard lock(submission);
                     try {
                         flush();
                     } catch (...) {
@@ -481,11 +579,169 @@ namespace Core::Gfx {
                 // Pipelines depend on attachment formats only through render-pass compatibility, so any
                 // pass with the draw's color/depth formats can create one. Modules are only needed
                 // while compiling. Owners never destroy cached handles; clearPipelines() does.
+                // Names the stored driver binary of a pipeline: the device and driver, both SPIR-V
+                // modules (key ids are per process) and the fixed-function state in the key.
+                std::uint64_t pipelineBlobKey(const PipelineKey &key, const SpirvModule &vertex, const SpirvModule &fragment) const
+                {
+                    auto hash = hashBytes(&deviceSignature, sizeof(deviceSignature));
+                    hash = hashBytes(vertex.words.data(), vertex.words.size() * sizeof(std::uint32_t), hash);
+                    hash = hashBytes(fragment.words.data(), fragment.words.size() * sizeof(std::uint32_t), hash);
+                    hash = hashBytes(key.bindings.data(), key.bindings.size() * sizeof(std::uint32_t), hash);
+                    hash = hashBytes(key.blend.data(), key.blend.size() * sizeof(unsigned), hash);
+                    hash = hashBytes(key.depth.data(), key.depth.size() * sizeof(unsigned), hash);
+                    const std::array<unsigned, 7> state{key.channelMask,
+                                                        key.topology,
+                                                        key.colorFormat,
+                                                        key.cull,
+                                                        key.depthBias,
+                                                        key.attributeStride,
+                                                        unsigned(key.bindings.size())};
+                    return hashBytes(state.data(), state.size() * sizeof(unsigned), hash);
+                }
+                // Creates the pipeline through a cache seeded with its stored driver binary, and
+                // stores the binary the driver produced when it differs (first run, new driver).
+                VkResult createStoredPipeline(const VkGraphicsPipelineCreateInfo &info, std::uint64_t blobKey, VkPipeline &pipeline)
+                {
+                    if (!pipelineBlobs.enabled())
+                        return vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline);
+                    const auto stored = pipelineBlobs.load(blobKey);
+                    VkPipelineCacheCreateInfo seeded{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+                    seeded.initialDataSize = stored.size();
+                    seeded.pInitialData = stored.data();
+                    VkPipelineCache cache{};
+                    if (vkCreatePipelineCache(device, &seeded, nullptr, &cache) != VK_SUCCESS)
+                        return vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline);
+                    const auto result = vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, &pipeline);
+                    std::size_t size{};
+                    if (result == VK_SUCCESS && vkGetPipelineCacheData(device, cache, &size, nullptr) == VK_SUCCESS && size) {
+                        std::vector<std::byte> produced(size);
+                        if (vkGetPipelineCacheData(device, cache, &size, produced.data()) == VK_SUCCESS) {
+                            produced.resize(size);
+                            if (produced == stored)
+                                ++storedPipelineHits;
+                            else
+                                pipelineBlobs.store(blobKey, produced);
+                        }
+                    }
+                    vkDestroyPipelineCache(device, cache, nullptr);
+                    return result;
+                }
+                // Pipelines being compiled by the compiler threads, completed into `pipelines`.
+                std::mutex pipelineMutex;
+                std::map<PipelineKey, std::shared_future<void>> compiling;
+                std::unique_ptr<PipelineCompiler> compiler;
+                // The fixed-function state a pipeline is built from (viewport and scissor are dynamic):
+                // a copy owning nothing of the draw, for compiler threads.
+                struct PipelineState {
+                        static const Latte::FragmentShader &noShader()
+                        {
+                            static const Latte::FragmentShader shader;
+                            return shader;
+                        }
+                        RasterDraw draw{noShader(), {}, {}, {}, {}};
+                        explicit PipelineState(const RasterDraw &source)
+                        {
+                            static const auto anyVertexShader = std::make_shared<const Latte::VertexShader>();
+                            draw.width = source.width;
+                            draw.height = source.height;
+                            draw.scissor = source.scissor;
+                            draw.channelMask = source.channelMask;
+                            draw.blend = source.blend;
+                            draw.depth.test = source.depth.test;
+                            draw.depth.write = source.depth.write;
+                            draw.depth.compare = source.depth.compare;
+                            draw.depth.format = source.depth.format;
+                            draw.depth.width = source.depth.width;
+                            draw.depth.height = source.depth.height;
+                            draw.depth.clamp = source.depth.clamp;
+                            draw.depth.stencil.test = source.depth.stencil.test;
+                            draw.depth.stencil.control = source.depth.stencil.control;
+                            draw.depth.stencil.masks = source.depth.stencil.masks;
+                            draw.topology = source.topology;
+                            draw.colorFormat = source.colorFormat;
+                            draw.vertexStage.shader = source.vertexStage.shader ? anyVertexShader : nullptr;
+                            draw.vertexStage.attributeStride = source.vertexStage.attributeStride;
+                            draw.cullFront = source.cullFront;
+                            draw.cullBack = source.cullBack;
+                            draw.frontFaceClockwise = source.frontFaceClockwise;
+                            draw.depthBias.enabled = source.depthBias.enabled;
+                        }
+                };
+                void destroyBundle(const PipelineBundle &bundle) noexcept
+                {
+                    vkDestroyPipeline(device, bundle.pipeline, nullptr);
+                    vkDestroyPipelineLayout(device, bundle.layout, nullptr);
+                    vkDestroyDescriptorSetLayout(device, bundle.setLayout, nullptr);
+                }
+                const PipelineBundle &remember(const PipelineKey &key, const PipelineBundle &created)
+                {
+                    std::lock_guard lock(pipelineMutex);
+                    const auto [it, inserted] = pipelines.emplace(key, created);
+                    if (!inserted)
+                        destroyBundle(created); // compiled twice: keep the first
+                    return it->second;
+                }
                 const PipelineBundle &pipelineFor(const PipelineKey &key, const SpirvModule &vertex, const SpirvModule &fragment,
                                                   const RasterDraw &draw, const std::vector<unsigned> &textureBindings, VkRenderPass pass)
                 {
-                    if (const auto it = pipelines.find(key); it != pipelines.end())
-                        return it->second;
+                    std::shared_future<void> pending;
+                    {
+                        std::lock_guard lock(pipelineMutex);
+                        if (const auto it = pipelines.find(key); it != pipelines.end())
+                            return it->second;
+                        if (const auto it = compiling.find(key); it != compiling.end())
+                            pending = it->second;
+                    }
+                    if (pending.valid()) {
+                        pending.wait();
+                        std::lock_guard lock(pipelineMutex);
+                        if (const auto it = pipelines.find(key); it != pipelines.end())
+                            return it->second;
+                        // The compiler thread failed: build here to report the error.
+                    }
+                    return remember(key, buildPipeline(key, vertex, fragment, draw, textureBindings, pass));
+                }
+                // Starts compiling the pipeline of a draw about to be queued, unless it exists.
+                void prefetchPipeline(const PipelineKey &key, std::shared_ptr<const SpirvModule> vertex, std::shared_ptr<const SpirvModule> fragment,
+                                      const RasterDraw &draw, std::vector<unsigned> textureBindings, VkRenderPass pass)
+                {
+                    if (!compiler)
+                        return;
+                    std::lock_guard lock(pipelineMutex);
+                    if (pipelines.contains(key) || compiling.contains(key))
+                        return;
+                    auto state = std::make_shared<const PipelineState>(draw);
+                    auto task = std::make_shared<std::packaged_task<void()>>([this, key, vertex = std::move(vertex), fragment = std::move(fragment),
+                                                                              state, bindings = std::move(textureBindings), pass] {
+                        const auto finish = [&] {
+                            std::lock_guard done(pipelineMutex);
+                            compiling.erase(key);
+                        };
+                        try {
+                            remember(key, buildPipeline(key, *vertex, *fragment, state->draw, bindings, pass));
+                        } catch (...) {
+                            finish();
+                            throw;
+                        }
+                        finish();
+                    });
+                    compiling.emplace(key, task->get_future().share());
+                    compiler->push([task] { (*task)(); });
+                }
+                void waitForCompiles()
+                {
+                    std::vector<std::shared_future<void>> pending;
+                    {
+                        std::lock_guard lock(pipelineMutex);
+                        for (const auto &[key, future]: compiling)
+                            pending.push_back(future);
+                    }
+                    for (const auto &future: pending)
+                        future.wait();
+                }
+                PipelineBundle buildPipeline(const PipelineKey &key, const SpirvModule &vertex, const SpirvModule &fragment, const RasterDraw &draw,
+                                             const std::vector<unsigned> &textureBindings, VkRenderPass pass)
+                {
                     PipelineBundle created;
                     std::vector<VkDescriptorSetLayoutBinding> bindings{
                             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
@@ -619,19 +875,18 @@ namespace Core::Gfx {
                     gp.pDepthStencilState = &depthState;
                     gp.layout = created.layout;
                     gp.renderPass = pass;
-                    check(vkCreateGraphicsPipelines(device, pipelineCache, 1, &gp, nullptr, &created.pipeline), "create pipeline");
+                    check(createStoredPipeline(gp, pipelineBlobKey(key, vertex, fragment), created.pipeline), "create pipeline");
                     for (auto module: modules)
                         vkDestroyShaderModule(device, module, nullptr);
                     ++pipelineCreations;
-                    return pipelines.emplace(key, created).first->second;
+                    return created;
                 }
                 void destroyPipelines() noexcept
                 {
-                    for (const auto &[key, bundle]: pipelines) {
-                        vkDestroyPipeline(device, bundle.pipeline, nullptr);
-                        vkDestroyPipelineLayout(device, bundle.layout, nullptr);
-                        vkDestroyDescriptorSetLayout(device, bundle.setLayout, nullptr);
-                    }
+                    waitForCompiles();
+                    std::lock_guard lock(pipelineMutex);
+                    for (const auto &[key, bundle]: pipelines)
+                        destroyBundle(bundle);
                     pipelines.clear();
                 }
                 void clearPipelines()
@@ -643,6 +898,8 @@ namespace Core::Gfx {
                 }
                 ~Context()
                 {
+                    if (compiler)
+                        compiler->stop(); // its threads use the device
                     drainNoThrow();
                     batches.clear();
                     textures.clear();
@@ -711,6 +968,9 @@ namespace Core::Gfx {
                     discrete = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
                     timestampPeriod = props.limits.timestampPeriod;
                     maxSamplerLodBias = props.limits.maxSamplerLodBias;
+                    deviceSignature = hashBytes(props.pipelineCacheUUID, sizeof(props.pipelineCacheUUID));
+                    const std::array<std::uint32_t, 3> identity{props.vendorID, props.deviceID, props.driverVersion};
+                    deviceSignature = hashBytes(identity.data(), sizeof(identity), deviceSignature);
                     Utils::Log::error("[NATIVE_VULKAN] device={}", deviceName);
                     const float priority = 1.0f;
                     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -741,6 +1001,8 @@ namespace Core::Gfx {
 
                     VkPipelineCacheCreateInfo cache{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
                     check(vkCreatePipelineCache(device, &cache, nullptr, &pipelineCache), "create pipeline cache");
+                    if (const auto threads = PipelineCompiler::defaultThreads())
+                        compiler = std::make_unique<PipelineCompiler>(threads);
                 }
                 void initializeDepthQuantizer()
                 {
@@ -1222,6 +1484,9 @@ void main() {
                             const unsigned bytes = format == VK_FORMAT_R8_UNORM              ? 1
                                                    : format == VK_FORMAT_R8G8_UNORM          ? 2
                                                    : format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16
+                                                   : format == VK_FORMAT_R32G32_SFLOAT       ? 8
+                                                   : format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8
+                                                   : format == VK_FORMAT_R16_SFLOAT          ? 2
                                                                                              : 4;
                             return std::size_t(width) * bytes;
                         }
@@ -2638,6 +2903,196 @@ void main() {
         };
 
 
+        // Runs tasks one at a time, in submission order, on its own thread. The replay thread pushes
+        // direct draw recordings and drains the queue before anything else touches their state.
+        // After a failure the remaining tasks are dropped and the error is rethrown to the producer.
+        class RecordQueue {
+            public:
+                RecordQueue() : m_thread([this] { run(); }) {}
+                RecordQueue(const RecordQueue &) = delete;
+                RecordQueue &operator=(const RecordQueue &) = delete;
+                ~RecordQueue() { stop(); }
+                void push(std::function<void()> task)
+                {
+                    throwIfLost();
+                    std::unique_lock lock(m_mutex);
+                    if (m_error)
+                        std::rethrow_exception(std::exchange(m_error, {}));
+                    // Tickets can outlive the backend: after stop(), tasks run on the caller.
+                    if (m_stopped) {
+                        lock.unlock();
+                        task();
+                        return;
+                    }
+                    m_tasks.push_back(std::move(task));
+                    // A running worker takes this task with its next batch: waking costs a syscall.
+                    const bool wake = m_sleeping;
+                    lock.unlock();
+                    if (wake)
+                        m_work.notify_one();
+                }
+                // For statistics readers: a pending failure stays for the next push or drain.
+                void pushNoThrow(std::function<void()> task) noexcept
+                {
+                    try {
+                        std::unique_lock lock(m_mutex);
+                        if (m_stopped) {
+                            lock.unlock();
+                            task();
+                            return;
+                        }
+                        m_tasks.push_back(std::move(task));
+                        const bool wake = m_sleeping;
+                        lock.unlock();
+                        if (wake)
+                            m_work.notify_one();
+                    } catch (...) {
+                        // Out of memory: the task is lost, so the next push or drain reports it.
+                        markLost();
+                    }
+                }
+                // A task that could not be queued; the producer learns of it at its next push or drain.
+                void markLost() noexcept { m_lost.store(true, std::memory_order_relaxed); }
+                // Waits for every pushed task. A task cannot drain the queue it runs on.
+                void drain()
+                {
+                    if (std::this_thread::get_id() == m_thread.get_id())
+                        return;
+                    std::unique_lock lock(m_mutex);
+                    if (!m_tasks.empty() || m_busy) {
+                        Profile::Scope waiting(Profile::Stage::GpuWait);
+                        m_idle.wait(lock, [&] { return m_tasks.empty() && !m_busy; });
+                    }
+                    if (m_error)
+                        std::rethrow_exception(std::exchange(m_error, {}));
+                    throwIfLost();
+                }
+                // Readers of statistics only need the tasks to have run; errors stay for the producer.
+                void settle() noexcept
+                {
+                    if (std::this_thread::get_id() == m_thread.get_id())
+                        return;
+                    std::unique_lock lock(m_mutex);
+                    m_idle.wait(lock, [&] { return m_tasks.empty() && !m_busy; });
+                }
+                void stop() noexcept
+                {
+                    if (!m_thread.joinable())
+                        return;
+                    {
+                        std::lock_guard lock(m_mutex);
+                        m_stopping = true;
+                    }
+                    m_work.notify_one();
+                    m_thread.join();
+                    std::lock_guard lock(m_mutex);
+                    m_stopped = true;
+                }
+
+            private:
+                void throwIfLost()
+                {
+                    if (m_lost.exchange(false, std::memory_order_relaxed))
+                        throw std::runtime_error("a direct draw recording was dropped: out of memory");
+                }
+                void run()
+                {
+#ifdef __linux__
+                    pthread_setname_np(pthread_self(), "wemu-record");
+#endif
+                    std::unique_lock lock(m_mutex);
+                    std::deque<std::function<void()>> batch;
+                    while (true) {
+                        m_sleeping = true;
+                        m_work.wait(lock, [&] { return m_stopping || !m_tasks.empty(); });
+                        m_sleeping = false;
+                        if (m_tasks.empty())
+                            return;
+                        batch.swap(m_tasks);
+                        m_busy = true;
+                        bool failed = bool(m_error);
+                        lock.unlock();
+                        std::exception_ptr error;
+                        for (auto &task: batch) {
+                            try {
+                                if (!failed)
+                                    task();
+                            } catch (...) {
+                                error = std::current_exception();
+                                failed = true;
+                            }
+                        }
+                        batch.clear();
+                        lock.lock();
+                        if (error && !m_error)
+                            m_error = error;
+                        m_busy = false;
+                        if (m_tasks.empty())
+                            m_idle.notify_all();
+                    }
+                }
+                std::mutex m_mutex;
+                std::condition_variable m_work, m_idle;
+                std::deque<std::function<void()>> m_tasks;
+                std::exception_ptr m_error;
+                std::atomic<bool> m_lost{};
+                bool m_busy{}, m_sleeping{}, m_stopping{}, m_stopped{};
+                std::thread m_thread;
+        };
+
+        // Fragment and vertex stage constants of one draw, in the fixed UBO layout (see renderImpl).
+        struct StageConstants {
+                std::array<float, Latte::kStageConstantFloats> fragment, vertex;
+        };
+
+        // One direct draw with everything its recording reads after renderImpl returns. Borrowed
+        // spans of the RasterDraw point into owners kept here, or into copies made for this draw;
+        // draw.shader is not read once queued (its constant register count is kept instead).
+        struct QueuedDraw {
+                // Reused by DirectRenderer::acquire: draw is emplaced per use, buffers keep their storage.
+                std::optional<RasterDraw> draw;
+                std::shared_ptr<const SpirvModule> vertex, fragment;
+                std::unique_ptr<StageConstants> constants;
+                std::size_t constantFloats{}, vertexConstantFloats{};
+                unsigned constantRegisters{};
+                std::uint64_t shaderHash{};
+                std::vector<DrawResources::Texture> textures;
+                std::shared_ptr<ColorImage> targetSource;
+                std::shared_ptr<const NativeImage> targetSnapshot;
+                std::shared_ptr<ColorImage> depthSource;
+                bool overwriteTarget{}, supersedes{};
+                std::optional<std::array<float, 4>> targetClear;
+                // Attachments chosen when the draw was queued, with whether each held content then.
+                std::shared_ptr<ColorImage> color, depth;
+                bool colorInPlace{}, depthInPlace{}, colorInitialized{}, depthInitialized{};
+                std::vector<std::shared_ptr<const void>> owners;
+                std::vector<std::vector<std::byte>> copies;
+                void reset()
+                {
+                    draw.reset();
+                    vertex.reset();
+                    fragment.reset();
+                    textures.clear();
+                    targetSource.reset();
+                    targetSnapshot.reset();
+                    depthSource.reset();
+                    targetClear.reset();
+                    color.reset();
+                    depth.reset();
+                    owners.clear();
+                    copies.clear();
+                }
+                template<class T>
+                std::span<const T> own(std::span<const T> data)
+                {
+                    if (data.empty())
+                        return data;
+                    auto &bytes = copies.emplace_back(data.size_bytes());
+                    std::memcpy(bytes.data(), data.data(), data.size_bytes());
+                    return {reinterpret_cast<const T *>(bytes.data()), data.size()};
+                }
+        };
+
         // Records draws whose attachments can stay resident into shared command buffers, instead of
         // a cached bundle per draw shape (each owning target-sized images and buffers). Images this
         // path creates (ColorImage::direct) are rendered in place: the replayer supersedes the
@@ -2699,6 +3154,14 @@ void main() {
                     if (readbackPool)
                         vkDestroyCommandPool(device, readbackPool, nullptr);
                     destroyBuffer(readbackBuffer, readbackMemory);
+                    if (scanEncoderPipeline)
+                        vkDestroyPipeline(device, scanEncoderPipeline, nullptr);
+                    if (scanEncoderLayout)
+                        vkDestroyPipelineLayout(device, scanEncoderLayout, nullptr);
+                    if (scanEncoderSetLayout)
+                        vkDestroyDescriptorSetLayout(device, scanEncoderSetLayout, nullptr);
+                    if (scanEncoderPool)
+                        vkDestroyDescriptorPool(device, scanEncoderPool, nullptr);
                     destroyBuffer(scratchBuffer, scratchMemory);
                     for (const auto &[key, entry]: framebuffers)
                         vkDestroyFramebuffer(device, entry.framebuffer, nullptr);
@@ -2727,8 +3190,245 @@ void main() {
                 std::uint64_t passMerges() const { return mergedDraws; }
                 std::uint64_t imageReuses() const { return reusedTargetImages; }
 
-                RasterResult render(const Inputs &in)
+                // Set once: direct draws are then recorded on the queue's thread.
+                std::shared_ptr<RecordQueue> recorder;
+                static constexpr std::size_t kBatchDraws = 8; // per handover: the record queue's lock is shared
+                std::vector<QueuedDraw *> batch;
+                std::deque<std::shared_ptr<QueuedDraw>> inFlight; // queued, oldest first
+                std::vector<std::shared_ptr<QueuedDraw>> spare;
+                std::atomic<std::uint64_t> recordedDraws{};
+                std::uint64_t releasedDraws{};
+
+                // An empty queued draw, reusing one already recorded when possible.
+                std::shared_ptr<QueuedDraw> acquire()
                 {
+                    releaseRecorded();
+                    std::shared_ptr<QueuedDraw> queued;
+                    if (spare.empty())
+                        queued = std::make_shared<QueuedDraw>();
+                    else {
+                        queued = std::move(spare.back());
+                        spare.pop_back();
+                    }
+                    if (!queued->constants)
+                        queued->constants = std::make_unique_for_overwrite<StageConstants>();
+                    return queued;
+                }
+
+                // The render pass and pipeline a draw records with.
+                VkRenderPass pipelinePass(const RasterDraw &draw)
+                {
+                    return renderPass(depthOnly(draw) ? VK_FORMAT_UNDEFINED : colorVkFormat(draw.colorFormat),
+                                      draw.depth.test ? directDepthFormat(draw.depth.format) : VK_FORMAT_UNDEFINED);
+                }
+                static std::pair<Context::PipelineKey, std::vector<unsigned>> pipelineKey(const RasterDraw &draw, const SpirvModule &vertex,
+                                                                                          const SpirvModule &fragment,
+                                                                                          const std::vector<DrawResources::Texture> &textures)
+                {
+                    Context::PipelineKey key{vertex.id, fragment.id, {}, draw.channelMask};
+                    key.blend = blendKey(draw.blend);
+                    key.depth = depthKey(draw.depth);
+                    key.depth[8] = unsigned(draw.depth.test && draw.depth.format == DepthFormat::UNorm24);
+                    key.depthBias = draw.depthBias.enabled;
+                    key.topology = unsigned(draw.topology);
+                    key.colorFormat = unsigned(draw.colorFormat);
+                    key.cull = unsigned(draw.cullFront) | (unsigned(draw.cullBack) << 1) | (unsigned(draw.frontFaceClockwise) << 2);
+                    key.attributeStride = draw.vertexStage.attributeStride;
+                    std::vector<unsigned> textureBindings;
+                    textureBindings.reserve(textures.size());
+                    for (const auto &texture: textures)
+                        textureBindings.push_back(texture.binding);
+                    key.bindings = textureBindings;
+                    return {std::move(key), std::move(textureBindings)};
+                }
+
+                RasterResult queue(std::shared_ptr<QueuedDraw> queued)
+                {
+                    auto result = prepare(*queued);
+                    // A new pipeline starts compiling now, while earlier draws are still recorded.
+                    if (const auto &draw = queued->draw; recorder && context.compiler && draw.has_value() && queued->vertex && queued->fragment) {
+                        auto [key, textureBindings] = pipelineKey(*draw, *queued->vertex, *queued->fragment, queued->textures);
+                        context.prefetchPipeline(key, queued->vertex, queued->fragment, *draw, std::move(textureBindings), pipelinePass(*draw));
+                    }
+                    if (!recorder) {
+                        record(*queued);
+                        queued->reset();
+                        spare.push_back(std::move(queued));
+                        return result;
+                    }
+                    batch.push_back(queued.get());
+                    inFlight.push_back(std::move(queued));
+                    if (batch.size() >= kBatchDraws)
+                        handOver();
+                    return result;
+                }
+                // Gives the batched draws to the record thread. The queue stops before this renderer is
+                // destroyed, and each draw stays in inFlight until recorded: tasks own no references.
+                void handOver(bool rethrow = true)
+                {
+                    if (batch.empty())
+                        return;
+                    auto task = [this, draws = std::exchange(batch, {})] {
+                        for (auto *draw: draws) {
+                            record(*draw);
+                            recordedDraws.fetch_add(1, std::memory_order_release);
+                        }
+                    };
+                    if (rethrow)
+                        recorder->push(std::move(task));
+                    else
+                        recorder->pushNoThrow(std::move(task));
+                }
+                // For destruction and statistics readers: a failure is reported by the next push or drain.
+                void handOverNoThrow() noexcept
+                {
+                    try {
+                        handOver(false);
+                    } catch (...) {
+                        recorder->markLost();
+                    }
+                }
+                // Recorded draws are recycled on the thread that allocated their buffers, which glibc's
+                // allocator does without cross-thread locking, and their images become reusable.
+                void releaseRecorded()
+                {
+                    const auto recorded = recordedDraws.load(std::memory_order_acquire);
+                    while (releasedDraws < recorded) {
+                        auto &queued = inFlight.front();
+                        queued->reset();
+                        if (spare.size() < 256)
+                            spare.push_back(std::move(queued));
+                        inFlight.pop_front();
+                        ++releasedDraws;
+                    }
+                }
+                // Draws not handed over yet are recorded before the queue drains.
+                void drainRecorder()
+                {
+                    handOver();
+                    recorder->drain();
+                    releaseRecorded();
+                }
+
+                // Submits everything queued so far, for work other than direct draws that must follow it.
+                void flushQueued()
+                {
+                    if (recorder)
+                        drainRecorder();
+                    submit();
+                }
+
+                // Chooses the draw's attachments and versions and returns its tickets; the commands are
+                // recorded later, in queue order, by record().
+                RasterResult prepare(QueuedDraw &queued)
+                {
+                    if (!queued.draw)
+                        throw std::logic_error("queued direct draw without a draw");
+                    const auto &draw = *queued.draw;
+                    const bool hasColor = !depthOnly(draw);
+                    const bool colorInPlace = hasColor && queued.targetSource && queued.targetSource->direct && queued.supersedes;
+                    const bool depthInPlace = draw.depth.test && queued.depthSource && queued.depthSource->direct &&
+                                              (queued.supersedes || (!draw.depth.write && !draw.depth.stencil.test));
+                    queued.colorInPlace = colorInPlace;
+                    queued.depthInPlace = depthInPlace;
+                    if (hasColor) {
+                        queued.color =
+                                colorInPlace ? queued.targetSource : createImage(draw.width, draw.height, colorVkFormat(draw.colorFormat), false);
+                        queued.colorInitialized = queued.color->initialized;
+                    }
+                    if (draw.depth.test) {
+                        if (depthInPlace)
+                            queued.depth = queued.depthSource;
+                        else {
+                            queued.depth = createImage(draw.depth.width, draw.depth.height, directDepthFormat(draw.depth.format), true);
+                            queued.depth->depthFormat = draw.depth.format;
+                        }
+                        queued.depthInitialized = queued.depth->initialized;
+                    }
+                    RasterResult result;
+                    if (const auto &depth = queued.depth) {
+                        depth->initialized = true;
+                        // A read-only draw that had to upload or copy its depth still returns the new
+                        // image, so later draws find the surface resident instead of uploading again.
+                        if (draw.depth.write || draw.depth.stencil.test || draw.depth.stencil.clear || !depthInPlace) {
+                            if (draw.depth.write || draw.depth.stencil.test || draw.depth.stencil.clear)
+                                ++depth->version;
+                            const auto padding = depthPadding(draw.depth);
+                            result.depthReadback = std::make_shared<RasterReadback>(
+                                    draw.depth.target.size_bytes(),
+                                    [self = shared_from_this(), image = depth, width = draw.depth.width, height = draw.depth.height,
+                                     pitch = draw.depth.pitch, padding] { return self->read(image, true, width, height, pitch, padding); },
+                                    std::make_shared<NativeImage>(depth, draw.depth.pitch, padding));
+                            if (stencilStorage(depth->format)) {
+                                auto stencilPadding = std::make_shared<std::vector<std::uint8_t>>();
+                                if (draw.depth.pitch > draw.depth.width && !draw.depth.stencil.target.empty())
+                                    for (unsigned y = 0; y < draw.depth.height; ++y) {
+                                        const auto rowPadding = draw.depth.stencil.target.subspan(
+                                                std::size_t(y) * draw.depth.pitch + draw.depth.width, draw.depth.pitch - draw.depth.width);
+                                        stencilPadding->insert(stencilPadding->end(), rowPadding.begin(), rowPadding.end());
+                                    }
+                                result.stencilReadback = std::make_shared<RasterReadback>(
+                                        draw.depth.stencil.target.size(),
+                                        [self = shared_from_this(), image = depth, width = draw.depth.width, height = draw.depth.height,
+                                         pitch = draw.depth.pitch,
+                                         stencilPadding] { return self->read(image, true, width, height, pitch, stencilPadding, true); },
+                                        std::make_shared<NativeImage>(depth, draw.depth.pitch, nullptr));
+                            }
+                        }
+                    }
+                    ++renderedDraws;
+                    const auto &color = queued.color;
+                    if (!color) {
+                        // The guest color binding is unused: preserve its exact version.
+                        result.readback = draw.renderedTarget;
+                        if (!result.readback)
+                            result.unchangedTarget = draw.target.size();
+                        return result;
+                    }
+                    color->initialized = true;
+                    ++color->version;
+                    std::shared_ptr<const std::vector<std::uint8_t>> padding;
+                    if (queued.targetSnapshot)
+                        padding = queued.targetSnapshot->padding;
+                    else if (draw.pitch > draw.width) {
+                        const auto elementBytes = colorElementBytes(draw.colorFormat);
+                        const auto rowBytes = std::size_t(draw.pitch - draw.width) * elementBytes;
+                        auto snapshot = std::make_shared<std::vector<std::uint8_t>>(rowBytes * draw.height);
+                        for (unsigned y = 0; y < draw.height; ++y)
+                            std::memcpy(snapshot->data() + y * rowBytes,
+                                        draw.target.data() + (std::size_t(y) * draw.pitch + draw.width) * elementBytes, rowBytes);
+                        padding = std::move(snapshot);
+                    }
+                    result.readback = std::make_shared<RasterReadback>(
+                            draw.target.size(),
+                            [self = shared_from_this(), image = color, width = draw.width, height = draw.height, pitch = draw.pitch, padding] {
+                                return self->read(image, false, width, height, pitch, padding);
+                            },
+                            std::make_shared<NativeImage>(color, draw.pitch, padding));
+                    if (color->format == VK_FORMAT_R8G8B8A8_UNORM)
+                        result.readback->setScanOut([self = shared_from_this(), image = color, width = draw.width,
+                                                     height = draw.height](const std::array<std::uint8_t, 256> *table) {
+                            return self->readScanOut(image, width, height, table);
+                        });
+                    return result;
+                }
+
+                void record(const QueuedDraw &queued)
+                {
+                    const Inputs in{*queued.draw,
+                                    *queued.vertex,
+                                    *queued.fragment,
+                                    queued.constants->fragment,
+                                    queued.constants->vertex,
+                                    queued.constantFloats,
+                                    queued.vertexConstantFloats,
+                                    queued.textures,
+                                    queued.targetSource,
+                                    queued.targetSnapshot,
+                                    queued.depthSource,
+                                    queued.overwriteTarget,
+                                    queued.supersedes,
+                                    queued.targetClear};
                     static const bool profile = [] {
                         const auto *setting = std::getenv("WEMU_NATIVE_DIRECT_PROFILE");
                         return setting && setting[0] == '1';
@@ -2741,11 +3441,10 @@ void main() {
                     mark(0);
                     const auto &draw = in.draw;
                     const bool hasColor = !depthOnly(draw);
-                    const bool colorInPlace = hasColor && in.targetSource && in.targetSource->direct && in.supersedes;
+                    const bool colorInPlace = queued.colorInPlace;
                     const bool colorCopy = hasColor && in.targetSource && !colorInPlace;
                     const bool colorUpload = hasColor && !in.targetSource && !in.overwriteTarget;
-                    const bool depthInPlace = draw.depth.test && in.depthSource && in.depthSource->direct &&
-                                              (in.supersedes || (!draw.depth.write && !draw.depth.stencil.test));
+                    const bool depthInPlace = queued.depthInPlace;
                     const bool depthCopy = draw.depth.test && in.depthSource && !depthInPlace;
                     const bool depthUpload = draw.depth.test && !in.depthSource;
 
@@ -2848,7 +3547,7 @@ void main() {
                         return offset;
                     };
                     const auto constantsOffset = pushUpload(nullptr, 0, sizeof(in.constants));
-                    copyStageConstants(segment.mapped + constantsOffset, in.constants, in.constantFloats, draw.shader.constantRegisters);
+                    copyStageConstants(segment.mapped + constantsOffset, in.constants, in.constantFloats, queued.constantRegisters);
                     VkDeviceSize vertexConstantsOffset{};
                     if (draw.vertexStage.shader) {
                         vertexConstantsOffset = pushUpload(nullptr, 0, sizeof(in.vertexConstants));
@@ -2966,14 +3665,12 @@ void main() {
 
                     // Attachments: render in place, or start a direct image from a copy or CPU bytes.
                     mark(4);
-                    std::shared_ptr<ColorImage> color, depth;
+                    const auto &color = queued.color, &depth = queued.depth;
                     VkImageLayout colorLayout = VK_IMAGE_LAYOUT_UNDEFINED, depthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
                     if (hasColor) {
-                        if (colorInPlace) {
-                            color = in.targetSource;
-                            colorLayout = color->initialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-                        } else {
-                            color = createImage(draw.width, draw.height, colorVkFormat(draw.colorFormat), false);
+                        if (colorInPlace)
+                            colorLayout = queued.colorInitialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                        else {
                             if (colorCopy) {
                                 copyImage(command, *in.targetSource, *color, false);
                                 segment.retained.push_back(in.targetSource);
@@ -2993,12 +3690,9 @@ void main() {
                         }
                     }
                     if (draw.depth.test) {
-                        if (depthInPlace) {
-                            depth = in.depthSource;
-                            depthLayout = depth->initialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-                        } else {
-                            depth = createImage(draw.depth.width, draw.depth.height, directDepthFormat(draw.depth.format), true);
-                            depth->depthFormat = draw.depth.format;
+                        if (depthInPlace)
+                            depthLayout = queued.depthInitialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                        else {
                             if (depthCopy) {
                                 copyImage(command, *in.depthSource, *depth, true);
                                 segment.retained.push_back(in.depthSource);
@@ -3055,22 +3749,8 @@ void main() {
                         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
                                              copiedVertices ? 1 : 0, &vertexCopy, 0, nullptr, unsigned(barriers.size()), barriers.data());
 
-                    const auto pass = renderPass(hasColor ? colorVkFormat(draw.colorFormat) : VK_FORMAT_UNDEFINED,
-                                                 draw.depth.test ? directDepthFormat(draw.depth.format) : VK_FORMAT_UNDEFINED);
-                    Context::PipelineKey key{in.vertex.id, in.fragment.id, {}, draw.channelMask};
-                    key.blend = blendKey(draw.blend);
-                    key.depth = depthKey(draw.depth);
-                    key.depth[8] = unsigned(draw.depth.test && draw.depth.format == DepthFormat::UNorm24);
-                    key.depthBias = draw.depthBias.enabled;
-                    key.topology = unsigned(draw.topology);
-                    key.colorFormat = unsigned(draw.colorFormat);
-                    key.cull = unsigned(draw.cullFront) | (unsigned(draw.cullBack) << 1) | (unsigned(draw.frontFaceClockwise) << 2);
-                    key.attributeStride = draw.vertexStage.attributeStride;
-                    std::vector<unsigned> textureBindings;
-                    for (const auto &texture: in.textures) {
-                        key.bindings.push_back(texture.binding);
-                        textureBindings.push_back(texture.binding);
-                    }
+                    const auto pass = pipelinePass(draw);
+                    const auto [key, textureBindings] = pipelineKey(draw, in.vertex, in.fragment, in.textures);
                     const auto &pipeline = context.pipelineFor(key, in.vertex, in.fragment, draw, textureBindings, pass);
 
                     mark(6);
@@ -3178,75 +3858,16 @@ void main() {
                             Utils::Log::error("[NATIVE_DIRECT_PROFILE] ps={:016X} total_us={} setup_us={} open_us={} uploads_us={} textures_us={} "
                                               "attachments_us={} pipeline_us={} descriptors_us={} commands_us={} tickets_us={} textures={} "
                                               "sampled={} merged={}",
-                                              draw.shader.sourceHash, us(0, 9), us(0, 1), us(1, 2), us(2, 3), us(3, 4), us(4, 5), us(5, 6), us(6, 7),
+                                              queued.shaderHash, us(0, 9), us(0, 1), us(1, 2), us(2, 3), us(3, 4), us(4, 5), us(5, 6), us(6, 7),
                                               us(7, 8), us(8, 9), in.textures.size(), sampled.size(), continuesPass);
                     };
-                    RasterResult result;
-                    if (depth) {
-                        depth->initialized = true;
+                    if (depth)
                         segment.retained.push_back(depth);
-                        // A read-only draw that had to upload or copy its depth still returns the new
-                        // image, so later draws find the surface resident instead of uploading again.
-                        if (draw.depth.write || draw.depth.stencil.test || draw.depth.stencil.clear || !depthInPlace) {
-                            if (draw.depth.write || draw.depth.stencil.test || draw.depth.stencil.clear)
-                                ++depth->version;
-                            const auto padding = depthPadding(draw.depth);
-                            result.depthReadback = std::make_shared<RasterReadback>(
-                                    draw.depth.target.size_bytes(),
-                                    [self = shared_from_this(), image = depth, width = draw.depth.width, height = draw.depth.height,
-                                     pitch = draw.depth.pitch, padding] { return self->read(image, true, width, height, pitch, padding); },
-                                    std::make_shared<NativeImage>(depth, draw.depth.pitch, padding));
-                            if (stencilStorage(depth->format)) {
-                                auto stencilPadding = std::make_shared<std::vector<std::uint8_t>>();
-                                if (draw.depth.pitch > draw.depth.width && !draw.depth.stencil.target.empty())
-                                    for (unsigned y = 0; y < draw.depth.height; ++y) {
-                                        const auto rowPadding = draw.depth.stencil.target.subspan(
-                                                std::size_t(y) * draw.depth.pitch + draw.depth.width, draw.depth.pitch - draw.depth.width);
-                                        stencilPadding->insert(stencilPadding->end(), rowPadding.begin(), rowPadding.end());
-                                    }
-                                result.stencilReadback = std::make_shared<RasterReadback>(
-                                        draw.depth.stencil.target.size(),
-                                        [self = shared_from_this(), image = depth, width = draw.depth.width, height = draw.depth.height,
-                                         pitch = draw.depth.pitch,
-                                         stencilPadding] { return self->read(image, true, width, height, pitch, stencilPadding, true); },
-                                        std::make_shared<NativeImage>(depth, draw.depth.pitch, nullptr));
-                            }
-                        }
-                    }
+                    if (color)
+                        segment.retained.push_back(color);
                     if (++segment.draws >= drawsPerSegment)
                         submit();
-                    ++renderedDraws;
-                    if (!color) {
-                        // The guest color binding is unused: preserve its exact version.
-                        result.readback = draw.renderedTarget;
-                        if (!result.readback)
-                            result.unchangedTarget = draw.target.size();
-                        report();
-                        return result;
-                    }
-                    color->initialized = true;
-                    ++color->version;
-                    segment.retained.push_back(color);
-                    std::shared_ptr<const std::vector<std::uint8_t>> padding;
-                    if (in.targetSnapshot)
-                        padding = in.targetSnapshot->padding;
-                    else if (draw.pitch > draw.width) {
-                        const auto elementBytes = colorElementBytes(draw.colorFormat);
-                        const auto rowBytes = std::size_t(draw.pitch - draw.width) * elementBytes;
-                        auto snapshot = std::make_shared<std::vector<std::uint8_t>>(rowBytes * draw.height);
-                        for (unsigned y = 0; y < draw.height; ++y)
-                            std::memcpy(snapshot->data() + y * rowBytes,
-                                        draw.target.data() + (std::size_t(y) * draw.pitch + draw.width) * elementBytes, rowBytes);
-                        padding = std::move(snapshot);
-                    }
-                    result.readback = std::make_shared<RasterReadback>(
-                            draw.target.size(),
-                            [self = shared_from_this(), image = color, width = draw.width, height = draw.height, pitch = draw.pitch, padding] {
-                                return self->read(image, false, width, height, pitch, padding);
-                            },
-                            std::make_shared<NativeImage>(color, draw.pitch, padding));
                     report();
-                    return result;
                 }
 
             private:
@@ -3915,6 +4536,8 @@ void main() {
 
                 VkRenderPass renderPass(VkFormat colorFormat, VkFormat depthFormat)
                 {
+                    // The replay thread asks for passes of pipelines it prefetches while the record thread records.
+                    std::lock_guard lock(passMutex);
                     const auto key = std::make_pair(colorFormat, depthFormat);
                     if (const auto found = passes.find(key); found != passes.end())
                         return found->second;
@@ -4034,14 +4657,189 @@ void main() {
                                                bool stencilAspect = false)
                 {
                     Profile::Scope reading(Profile::Stage::Readback);
+                    // The image's draws are recorded once the queue has run up to them.
+                    if (recorder)
+                        drainRecorder();
                     submit();
                     const auto elementBytes = stencilAspect ? 1 : depthAspect ? sizeof(float) : imageElementBytes(image->format);
                     const VkDeviceSize bytes = VkDeviceSize(pitch) * height * elementBytes;
+                    prepareReadback(bytes);
+                    VkBufferImageCopy copy{};
+                    copy.bufferRowLength = pitch;
+                    copy.imageSubresource = {VkImageAspectFlags(stencilAspect ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                                                : depthAspect ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                                              : VK_IMAGE_ASPECT_COLOR_BIT),
+                                             0, 0, 1};
+                    copy.imageExtent = {width, height, 1};
+                    vkCmdCopyImageToBuffer(readbackCommand, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuffer, 1, &copy);
+                    finishReadback();
+                    // Appended row by row: zero-filling the whole target first cost as much as the copy.
+                    std::vector<std::uint8_t> result;
+                    result.reserve(bytes);
+                    const auto rowBytes = std::size_t(pitch) * elementBytes, pixelBytes = std::size_t(width) * elementBytes;
+                    const auto paddingBytes = rowBytes - pixelBytes;
+                    if (!paddingBytes)
+                        result.assign(readbackMapped, readbackMapped + bytes);
+                    for (unsigned y = 0; paddingBytes && y < height; ++y) {
+                        result.insert(result.end(), readbackMapped + y * rowBytes, readbackMapped + y * rowBytes + pixelBytes);
+                        if (padding)
+                            result.insert(result.end(), padding->data() + y * paddingBytes, padding->data() + (y + 1) * paddingBytes);
+                        else
+                            result.resize(result.size() + paddingBytes);
+                    }
+                    return result;
+                }
+
+                // The TV image as the scan-out engine sends it: rows without padding, the RGB bytes
+                // mapped through `rgbTable` (the replayer's sRGB encoding) by a compute pass that
+                // writes the readback buffer directly, so no CPU pass touches the pixels.
+                std::vector<std::uint8_t> readScanOut(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height,
+                                                      const std::array<std::uint8_t, 256> *rgbTable)
+                {
+                    Profile::Scope reading(Profile::Stage::Readback);
+                    if (recorder)
+                        drainRecorder();
+                    submit();
+                    const VkDeviceSize bytes = VkDeviceSize(width) * height * 4;
+                    prepareReadback(bytes);
+                    if (!rgbTable) {
+                        VkBufferImageCopy copy{};
+                        copy.bufferRowLength = width;
+                        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        copy.imageExtent = {width, height, 1};
+                        vkCmdCopyImageToBuffer(readbackCommand, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuffer, 1, &copy);
+                        finishReadback(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                        return {readbackMapped, readbackMapped + bytes};
+                    }
+                    initializeScanEncoder(*rgbTable);
+                    VkDescriptorImageInfo source{VK_NULL_HANDLE, image->samplingView({}), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    VkDescriptorBufferInfo target{readbackBuffer, 0, bytes};
+                    std::array<VkWriteDescriptorSet, 2> writes{};
+                    for (unsigned i = 0; i < writes.size(); ++i) {
+                        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                        writes[i].dstSet = scanEncoderSet;
+                        writes[i].dstBinding = i;
+                        writes[i].descriptorCount = 1;
+                    }
+                    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                    writes[0].pImageInfo = &source;
+                    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    writes[1].pBufferInfo = &target;
+                    vkUpdateDescriptorSets(device, unsigned(writes.size()), writes.data(), 0, nullptr);
+                    // Rendered targets rest in TRANSFER_SRC_OPTIMAL between draws.
+                    const auto layout = [&](VkImageLayout from, VkImageLayout to, VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
+                                            VkPipelineStageFlags dstStage, VkAccessFlags dstAccess) {
+                        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                        barrier.oldLayout = from;
+                        barrier.newLayout = to;
+                        barrier.srcAccessMask = srcAccess;
+                        barrier.dstAccessMask = dstAccess;
+                        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barrier.image = image->image;
+                        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        vkCmdPipelineBarrier(readbackCommand, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+                    };
+                    layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_SHADER_READ_BIT);
+                    vkCmdBindPipeline(readbackCommand, VK_PIPELINE_BIND_POINT_COMPUTE, scanEncoderPipeline);
+                    vkCmdBindDescriptorSets(readbackCommand, VK_PIPELINE_BIND_POINT_COMPUTE, scanEncoderLayout, 0, 1, &scanEncoderSet, 0, nullptr);
+                    const std::array<std::uint32_t, 2> extent{width, height};
+                    vkCmdPushConstants(readbackCommand, scanEncoderLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(extent), extent.data());
+                    vkCmdDispatch(readbackCommand, (width + 15) / 16, (height + 15) / 16, 1);
+                    layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+                    finishReadback(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+                    return {readbackMapped, readbackMapped + bytes};
+                }
+
+                void initializeScanEncoder(const std::array<std::uint8_t, 256> &table)
+                {
+                    if (scanEncoderPipeline && table == scanEncoderTable)
+                        return;
+                    if (scanEncoderPipeline) {
+                        vkDestroyPipeline(device, scanEncoderPipeline, nullptr);
+                        scanEncoderPipeline = VK_NULL_HANDLE;
+                    }
+                    if (!scanEncoderLayout) {
+                        const std::array<VkDescriptorSetLayoutBinding, 2> bindings{
+                                VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+                        VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                        setInfo.bindingCount = unsigned(bindings.size());
+                        setInfo.pBindings = bindings.data();
+                        check(vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &scanEncoderSetLayout), "create scan encoder descriptors");
+                        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+                        VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                        layoutInfo.setLayoutCount = 1;
+                        layoutInfo.pSetLayouts = &scanEncoderSetLayout;
+                        layoutInfo.pushConstantRangeCount = 1;
+                        layoutInfo.pPushConstantRanges = &range;
+                        check(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &scanEncoderLayout), "create scan encoder layout");
+                        const std::array<VkDescriptorPoolSize, 2> sizes{VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},
+                                                                        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+                        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+                        poolInfo.maxSets = 1;
+                        poolInfo.poolSizeCount = unsigned(sizes.size());
+                        poolInfo.pPoolSizes = sizes.data();
+                        check(vkCreateDescriptorPool(device, &poolInfo, nullptr, &scanEncoderPool), "create scan encoder pool");
+                        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                        allocate.descriptorPool = scanEncoderPool;
+                        allocate.descriptorSetCount = 1;
+                        allocate.pSetLayouts = &scanEncoderSetLayout;
+                        check(vkAllocateDescriptorSets(device, &allocate, &scanEncoderSet), "allocate scan encoder descriptor");
+                    }
+                    // The table is part of the shader: four bytes per word, exactly the replayer's values.
+                    std::string words;
+                    for (unsigned i = 0; i < 256; i += 4)
+                        words += std::format("{}{}u", i ? "," : "",
+                                             unsigned(table[i]) | unsigned(table[i + 1]) << 8 | unsigned(table[i + 2]) << 16 |
+                                                     unsigned(table[i + 3]) << 24);
+                    SpirvCompiler compiler;
+                    const auto module = compiler.compile(ShaderStage::Compute, std::format(R"(#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x=16,local_size_y=16) in;
+layout(set=0,binding=0) uniform texture2D source;
+layout(set=0,binding=1,std430) writeonly buffer Pixels {{ uint values[]; }} pixels;
+layout(push_constant) uniform Extent {{ uint width; uint height; }} extent;
+const uint table[64]=uint[64]({});
+uint encode(uint value) {{ return (table[value>>2]>>((value&3u)*8u))&255u; }}
+void main() {{
+    uvec2 p=gl_GlobalInvocationID.xy;
+    if(p.x>=extent.width||p.y>=extent.height) return;
+    uvec4 v=uvec4(round(clamp(texelFetch(source,ivec2(p),0),0.0,1.0)*255.0));
+    pixels.values[p.y*extent.width+p.x]=encode(v.r)|encode(v.g)<<8|encode(v.b)<<16|v.a<<24;
+}}
+)",
+                                                                                           words));
+                    if (!*module)
+                        throw std::runtime_error(module->error);
+                    VkShaderModuleCreateInfo shaderInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                    shaderInfo.codeSize = module->words.size() * sizeof(std::uint32_t);
+                    shaderInfo.pCode = module->words.data();
+                    VkShaderModule shader{};
+                    check(vkCreateShaderModule(device, &shaderInfo, nullptr, &shader), "create scan encoder shader");
+                    VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                    pipelineInfo.layout = scanEncoderLayout;
+                    pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                    pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                    pipelineInfo.stage.module = shader;
+                    pipelineInfo.stage.pName = "main";
+                    const auto created = vkCreateComputePipelines(device, context.pipelineCache, 1, &pipelineInfo, nullptr, &scanEncoderPipeline);
+                    vkDestroyShaderModule(device, shader, nullptr);
+                    check(created, "create scan encoder pipeline");
+                    scanEncoderTable = table;
+                }
+
+                // Room for `bytes` in the readback buffer, and its command buffer recording.
+                void prepareReadback(VkDeviceSize bytes)
+                {
                     context.wait(readbackFence);
                     if (readbackCapacity < bytes) {
                         destroyBuffer(readbackBuffer, readbackMemory);
                         readbackCapacity = bytes;
-                        readbackBuffer = createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, readbackMemory,
+                        readbackBuffer = createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, readbackMemory,
                                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
                         void *mapped = nullptr;
@@ -4062,38 +4860,19 @@ void main() {
                     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                     check(vkBeginCommandBuffer(readbackCommand, &begin), "begin direct readback");
-                    VkBufferImageCopy copy{};
-                    copy.bufferRowLength = pitch;
-                    copy.imageSubresource = {VkImageAspectFlags(stencilAspect ? VK_IMAGE_ASPECT_STENCIL_BIT
-                                                                : depthAspect ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                                                              : VK_IMAGE_ASPECT_COLOR_BIT),
-                                             0, 0, 1};
-                    copy.imageExtent = {width, height, 1};
-                    vkCmdCopyImageToBuffer(readbackCommand, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuffer, 1, &copy);
+                }
+
+                // Makes the recorded copy visible to the host and waits for it.
+                void finishReadback(VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT, VkAccessFlags access = VK_ACCESS_TRANSFER_WRITE_BIT)
+                {
                     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    barrier.srcAccessMask = access;
                     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-                    vkCmdPipelineBarrier(readbackCommand, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0,
-                                         nullptr);
+                    vkCmdPipelineBarrier(readbackCommand, stage, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
                     check(vkEndCommandBuffer(readbackCommand), "end direct readback");
                     readbackFence = context.enqueue(readbackCommand);
                     context.wait(readbackFence);
                     ++context.readbackTransfers;
-                    // Appended row by row: zero-filling the whole target first cost as much as the copy.
-                    std::vector<std::uint8_t> result;
-                    result.reserve(bytes);
-                    const auto rowBytes = std::size_t(pitch) * elementBytes, pixelBytes = std::size_t(width) * elementBytes;
-                    const auto paddingBytes = rowBytes - pixelBytes;
-                    if (!paddingBytes)
-                        result.assign(readbackMapped, readbackMapped + bytes);
-                    for (unsigned y = 0; paddingBytes && y < height; ++y) {
-                        result.insert(result.end(), readbackMapped + y * rowBytes, readbackMapped + y * rowBytes + pixelBytes);
-                        if (padding)
-                            result.insert(result.end(), padding->data() + y * paddingBytes, padding->data() + (y + 1) * paddingBytes);
-                        else
-                            result.resize(result.size() + paddingBytes);
-                    }
-                    return result;
                 }
 
                 std::shared_ptr<Context> contextOwner;
@@ -4139,6 +4918,14 @@ void main() {
                 VkDeviceSize scratchCapacity{};
                 std::map<std::array<std::uint32_t, 10>, VkSampler> samplers;
                 std::map<std::pair<VkFormat, VkFormat>, VkRenderPass> passes;
+                std::mutex passMutex;
+                // Scan-out encoder (readScanOut): compute pipeline with the encoding table built in.
+                VkDescriptorSetLayout scanEncoderSetLayout{};
+                VkPipelineLayout scanEncoderLayout{};
+                VkPipeline scanEncoderPipeline{};
+                VkDescriptorPool scanEncoderPool{};
+                VkDescriptorSet scanEncoderSet{};
+                std::array<std::uint8_t, 256> scanEncoderTable{};
                 std::map<std::tuple<VkRenderPass, VkImageView, VkImageView, unsigned, unsigned>, FramebufferEntry> framebuffers;
                 std::size_t framebufferPurgeAt{1024};
                 std::map<std::array<std::uint64_t, 10>, std::vector<std::shared_ptr<ScratchTexture>>> scratchTextures;
@@ -4155,6 +4942,61 @@ void main() {
                 VkDeviceSize vertexCacheBytes{};
                 std::uint64_t vertexClock{};
         };
+    } // namespace
+
+    namespace {
+        // Gives a queued direct draw ownership of every input its recording reads (see QueuedDraw):
+        // owners that keep borrowed bytes alive and immutable are retained, other bytes are copied.
+        void keepInputs(QueuedDraw &queued, const RasterDraw &source, std::vector<DrawResources::Texture> textures)
+        {
+            if (!queued.draw)
+                throw std::logic_error("queued direct draw without a draw");
+            auto &draw = *queued.draw;
+            const bool hasColor = !depthOnly(draw);
+            if (hasColor && !queued.targetSource && !queued.overwriteTarget && !queued.targetClear)
+                draw.target = queued.own(draw.target);
+            const bool depthUpload = draw.depth.test && !queued.depthSource;
+            if (depthUpload && !draw.depth.clear)
+                draw.depth.target = queued.own(draw.depth.target);
+            if (depthUpload && !draw.depth.stencil.clear)
+                draw.depth.stencil.target = queued.own(draw.depth.stencil.target);
+            // An attributes owner also owns the draw's indices.
+            if (!draw.vertexStage.attributeStride || !draw.vertexStage.attributesOwner) {
+                draw.vertexStage.attributes = queued.own(draw.vertexStage.attributes);
+                draw.vertices = queued.own(draw.vertices);
+                draw.indices = queued.own(draw.indices);
+            }
+            for (std::size_t i = 0; i < textures.size(); ++i) {
+                auto &texture = textures[i];
+                const auto &input = source.textures[i];
+                // Snapshot bytes belong to the input's owner, or to the readback tickets they were
+                // resolved from; shared uploads are keyed by their address, so they are never copied.
+                // Resident images and CPU layer versions are already held by the texture itself.
+                bool owned = false;
+                if (input.snapshotOwner) {
+                    if (texture.snapshotOwner != input.snapshotOwner)
+                        queued.owners.push_back(input.snapshotOwner);
+                    owned = true;
+                }
+                if (input.rendered) {
+                    if (!texture.rendered)
+                        queued.owners.push_back(input.rendered);
+                    owned = true;
+                }
+                if (!owned) {
+                    texture.snapshot = queued.own(texture.snapshot);
+                    for (auto &mip: texture.mips)
+                        mip = queued.own(mip);
+                }
+            }
+            queued.textures = std::move(textures);
+            // Read through the copies above or the queued textures, never through these.
+            draw.textures = {};
+            draw.constants = {};
+            draw.uniforms = {};
+            draw.vertexStage.constants = {};
+            draw.vertexStage.uniforms = {};
+        }
     } // namespace
 
     struct VulkanRasterBackend::Impl {
@@ -4177,6 +5019,8 @@ void main() {
             SpirvCompiler compiler{SpirvCompiler::defaultCacheDirectory()};
             std::shared_ptr<Context> context;
             std::shared_ptr<DirectRenderer> direct; // destroyed before the context it shares
+            // Records direct draws off the replay thread (WEMU_NATIVE_RECORD_THREAD=0 records inline).
+            std::shared_ptr<RecordQueue> recorder;
             std::unique_ptr<StreamOutResources> streamOutput;
             // Compiled modules by lowered-source hash and source variant (see renderImpl).
             std::unordered_map<std::uint64_t, std::shared_ptr<const SpirvModule>> modules;
@@ -4215,6 +5059,26 @@ void main() {
                     throw;
                 }
             }
+            ~Impl()
+            {
+                // Queued recordings use the renderer, context and caches below: record what is
+                // batched, then stop. Later recordings (from tickets) run on their caller.
+                if (recorder) {
+                    if (direct)
+                        direct->handOverNoThrow();
+                    recorder->settle();
+                    recorder->stop();
+                }
+            }
+            // Statistics written while recording are read once the queued draws have run.
+            void settle() const noexcept
+            {
+                if (!recorder)
+                    return;
+                if (direct)
+                    direct->handOverNoThrow();
+                recorder->settle();
+            }
     };
 
     VulkanRasterBackend::VulkanRasterBackend(bool retainTextures, bool lazyReadback, bool directDraws) : m_impl(std::make_unique<Impl>())
@@ -4229,21 +5093,83 @@ void main() {
     std::uint64_t VulkanRasterBackend::reusedDraws() const noexcept { return m_impl->resourceHits; }
     std::uint64_t VulkanRasterBackend::retainedTargetDraws() const noexcept { return m_impl->retainedTargets; }
     std::uint64_t VulkanRasterBackend::retainedTextureUploads() const noexcept { return m_impl->retainedTextures; }
-    std::uint64_t VulkanRasterBackend::residentTextureCopies() const noexcept { return m_impl->context ? m_impl->context->residentTextureCopies : 0; }
-    std::uint64_t VulkanRasterBackend::residentVertexHits() const noexcept { return m_impl->context ? m_impl->context->residentVertexHits : 0; }
-    std::uint64_t VulkanRasterBackend::assembledTextureHits() const noexcept { return m_impl->context ? m_impl->context->assembledTextureHits : 0; }
-    std::uint64_t VulkanRasterBackend::directTextureBindings() const noexcept { return m_impl->context ? m_impl->context->directTextureBindings : 0; }
-    std::uint64_t VulkanRasterBackend::directTextureBytes() const noexcept { return m_impl->context ? m_impl->context->directTextureBytes : 0; }
-    std::uint64_t VulkanRasterBackend::targetUploadTransfers() const noexcept { return m_impl->context ? m_impl->context->targetUploadTransfers : 0; }
-    std::uint64_t VulkanRasterBackend::targetClears() const noexcept { return m_impl->context ? m_impl->context->targetClears : 0; }
-    std::uint64_t VulkanRasterBackend::depthClears() const noexcept { return m_impl->context ? m_impl->context->depthClears : 0; }
-    std::uint64_t VulkanRasterBackend::mergedRenderPasses() const noexcept { return m_impl->direct ? m_impl->direct->passMerges() : 0; }
-    std::uint64_t VulkanRasterBackend::reusedTargetImages() const noexcept { return m_impl->direct ? m_impl->direct->imageReuses() : 0; }
-    std::uint64_t VulkanRasterBackend::targetCopyTransfers() const noexcept { return m_impl->context ? m_impl->context->targetCopyTransfers : 0; }
-    std::uint64_t VulkanRasterBackend::fullOverwriteDraws() const noexcept { return m_impl->context ? m_impl->context->fullOverwriteDraws : 0; }
+    std::uint64_t VulkanRasterBackend::residentTextureCopies() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->residentTextureCopies : 0;
+    }
+    std::uint64_t VulkanRasterBackend::residentVertexHits() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->residentVertexHits : 0;
+    }
+    std::uint64_t VulkanRasterBackend::assembledTextureHits() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->assembledTextureHits : 0;
+    }
+    std::uint64_t VulkanRasterBackend::directTextureBindings() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->directTextureBindings : 0;
+    }
+    std::uint64_t VulkanRasterBackend::directTextureBytes() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->directTextureBytes : 0;
+    }
+    std::uint64_t VulkanRasterBackend::targetUploadTransfers() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->targetUploadTransfers : 0;
+    }
+    std::uint64_t VulkanRasterBackend::targetClears() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->targetClears : 0;
+    }
+    std::uint64_t VulkanRasterBackend::depthClears() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->depthClears : 0;
+    }
+    std::uint64_t VulkanRasterBackend::mergedRenderPasses() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->direct ? m_impl->direct->passMerges() : 0;
+    }
+    std::uint64_t VulkanRasterBackend::reusedTargetImages() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->direct ? m_impl->direct->imageReuses() : 0;
+    }
+    std::uint64_t VulkanRasterBackend::targetCopyTransfers() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->targetCopyTransfers : 0;
+    }
+    std::uint64_t VulkanRasterBackend::fullOverwriteDraws() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->fullOverwriteDraws : 0;
+    }
     std::uint64_t VulkanRasterBackend::residentTargetCopies() const noexcept { return m_impl->residentTargetCopies; }
-    std::uint64_t VulkanRasterBackend::readbackTransfers() const noexcept { return m_impl->context ? m_impl->context->readbackTransfers : 0; }
-    std::uint64_t VulkanRasterBackend::pipelineCreations() const noexcept { return m_impl->context ? m_impl->context->pipelineCreations : 0; }
+    std::uint64_t VulkanRasterBackend::readbackTransfers() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->readbackTransfers : 0;
+    }
+    std::uint64_t VulkanRasterBackend::pipelineCreations() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->pipelineCreations.load() : 0;
+    }
+
+    std::uint64_t VulkanRasterBackend::storedPipelineHits() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->storedPipelineHits.load() : 0;
+    }
 
     std::optional<RasterResult> VulkanRasterBackend::render(const RasterDraw &draw) { return renderImpl(draw, false); }
 
@@ -4263,13 +5189,34 @@ void main() {
 
     std::optional<RasterResult> VulkanRasterBackend::renderDeferred(const RasterDraw &draw) { return renderImpl(draw, true); }
 
-    std::uint64_t VulkanRasterBackend::queueSubmissions() const noexcept { return m_impl->context ? m_impl->context->queueSubmissions : 0; }
-    std::uint64_t VulkanRasterBackend::submittedCommandBuffers() const noexcept { return m_impl->context ? m_impl->context->submittedCommands : 0; }
-    std::uint64_t VulkanRasterBackend::submissionWaits() const noexcept { return m_impl->context ? m_impl->context->submissionWaits : 0; }
-    std::uint64_t VulkanRasterBackend::sharedTextureUploads() const noexcept { return m_impl->context ? m_impl->context->textureUploads : 0; }
-    std::uint64_t VulkanRasterBackend::sharedTextureHits() const noexcept { return m_impl->context ? m_impl->context->textureHits : 0; }
+    std::uint64_t VulkanRasterBackend::queueSubmissions() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->queueSubmissions : 0;
+    }
+    std::uint64_t VulkanRasterBackend::submittedCommandBuffers() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->submittedCommands : 0;
+    }
+    std::uint64_t VulkanRasterBackend::submissionWaits() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->submissionWaits : 0;
+    }
+    std::uint64_t VulkanRasterBackend::sharedTextureUploads() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->textureUploads : 0;
+    }
+    std::uint64_t VulkanRasterBackend::sharedTextureHits() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->textureHits : 0;
+    }
     std::uint64_t VulkanRasterBackend::sharedTextureBytes() const noexcept
     {
+        m_impl->settle();
         return m_impl->context ? m_impl->context->textureMemory->bytes.load(std::memory_order_relaxed) : 0;
     }
 
@@ -4315,7 +5262,7 @@ void main() {
             properties.limits.maxStorageBufferRange < std::max<std::uint64_t>(bytes, draw.attributes.size_bytes()))
             return reject("Stream output exceeds device buffer limits");
         if (m_impl->direct)
-            m_impl->direct->submit();
+            m_impl->direct->flushQueued();
         if (!m_impl->streamOutput) {
             auto resources = std::make_unique<StreamOutResources>(m_impl->context);
             resources->initialize();
@@ -4363,8 +5310,10 @@ void main() {
             return reject("Invalid compact vertex attributes");
         const auto vertices = vertexCount(draw);
         const auto drawnVertices = draw.indices.empty() ? vertices : draw.indices.size();
-        if ((!draw.indices.empty() && (draw.topology != RasterDraw::Topology::Triangles || draw.indices.size() > std::size_t{262144} * 3 ||
-                                       std::any_of(draw.indices.begin(), draw.indices.end(), [&](auto i) { return i >= vertices; }))) ||
+        if ((!draw.indices.empty() &&
+             (draw.topology != RasterDraw::Topology::Triangles || draw.indices.size() > std::size_t{262144} * 3 ||
+              (draw.indexBound ? draw.indexBound > vertices
+                               : std::any_of(draw.indices.begin(), draw.indices.end(), [&](auto i) { return i >= vertices; })))) ||
             (draw.topology == RasterDraw::Topology::Triangles && drawnVertices % 3) || vertices > 262144 || draw.constants.size() > 1024 ||
             draw.uniforms.size() != draw.shader.uniforms.size() * 4 || draw.uniforms.size() > 2048 ||
             draw.textures.size() != draw.shader.textures.size() + (draw.vertexStage.shader ? draw.vertexStage.shader->textures.size() : 0) ||
@@ -4425,17 +5374,18 @@ void main() {
             const auto compressedFormat = blockVkFormat(texture.blockFormat);
             const bool compressed = texture.blockFormat != TextureBlockFormat::None;
             if ((!compressed && !texture.blocks.empty()) ||
-                (compressed &&
-                 (compressedFormat == VK_FORMAT_UNDEFINED || array || texture.rendered || !texture.unorm8.empty() || !texture.rgba32.empty() ||
-                  !texture.r32.empty() || !texture.r32Bytes.empty() || !texture.rgba32Bytes.empty() || !texture.r11g11b10Bytes.empty() ||
-                  texture.blocks.size() !=
-                          std::uint64_t((texture.width + 3) / 4) * ((texture.height + 3) / 4) * blockElementBytes(compressedFormat))))
+                (compressed && (compressedFormat == VK_FORMAT_UNDEFINED || array || texture.rendered || !texture.unorm8.empty() ||
+                                !texture.rgba32.empty() || !texture.r32.empty() || !texture.r32Bytes.empty() || !texture.rgba32Bytes.empty() ||
+                                !texture.rg32Bytes.empty() || !texture.halfBytes.empty() || !texture.r11g11b10Bytes.empty() ||
+                                texture.blocks.size() !=
+                                        std::uint64_t((texture.width + 3) / 4) * ((texture.height + 3) / 4) * blockElementBytes(compressedFormat))))
                 return reject("Invalid compressed base texture snapshot");
             if (cube && (texture.width != texture.height || texture.layers % 6))
                 return reject("Invalid cube texture dimensions or face count");
             if (!texture.layers || texture.layers > 256 || (!array && texture.layers != 1) ||
                 (array && (texture.rendered || (texture.unorm8.empty() && texture.rgba32.empty() && texture.r32.empty() && texture.r32Bytes.empty() &&
-                                                texture.r11g11b10Bytes.empty() && texture.rgba32Bytes.empty() && texture.renderedLayers.empty()))))
+                                                texture.r11g11b10Bytes.empty() && texture.rgba32Bytes.empty() && texture.rg32Bytes.empty() &&
+                                                texture.halfBytes.empty() && texture.renderedLayers.empty()))))
                 return reject("Unsupported array texture snapshot");
             // Several levels (2D, array or cube) must stay resident; one level may also be packed
             // from CPU versions, which needs every layer's row pitch.
@@ -4471,6 +5421,18 @@ void main() {
             if (!texture.r32.empty() && (!texture.unorm8.empty() || !texture.rgba32.empty() ||
                                          texture.r32.size() != std::uint64_t(texture.width) * texture.height * texture.layers))
                 return reject("Invalid R32 texture snapshot");
+            if (!texture.halfBytes.empty() &&
+                (!halfFloatFormat(texture.halfFormat) || !texture.unorm8.empty() || !texture.rgba32.empty() || !texture.r32.empty() ||
+                 !texture.r32Bytes.empty() || !texture.rgba32Bytes.empty() || !texture.rg32Bytes.empty() || !texture.r11g11b10Bytes.empty() ||
+                 texture.halfPitch < texture.width ||
+                 std::uint64_t(texture.halfPitch) * texture.height * texture.layers * colorElementBytes(texture.halfFormat) >
+                         texture.halfBytes.size()))
+                return reject("Invalid half-float texture snapshot");
+            if (!texture.rg32Bytes.empty() &&
+                (!texture.unorm8.empty() || !texture.rgba32.empty() || !texture.r32.empty() || !texture.r32Bytes.empty() ||
+                 !texture.rgba32Bytes.empty() || !texture.r11g11b10Bytes.empty() || texture.rg32Pitch < texture.width ||
+                 std::uint64_t(texture.rg32Pitch) * texture.height * texture.layers * 8 > texture.rg32Bytes.size()))
+                return reject("Invalid RG32 float texture snapshot");
             if (!texture.rgba32Bytes.empty() &&
                 (!texture.unorm8.empty() || !texture.rgba32.empty() || !texture.r32.empty() || !texture.r32Bytes.empty() ||
                  texture.rgba32Pitch < texture.width ||
@@ -4543,7 +5505,22 @@ void main() {
 layout(location=0) in vec2 position;
 layout(location=1) in vec4 attributes[16];
 layout(location=17) in vec2 depthAndW;
-layout(location=0) out vec4 inputs[16];
+layout(location=0) out vec4 fragmentInput0;
+layout(location=1) out vec4 fragmentInput1;
+layout(location=2) out vec4 fragmentInput2;
+layout(location=3) out vec4 fragmentInput3;
+layout(location=4) out vec4 fragmentInput4;
+layout(location=5) out vec4 fragmentInput5;
+layout(location=6) out vec4 fragmentInput6;
+layout(location=7) out vec4 fragmentInput7;
+layout(location=8) out vec4 fragmentInput8;
+layout(location=9) out vec4 fragmentInput9;
+layout(location=10) out vec4 fragmentInput10;
+layout(location=11) out vec4 fragmentInput11;
+layout(location=12) out vec4 fragmentInput12;
+layout(location=13) out vec4 fragmentInput13;
+layout(location=14) out vec4 fragmentInput14;
+layout(location=15) out vec4 fragmentInput15;
 layout(location=16) noperspective out float windowDepth;
 invariant gl_Position; precise gl_Position;
 layout(push_constant) uniform Viewport { vec2 scale; float depthEnabled; } viewport;
@@ -4551,7 +5528,22 @@ void main() {
     gl_PointSize=1.0;
     float w=1.0/depthAndW.y;
     gl_Position=vec4((position*viewport.scale-vec2(1.0))*w,viewport.depthEnabled!=0.0?depthAndW.x*w:0.0,w);
-    for(int i=0;i<16;++i) inputs[i]=attributes[i];
+    fragmentInput0=attributes[0];
+    fragmentInput1=attributes[1];
+    fragmentInput2=attributes[2];
+    fragmentInput3=attributes[3];
+    fragmentInput4=attributes[4];
+    fragmentInput5=attributes[5];
+    fragmentInput6=attributes[6];
+    fragmentInput7=attributes[7];
+    fragmentInput8=attributes[8];
+    fragmentInput9=attributes[9];
+    fragmentInput10=attributes[10];
+    fragmentInput11=attributes[11];
+    fragmentInput12=attributes[12];
+    fragmentInput13=attributes[13];
+    fragmentInput14=attributes[14];
+    fragmentInput15=attributes[15];
     windowDepth=depthAndW.x;
 }
 )";
@@ -4626,35 +5618,52 @@ void main() {
             return reject("Invalid vertex sampler interface");
         const bool biasedDepth = draw.depthBias.enabled && draw.depth.format != DepthFormat::Float32;
         const bool quantizedDepth = direct && draw.depth.test && draw.depth.write && draw.depth.format != DepthFormat::Float32;
-        const auto fragmentVariant = unsigned(biasedDepth) | (quantizedDepth ? draw.depth.format == DepthFormat::UNorm16 ? 2u : 4u : 0u);
-        const auto fragment = cachedModule(draw.shader.sourceHash ? mixKey(mixKey(0x4653, draw.shader.sourceHash), fragmentVariant) : 0, [&] {
-            std::string_view fragmentView = draw.shader.source;
-            std::string fragmentSource;
-            if (biasedDepth) {
-                fragmentSource = draw.shader.source;
-                fragmentSource.insert(fragmentSource.find('\n') + 1,
-                                      "layout(push_constant) uniform Bias { layout(offset=112) vec4 value; } bias;\n"
-                                      "float biasedDepth() { float slope=max(abs(dFdx(gl_FragCoord.z)),abs(dFdy(gl_FragCoord.z))); "
-                                      "float b=bias.value.x+bias.value.y*slope; "
-                                      "if(bias.value.z>0.0) b=min(b,bias.value.z); else if(bias.value.z<0.0) b=max(b,bias.value.z); "
-                                      "return clamp(gl_FragCoord.z+b,0.0,1.0); }\n");
-                const auto initial = fragmentSource.find("gl_FragDepth=gl_FragCoord.z;");
-                if (initial != std::string::npos)
-                    fragmentSource.replace(initial, std::string("gl_FragDepth=gl_FragCoord.z;").size(), "gl_FragDepth=biasedDepth();");
-                else
-                    fragmentSource.insert(fragmentSource.find("void main() {") + std::string("void main() {").size(),
-                                          "\ngl_FragDepth=biasedDepth();\n");
-                fragmentView = fragmentSource;
-            }
-            if (quantizedDepth) {
-                // Direct draws store fixed-point depth from the fragment shader instead of the bundle
-                // quantization pass (three full-surface copies per draw). Rounding matches that pass;
-                // the depth test then compares quantized incoming values, as fixed-point hardware does.
-                if (fragmentSource.empty())
-                    fragmentSource = draw.shader.source;
-                const bool writesDepth = fragmentSource.find("gl_FragDepth=") != std::string::npos;
-                const auto maximum = draw.depth.format == DepthFormat::UNorm16 ? "65535u" : "16777215u";
-                fragmentSource.insert(fragmentSource.find('\n') + 1, std::format(R"(float wemuQuantizedDepth(float depth) {{
+        const bool alphaTested = draw.alphaTest.function != 7 && draw.shader.exportsColor;
+        const auto fragmentVariant = unsigned(biasedDepth) | (quantizedDepth ? draw.depth.format == DepthFormat::UNorm16 ? 2u : 4u : 0u) |
+                                     (alphaTested ? (draw.alphaTest.function + 1) << 3 : 0u);
+        const auto alphaKey = alphaTested ? std::bit_cast<std::uint32_t>(draw.alphaTest.reference) : 0u;
+        const auto fragment =
+                cachedModule(draw.shader.sourceHash ? mixKey(mixKey(mixKey(0x4653, draw.shader.sourceHash), fragmentVariant), alphaKey) : 0, [&] {
+                    std::string_view fragmentView = draw.shader.source;
+                    std::string fragmentSource;
+                    if (alphaTested) {
+                        // The fixed-function alpha test runs on the exported color before any write.
+                        constexpr const char *compare[]{"false", "<", "==", "<=", ">", "!=", ">="};
+                        const auto reference = std::format("uintBitsToFloat({}u)", std::bit_cast<std::uint32_t>(draw.alphaTest.reference));
+                        const auto test = draw.alphaTest.function == 0 ? std::string("if(wroteOutput) discard;\n")
+                                                                       : std::format("if(wroteOutput&&!(exportAlpha{}{})) discard;\n",
+                                                                                     compare[draw.alphaTest.function], reference);
+                        fragmentSource = draw.shader.source;
+                        if (const auto end = fragmentSource.rfind("if(!wroteOutput||killed) discard;"); end != std::string::npos)
+                            fragmentSource.insert(end, test);
+                        fragmentView = fragmentSource;
+                    }
+                    if (biasedDepth) {
+                        if (fragmentSource.empty())
+                            fragmentSource = draw.shader.source;
+                        fragmentSource.insert(fragmentSource.find('\n') + 1,
+                                              "layout(push_constant) uniform Bias { layout(offset=112) vec4 value; } bias;\n"
+                                              "float biasedDepth() { float slope=max(abs(dFdx(gl_FragCoord.z)),abs(dFdy(gl_FragCoord.z))); "
+                                              "float b=bias.value.x+bias.value.y*slope; "
+                                              "if(bias.value.z>0.0) b=min(b,bias.value.z); else if(bias.value.z<0.0) b=max(b,bias.value.z); "
+                                              "return clamp(gl_FragCoord.z+b,0.0,1.0); }\n");
+                        const auto initial = fragmentSource.find("gl_FragDepth=gl_FragCoord.z;");
+                        if (initial != std::string::npos)
+                            fragmentSource.replace(initial, std::string("gl_FragDepth=gl_FragCoord.z;").size(), "gl_FragDepth=biasedDepth();");
+                        else
+                            fragmentSource.insert(fragmentSource.find("void main() {") + std::string("void main() {").size(),
+                                                  "\ngl_FragDepth=biasedDepth();\n");
+                        fragmentView = fragmentSource;
+                    }
+                    if (quantizedDepth) {
+                        // Direct draws store fixed-point depth from the fragment shader instead of the bundle
+                        // quantization pass (three full-surface copies per draw). Rounding matches that pass;
+                        // the depth test then compares quantized incoming values, as fixed-point hardware does.
+                        if (fragmentSource.empty())
+                            fragmentSource = draw.shader.source;
+                        const bool writesDepth = fragmentSource.find("gl_FragDepth=") != std::string::npos;
+                        const auto maximum = draw.depth.format == DepthFormat::UNorm16 ? "65535u" : "16777215u";
+                        fragmentSource.insert(fragmentSource.find('\n') + 1, std::format(R"(float wemuQuantizedDepth(float depth) {{
     const uint maximum={0};
     float value=clamp(depth,0.0,1.0);
     float scaled=value*float(maximum+1u);
@@ -4668,13 +5677,13 @@ void main() {
     return uintBitsToFloat((exponent<<23)|(significand&0x7fffffu));
 }}
 )",
-                                                                                 maximum));
-                fragmentSource.insert(fragmentSource.rfind('}'),
-                                      std::format("gl_FragDepth=wemuQuantizedDepth({});\n", writesDepth ? "gl_FragDepth" : "gl_FragCoord.z"));
-                fragmentView = fragmentSource;
-            }
-            return m_impl->compiler.compile(ShaderStage::Fragment, fragmentView);
-        });
+                                                                                         maximum));
+                        fragmentSource.insert(fragmentSource.rfind('}'),
+                                              std::format("gl_FragDepth=wemuQuantizedDepth({});\n", writesDepth ? "gl_FragDepth" : "gl_FragCoord.z"));
+                        fragmentView = fragmentSource;
+                    }
+                    return m_impl->compiler.compile(ShaderStage::Fragment, fragmentView);
+                });
         if (!*vertex || !*fragment) {
             m_impl->error = !*vertex ? vertex->error : fragment->error;
             return std::nullopt;
@@ -4775,10 +5784,19 @@ void main() {
                     (texture.renderedDepth ? nativeDepthFormat(native->storage->format)
                                            : native->storage->format == colorVkFormat(texture.renderedFormat)))
                     resident = native->storage;
-                if (texture.renderedDepth) {
+                if (texture.renderedDepth || texture.renderedFormat == ColorFormat::R32Float) {
                     texture.r32Bytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
                     texture.r32Pitch = texture.unorm8Pitch;
                     texture.r32Map = texture.unorm8Map;
+                    texture.unorm8 = {};
+                } else if (texture.renderedFormat == ColorFormat::RG32Float) {
+                    texture.rg32Bytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
+                    texture.rg32Pitch = texture.unorm8Pitch;
+                    texture.unorm8 = {};
+                } else if (halfFloatFormat(texture.renderedFormat)) {
+                    texture.halfBytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
+                    texture.halfPitch = texture.unorm8Pitch;
+                    texture.halfFormat = texture.renderedFormat;
                     texture.unorm8 = {};
                 } else if (texture.renderedFormat == ColorFormat::RGBA32Float) {
                     texture.rgba32Bytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
@@ -4835,10 +5853,19 @@ void main() {
                     }
                     packed = bytes;
                 }
-                if (texture.renderedDepth) {
+                if (texture.renderedDepth || texture.renderedFormat == ColorFormat::R32Float) {
                     texture.r32Bytes = packed;
                     texture.r32Pitch = texture.width;
                     texture.r32Map = texture.unorm8Map;
+                    texture.unorm8 = {};
+                } else if (texture.renderedFormat == ColorFormat::RG32Float) {
+                    texture.rg32Bytes = packed;
+                    texture.rg32Pitch = texture.width;
+                    texture.unorm8 = {};
+                } else if (halfFloatFormat(texture.renderedFormat)) {
+                    texture.halfBytes = packed;
+                    texture.halfPitch = texture.width;
+                    texture.halfFormat = texture.renderedFormat;
                     texture.unorm8 = {};
                 } else if (texture.renderedFormat == ColorFormat::RGBA32Float) {
                     texture.rgba32Bytes = packed;
@@ -4863,6 +5890,8 @@ void main() {
                                        : residentArray ? (texture.renderedDepth ? VK_FORMAT_R32_SFLOAT : colorVkFormat(texture.renderedFormat))
                                        : !texture.r32.empty() || !texture.r32Bytes.empty() ? VK_FORMAT_R32_SFLOAT
                                        : !texture.r11g11b10Bytes.empty()                   ? VK_FORMAT_B10G11R11_UFLOAT_PACK32
+                                       : !texture.rg32Bytes.empty()                        ? VK_FORMAT_R32G32_SFLOAT
+                                       : !texture.halfBytes.empty()                        ? colorVkFormat(texture.halfFormat)
                                        : texture.unorm8.empty()                            ? VK_FORMAT_R32G32B32A32_SFLOAT
                                        : texture.unorm8Channels == 1                       ? VK_FORMAT_R8_UNORM
                                        : texture.unorm8Channels == 2                       ? VK_FORMAT_R8G8_UNORM
@@ -4939,7 +5968,7 @@ void main() {
                 continue;
             }
             if (((resident || residentArray) && !texture.renderedDepth && texture.renderedFormat != ColorFormat::RGBA8) ||
-                !texture.rgba32Bytes.empty() || !texture.r11g11b10Bytes.empty()) {
+                !texture.rgba32Bytes.empty() || !texture.rg32Bytes.empty() || !texture.halfBytes.empty() || !texture.r11g11b10Bytes.empty()) {
                 const auto channel = [&](unsigned c) {
                     constexpr VkComponentSwizzle channels[]{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,
                                                             VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE};
@@ -4948,8 +5977,14 @@ void main() {
                 };
                 uploaded.components = {channel(0), channel(1), channel(2), channel(3)};
                 const bool packed = textureFormat == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-                uploaded.snapshot = packed ? std::as_bytes(texture.r11g11b10Bytes) : std::as_bytes(texture.rgba32Bytes);
-                uploaded.sourcePitch = packed ? std::size_t(texture.r11g11b10Pitch) * 4 : std::size_t(texture.rgba32Pitch) * 16;
+                uploaded.snapshot = packed                       ? std::as_bytes(texture.r11g11b10Bytes)
+                                    : !texture.rg32Bytes.empty() ? std::as_bytes(texture.rg32Bytes)
+                                    : !texture.halfBytes.empty() ? std::as_bytes(texture.halfBytes)
+                                                                 : std::as_bytes(texture.rgba32Bytes);
+                uploaded.sourcePitch = packed                       ? std::size_t(texture.r11g11b10Pitch) * 4
+                                       : !texture.rg32Bytes.empty() ? std::size_t(texture.rg32Pitch) * 8
+                                       : !texture.halfBytes.empty() ? std::size_t(texture.halfPitch) * colorElementBytes(texture.halfFormat)
+                                                                    : std::size_t(texture.rgba32Pitch) * 16;
                 textures.push_back(std::move(uploaded));
                 continue;
             }
@@ -5003,7 +6038,24 @@ void main() {
         // Layout: registers [0, 1024), sampler borders and modes [1024, 1152), static uniform-block
         // references from 1152. Values past the references are never read, so they stay unset.
         const auto textureInputsEnd = directProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        std::array<float, Latte::kStageConstantFloats> constants, vertexConstants;
+        // A direct draw writes its constants into the queued draw that keeps them for recording.
+        std::shared_ptr<QueuedDraw> queued;
+        std::unique_ptr<StageConstants> bundleStage;
+        if (direct) {
+            if (!m_impl->direct) {
+                m_impl->direct = std::make_shared<DirectRenderer>(m_impl->context);
+                static const bool recordThread = [] {
+                    const auto *value = std::getenv("WEMU_NATIVE_RECORD_THREAD");
+                    return !value || value[0] != '0';
+                }();
+                if (recordThread)
+                    m_impl->direct->recorder = m_impl->recorder = std::make_shared<RecordQueue>();
+            }
+            queued = m_impl->direct->acquire();
+        } else
+            bundleStage = std::make_unique_for_overwrite<StageConstants>();
+        auto &stage = queued ? *queued->constants : *bundleStage;
+        auto &constants = stage.fragment, &vertexConstants = stage.vertex;
         const auto constantFloats = std::min<std::size_t>(constants.size(), std::max(draw.constants.size(), 1152 + draw.uniforms.size()));
         const auto vertexConstantFloats =
                 draw.vertexStage.shader ? std::min<std::size_t>(vertexConstants.size(),
@@ -5050,12 +6102,22 @@ void main() {
             draw.vertexStage.attributeStride = 0;
         }
         if (direct) {
-            if (!m_impl->direct)
-                m_impl->direct = std::make_shared<DirectRenderer>(m_impl->context);
             const auto started = directProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            auto result =
-                    m_impl->direct->render({draw, *vertex, *fragment, constants, vertexConstants, constantFloats, vertexConstantFloats, textures,
-                                            targetSource, targetSnapshot, depthSource, overwriteTarget, draw.supersedesTarget, targetClear});
+            queued->draw.emplace(draw); // the inputs as finally resolved above
+            queued->vertex = vertex;
+            queued->fragment = fragment;
+            queued->constantFloats = constantFloats;
+            queued->vertexConstantFloats = vertexConstantFloats;
+            queued->constantRegisters = draw.shader.constantRegisters;
+            queued->shaderHash = draw.shader.sourceHash;
+            queued->targetSource = targetSource;
+            queued->targetSnapshot = targetSnapshot;
+            queued->depthSource = depthSource;
+            queued->overwriteTarget = overwriteTarget;
+            queued->supersedes = draw.supersedesTarget;
+            queued->targetClear = targetClear;
+            keepInputs(*queued, draw, std::move(textures));
+            auto result = m_impl->direct->queue(std::move(queued));
             if (directProfile) {
                 const auto end = std::chrono::steady_clock::now();
                 const auto us = [](auto first, auto last) { return std::chrono::duration_cast<std::chrono::microseconds>(last - first).count(); };
@@ -5070,7 +6132,7 @@ void main() {
             return result;
         }
         if (m_impl->direct)
-            m_impl->direct->submit(); // keep queue order: bundle commands follow earlier direct draws
+            m_impl->direct->flushQueued(); // keep queue order: bundle commands follow earlier direct draws
         Impl::ResourceKey key;
         key.pipeline = {vertex->id, fragment->id, {}, draw.channelMask};
         key.pipeline.blend = blendKey(draw.blend);

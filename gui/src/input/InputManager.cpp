@@ -118,11 +118,29 @@ float InputManager::getAxis(const QString &axisName) const
 
 ControllerMapping::State InputManager::controllerState(const QMap<QString, QString> &bindings) const
 {
+    return controllerState(bindings, [](const QString &) { return true; });
+}
+
+QVector<PlayerSeats::Controller> InputManager::controllers() const
+{
+    QVector<PlayerSeats::Controller> controllers;
+    QHash<QString, int> models;
+    for (const auto *device: m_devices)
+        if (const auto *pad = dynamic_cast<const SDLGamepadInput *>(device)) {
+            const auto guid = pad->guid();
+            controllers.push_back({pad->name(), QStringLiteral("%1#%2").arg(guid).arg(models[guid]++), pad->displayName()});
+        }
+    return controllers;
+}
+
+ControllerMapping::State InputManager::controllerState(const QMap<QString, QString> &bindings,
+                                                       const std::function<bool(const QString &)> &include) const
+{
     ControllerMapping::State state;
 
     for (const auto *device: m_devices) {
         const auto *pad = dynamic_cast<const SDLGamepadInput *>(device);
-        if (!pad)
+        if (!pad || !include(pad->name()))
             continue;
         state.buttons |= ControllerMapping::vpadButtons(bindings, [pad](const QString &button) { return pad->isButtonPressed(button); });
         state.leftStick = ControllerMapping::stronger(state.leftStick, ControllerMapping::stick(pad->getAxisValue("LX"), pad->getAxisValue("LY")));

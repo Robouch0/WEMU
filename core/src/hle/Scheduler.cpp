@@ -405,8 +405,10 @@ namespace Core {
         }
         // Held by another thread: park on the mutex address. The SC re-executes on wake, so the
         // acquire is retried against whoever owns the mutex then.
-        if (blockOn(cpu, addr, /*retryInstruction=*/true))
+        if (blockOn(cpu, addr, /*retryInstruction=*/true)) {
+            ++m.waiters;
             return false;
+        }
         // Nobody else runnable means the owner can never release; stealing the lock is the only
         // way to keep the single host thread alive. Loud because it usually flags an HLE gap.
         Utils::Log::debug("[SCHED] mutex 0x{:08X}: stealing from non-runnable owner 0x{:08X}", addr, m.owner);
@@ -451,15 +453,19 @@ namespace Core {
         return false;
     }
 
-    void Scheduler::mutexUnlock(const std::uint32_t addr)
+    bool Scheduler::mutexUnlock(const std::uint32_t addr)
     {
         auto it = m_mutexes.find(addr);
         if (it == m_mutexes.end() || it->second.owner != m_current->osThreadPtr)
-            return; // unlocking a mutex we don't hold: ignore (init-less or double unlock)
-        if (--it->second.count == 0) {
-            m_mutexes.erase(it);
-            wakeAll(addr);
-        }
+            return false; // unlocking a mutex we don't hold: ignore (init-less or double unlock)
+        auto &mutex = it->second;
+        if (--mutex.count)
+            return false;
+        mutex.owner = 0;
+        if (!mutex.waiters)
+            return false;
+        mutex.waiters = 0;
+        return wakeAll(addr) != 0;
     }
 
     void Scheduler::mutexReset(const std::uint32_t addr)

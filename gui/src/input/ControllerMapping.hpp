@@ -44,7 +44,7 @@ namespace ControllerMapping {
     };
     // Controller buttons the Settings page does not rebind.
     inline constexpr std::pair<const char *, quint32> fixedButtons[] = {
-        {"START", 0x0008},
+        {"XBOX_GUIDE", 0x0008}, // Menu (START) opens the session menu instead
         {"BACK", 0x0004},
         {"RIGHTSTICK_BUTTON", 0x20000},
         {"LEFTSTICK_BUTTON", 0x40000},

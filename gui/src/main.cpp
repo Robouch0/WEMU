@@ -18,6 +18,7 @@
 #include "input/InputProfileManager.hpp"
 #include "input/KeyboardInput.hpp"
 #include "input/MenuKeyBridge.hpp"
+#include "input/PlayerSeats.hpp"
 #include "library/TitleScanner.hpp"
 #include "preview/GamePreviews.hpp"
 #include "remote/RemoteGamepadServer.hpp"
@@ -77,6 +78,13 @@ int main(int argc, char *argv[])
         library = TitleScanner::defaultLibraryPath(QCoreApplication::applicationDirPath(), QDir::currentPath());
     if (!library.isEmpty()) scanner.scanDirectory(library, !parser.isSet("library"));
     RemoteGamepadServer remoteGamepad(launcher, scanner);
+    PlayerSeats players;
+    const auto syncPlayers = [&input, &players] { players.syncControllers(input.controllers()); };
+    QObject::connect(&input, &InputManager::devicesChanged, &players, syncPlayers);
+    QObject::connect(&remoteGamepad, &RemoteGamepadServer::clientChanged, &players,
+                     [&] { players.setPhone(remoteGamepad.clientConnected(), remoteGamepad.clientName()); });
+    QObject::connect(&launcher, &EmulatorLauncher::stateChanged, &players, &PlayerSeats::setInGame);
+    syncPlayers();
     GamePreviews previews(scanner, launcher, preferences);
     MenuAudio menuAudio;
     QObject::connect(&launcher, &EmulatorLauncher::stateChanged, &menuAudio, &MenuAudio::setGameRunning);
@@ -91,14 +99,27 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("TitleScanner", &scanner);
     engine.rootContext()->setContextProperty("EmulatorLauncher", &launcher);
     engine.rootContext()->setContextProperty("RemoteGamepad", &remoteGamepad);
+    engine.rootContext()->setContextProperty("PlayerSeats", &players);
     engine.rootContext()->setContextProperty("MenuKeys", &menuKeys);
     engine.rootContext()->setContextProperty("AppLanguage", &language);
     engine.rootContext()->setContextProperty("AppPreferences", &preferences);
     engine.rootContext()->setContextProperty("GamePreviews", &previews);
     engine.rootContext()->setContextProperty("MenuAudio", &menuAudio);
-    QObject::connect(&input, &InputManager::inputUpdated, &launcher, [&input, &profiles, &launcher] {
-        const auto pad = input.controllerState(profiles.bindings());
+    // Player 1's controller joins the keyboard and the phone on the GamePad; players 2 to 5 are
+    // the game's Pro Controllers. Controllers without a seat only drive the menus.
+    QObject::connect(&input, &InputManager::inputUpdated, &launcher, [&input, &profiles, &launcher, &players] {
+        const auto bindings = profiles.bindings();
+        const auto pad = input.controllerState(bindings, [&](const QString &id) { return players.seatOf(id) == 1; });
         launcher.setControllerInput(pad.buttons, pad.leftStick, pad.rightStick);
+        EmulatorLauncher::PlayerControllers extra{};
+        for (std::size_t channel = 0; channel < extra.size(); ++channel) {
+            const auto id = players.controllerAt(int(channel) + 2);
+            if (id.isEmpty())
+                continue;
+            const auto state = input.controllerState(bindings, [&](const QString &device) { return device == id; });
+            extra[channel] = {true, state.buttons, state.leftStick, state.rightStick};
+        }
+        launcher.setPlayerControllers(extra);
     });
     QObject::connect(&language, &AppLanguage::codeChanged, &engine, &QQmlEngine::retranslate);
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,

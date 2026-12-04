@@ -787,6 +787,11 @@ namespace Core::Gfx {
                     out.depth = v[0];
                     out.depthValid = true;
                 }
+                // The fixed-function alpha test reads export 0's alpha whichever export is written.
+                if (pixelStage && type == 0 && arrayBase == 0) {
+                    const std::uint32_t base = (w0 >> 15) & 0x7F;
+                    out.exportAlpha = sel[3] < 4 ? (base < 128 ? regs.gpr[base][sel[3]] : 0.0f) : sel[3] == 5 ? 1.0f : 0.0f;
+                }
                 if (cfEop(w1))
                     break;
                 continue;

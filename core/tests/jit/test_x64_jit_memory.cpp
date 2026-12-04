@@ -37,6 +37,10 @@ class X64JitMemoryTest : public X64JitTest {
                     return kStack + rng() % (kWindowBytes - 8); // stack region
                 case 3:
                     return kCodeData + rng() % 0x100; // a page holding decoded code
+                case 5: { // a core's locked cache, its last bytes included (they cross its end)
+                    const auto base = Core::Memory::LOCKED_CACHE_BASES[rng() % Core::Memory::LOCKED_CACHE_BASES.size()];
+                    return base + (rng() & 1 ? rng() % (Core::Memory::LOCKED_CACHE_SIZE - 8) : Core::Memory::LOCKED_CACHE_SIZE - 1 - rng() % 4);
+                }
                 default:
                     return 0x1000 + rng() % 0x100; // unmapped
             }
@@ -88,8 +92,11 @@ TEST_F(X64JitMemoryTest, LoadsMatchInterpreter)
             cpu->m_memory.write<std::uint32_t>(kData + i, rng());
         for (unsigned i = 0; i < kWindowBytes; i += 4)
             cpu->m_memory.write<std::uint32_t>(kStack + i, rng());
+        for (const auto base: Core::Memory::LOCKED_CACHE_BASES)
+            for (unsigned i = 0; i < Core::Memory::LOCKED_CACHE_SIZE; i += 4)
+                cpu->m_memory.write<std::uint32_t>(base + i, rng());
         for (const auto &form: kLoads)
-            for (unsigned kind = 0; kind < 5; ++kind)
+            for (unsigned kind = 0; kind < 6; ++kind)
                 run(form, rng, kind);
     }
 }
@@ -99,7 +106,7 @@ TEST_F(X64JitMemoryTest, StoresMatchInterpreter)
     Random rng(21);
     for (int round = 0; round < 40; ++round)
         for (const auto &form: kStores)
-            for (unsigned kind = 0; kind < 5; ++kind)
+            for (unsigned kind = 0; kind < 6; ++kind)
                 run(form, rng, kind);
 }
 

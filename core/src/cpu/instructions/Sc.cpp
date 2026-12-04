@@ -5,14 +5,42 @@
 ** Add
 */
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <unordered_map>
+#include <vector>
 
 #include "cpu/interpreter/Interpreter.hpp"
 #include "cpu/interpreter/SyscallHandler.hpp"
 #include "cpu/types/EncodedInstruction.hpp"
 #include "utils/Diagnostics.hpp"
 #include "utils/FrameProfiler.hpp"
+
+namespace {
+    // WEMU_HLE_PROFILE=N: every N presents, log the HLE functions that took the most host time
+    // (inclusive, per present), to find costly imports without a sampling profiler.
+    std::uint64_t hleProfileEvery()
+    {
+        static const std::uint64_t every = [] {
+            const char *value = std::getenv("WEMU_HLE_PROFILE");
+            return value ? std::strtoull(value, nullptr, 10) : 0ull;
+        }();
+        return every;
+    }
+    struct HleCost {
+            std::uint64_t ns{}, calls{};
+    };
+    void reportHleCosts(std::unordered_map<const std::string *, HleCost> &costs, std::uint64_t presents)
+    {
+        std::vector<std::pair<const std::string *, HleCost>> sorted(costs.begin(), costs.end());
+        std::ranges::sort(sorted, [](const auto &a, const auto &b) { return a.second.ns > b.second.ns; });
+        for (std::size_t i = 0; i < std::min<std::size_t>(sorted.size(), 15); ++i)
+            Utils::Log::error("[HLE_PROFILE] {} us_per_present={:.1f} calls_per_present={:.1f}", *sorted[i].first,
+                              double(sorted[i].second.ns) / 1000.0 / double(presents), double(sorted[i].second.calls) / double(presents));
+        costs.clear();
+    }
+} // namespace
 
 namespace Core::Instruction {
 
@@ -22,7 +50,7 @@ namespace Core::Instruction {
         const Core::Symbol &sym = cpu.m_binary.symbols[instr.bd];
 
         cpu.m_hle_redirected = false;
-        if (const auto handler = cpu.syscallFor(sym.name)) {
+        if (const auto handler = cpu.syscallForSymbol(instr.bd, sym.name)) {
             // Deliberately not Log::info: the trace flag must work regardless of compile-time log level.
             static const std::uint32_t traceOnlyLr = []() -> std::uint32_t {
                 const char *env = std::getenv("WEMU_TRACE_HLE_LR");
@@ -50,6 +78,16 @@ namespace Core::Instruction {
                                          "count={} tick={}",
                                          sym.name, a3, a4, a5, a6, a7, a8, cpu.m_gpr[3], lr, traceCount, cpu.m_scheduler.now())
                           << std::endl;
+            } else if (const auto every = hleProfileEvery()) {
+                static std::unordered_map<const std::string *, HleCost> costs;
+                static std::uint64_t presents{};
+                const auto start = std::chrono::steady_clock::now();
+                handler(cpu);
+                auto &cost = costs[&sym.name];
+                cost.ns += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+                ++cost.calls;
+                if (sym.name == "GX2SwapScanBuffers" && ++presents % every == 0)
+                    reportHleCosts(costs, every);
             } else {
                 handler(cpu);
             }

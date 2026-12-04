@@ -1,6 +1,7 @@
 #include "Gx2.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <condition_variable>
@@ -131,6 +132,10 @@ namespace {
             std::unique_ptr<ReplayWorker> worker;
             std::unique_ptr<Core::Gfx::Gx2BufferSnapshots> bufferSnapshots;
             Core::Gfx::Gx2CommandStream frame;
+            // The latest finished images, taken out of the replayer so the next frame can replay
+            // while these are presented; `replayed` marks newer ones still in the replayer.
+            std::vector<std::uint8_t> tvImage, drcImage;
+            bool replayed{};
     };
     HostReplayState &hostReplayState()
     {
@@ -273,11 +278,82 @@ namespace {
             std::uint32_t buffer{0};
             std::uint32_t capacity{0};
             std::vector<Core::Gfx::Gx2Command> commands;
+            // Lists called while recording are referenced: their runs interleave with ours.
+            std::vector<Core::Gfx::Gx2CommandRun> runs;
+            std::vector<std::shared_ptr<const Core::Gfx::Gx2CommandList>> calls;
+            std::size_t runStart{}; // our commands not in `runs` yet start here
+            void closeRun()
+            {
+                if (commands.size() > runStart)
+                    runs.push_back({nullptr, runStart, commands.size()});
+                runStart = commands.size();
+            }
     };
     std::unordered_map<std::uint32_t, std::vector<OpenDisplayList>> g_openLists; // by OSThread
-    std::vector<OpenDisplayList> &openLists(const Core::Interpreter &cpu) { return g_openLists[cpu.m_scheduler.currentHandle()]; }
-    using CapturedList = std::vector<Core::Gfx::Gx2Command>;
-    std::unordered_map<std::uint32_t, std::shared_ptr<const CapturedList>> g_displayLists;
+    // Every captured call asks for its thread's lists; the thread rarely changes between calls.
+    // Map nodes keep their address, so the last lookup stays valid until the map is cleared.
+    std::uint32_t g_openListsThread{};
+    std::vector<OpenDisplayList> *g_openListsCached{};
+    std::vector<OpenDisplayList> &openLists(const Core::Interpreter &cpu)
+    {
+        const auto thread = cpu.m_scheduler.currentHandle();
+        if (!g_openListsCached || g_openListsThread != thread) {
+            g_openListsCached = &g_openLists[thread];
+            g_openListsThread = thread;
+        }
+        return *g_openListsCached;
+    }
+    using CapturedList = Core::Gfx::Gx2CommandList;
+    // Recorded lists by guest buffer address. Titles keep thousands of buffers (MK8: ~22k) and
+    // call a few hundred of them thousands of times per frame, so a direct-mapped cache of
+    // lookups, absent buffers included, sits in front of the map. Every insert and erase goes
+    // through it to keep the cache exact; map nodes keep their address across rehashes.
+    class DisplayListTable {
+        public:
+            using List = std::shared_ptr<const CapturedList>;
+            const List *find(std::uint32_t address)
+            {
+                auto &slot = m_slots[index(address)];
+                if (!slot.valid || slot.address != address) {
+                    const auto found = m_lists.find(address);
+                    slot = {address, true, found == m_lists.end() ? nullptr : &found->second};
+                }
+                return slot.list;
+            }
+            void set(std::uint32_t address, List list)
+            {
+                auto &stored = m_lists[address];
+                stored = std::move(list);
+                m_slots[index(address)] = {address, true, &stored};
+            }
+            void erase(std::uint32_t address)
+            {
+                // Most erases (memory copied over a buffer) find nothing: answer them from the cache.
+                if (!find(address))
+                    return;
+                m_lists.erase(address);
+                m_slots[index(address)] = {address, true, nullptr};
+            }
+            void clear()
+            {
+                m_lists.clear();
+                m_slots.fill({});
+            }
+            std::size_t size() const noexcept { return m_lists.size(); }
+
+        private:
+            struct Slot {
+                    std::uint32_t address{};
+                    bool valid{};
+                    const List *list{};
+            };
+            // Buffers are often page aligned: mix every address bit into the slot.
+            static std::size_t index(std::uint32_t address) noexcept { return (address * 0x9E3779B1u) >> (32 - kSlotBits); }
+            static constexpr unsigned kSlotBits = 12;
+            std::unordered_map<std::uint32_t, List> m_lists;
+            std::array<Slot, std::size_t{1} << kSlotBits> m_slots{};
+    };
+    DisplayListTable g_displayLists;
     // Decoded layouts per program address, with the microcode they were decoded from: a title can
     // free a shader archive and load different microcode at the same address.
     struct FetchLayout {
@@ -414,16 +490,16 @@ namespace {
                      (unsigned long long) g_dlStats.directDraws);
     }
 
-    void pushCmd(const Core::Interpreter &cpu, const Core::Gfx::Gx2Command &c)
+    void pushCmd(const Core::Interpreter &cpu, Core::Gfx::Gx2Command c)
     {
         if (auto &lists = openLists(cpu); !lists.empty()) {
             if (isDrawCmd(c.type))
                 g_dlStats.recDraws++;
-            lists.back().commands.push_back(c);
+            lists.back().commands.push_back(std::move(c));
         } else {
             if (isDrawCmd(c.type))
                 g_dlStats.directDraws++;
-            Core::Gfx::gx2Stream().push(c);
+            Core::Gfx::gx2Stream().push(std::move(c));
         }
     }
 
@@ -436,7 +512,7 @@ namespace {
         c.type = type;
         for (std::size_t i = 0; i < 8; i++) {
             c.gpr[i] = cpu.m_gpr[3 + i];
-            c.fpr[i] = cpu.m_fpr[1 + i];
+            c.fpr[i] = float(cpu.m_fpr[1 + i]); // single-precision arguments: exact
         }
         c.callerLr = cpu.m_lr + Core::Memory::MemoryMap::ApplicationCode;
         if (type == Core::Gfx::Gx2Cmd::SetFetchShader && c.gpr[0]) {
@@ -493,7 +569,43 @@ namespace {
             else
                 words = 0x80 / 4; // color/depth viewMip, viewFirstSlice and viewNumSlices
         }
-        if (ptr && words) {
+        // Titles rebind the same small structs every frame (textures, samplers, targets): a capture
+        // equal to the last one from the same call and address shares its words instead of
+        // allocating. Payloads are copy-on-write, so sharing them is safe. A direct-mapped table:
+        // a colliding call and address only costs one allocation.
+        constexpr std::uint32_t kSharedPayloadWords = 64;
+        struct SharedPayload {
+                std::uint64_t key{~std::uint64_t{0}};
+                Core::Gfx::Gx2Payload payload;
+        };
+        static std::array<SharedPayload, 4096> lastPayloads;
+        const bool shareable = words && words <= kSharedPayloadWords && type != Core::Gfx::Gx2Cmd::ClearBuffersEx;
+        const auto *shareSource = ptr && shareable ? std::as_const(cpu.m_memory).hostPtr(ptr, std::size_t(words) * 4) : nullptr;
+        if (shareSource) {
+            const auto key = (std::uint64_t(type) << 32) | ptr;
+            auto &entry = lastPayloads[((key ^ (key >> 29)) * 0x9E3779B97F4A7C15ull) >> 52];
+            if (entry.key != key) {
+                entry.key = key;
+                entry.payload.clear();
+            }
+            auto &last = entry.payload;
+            const auto &lastWords = last.words(); // const access: never detaches shared words
+            bool same = lastWords.size() == words;
+            for (std::uint32_t i = 0; same && i < words; i++) {
+                std::uint32_t word;
+                std::memcpy(&word, shareSource + std::size_t(i) * 4, 4);
+                same = lastWords[i] == std::byteswap(word);
+            }
+            if (!same) {
+                auto &payload = last.overwrite(words);
+                for (std::uint32_t i = 0; i < words; i++) {
+                    std::uint32_t word;
+                    std::memcpy(&word, shareSource + std::size_t(i) * 4, 4);
+                    payload[i] = std::byteswap(word);
+                }
+            }
+            c.payload = last;
+        } else if (ptr && words) {
             if (const auto *source = std::as_const(cpu.m_memory).hostPtr(ptr, std::size_t(words) * 4)) {
                 auto &payload = c.payload.overwrite(words);
                 for (std::uint32_t i = 0; i < words; i++) {
@@ -549,7 +661,7 @@ namespace {
                 }
             }
         }
-        pushCmd(cpu, c); // into the open display list when recording, else straight into the frame
+        pushCmd(cpu, std::move(c)); // into the open display list when recording, else straight into the frame
     }
 
     // One distinct function-pointer per command type (templates instantiate separate symbols).
@@ -584,12 +696,8 @@ namespace {
             const char *e = std::getenv("WEMU_ASYNC_REPLAY");
             return !e || e[0] != '0';
         }();
-        if (asyncReplay) {
-            if (!frameHost.worker)
-                frameHost.worker = std::make_unique<ReplayWorker>();
-            Core::Profile::Scope waiting(Core::Profile::Stage::GpuWait);
-            frameHost.worker->wait();
-        }
+        // The snapshots below only read guest memory and write this frame's stream, so they are
+        // taken while the replay thread is still busy with the previous frame.
         static const bool snapshotBuffers = [] {
             const auto *setting = std::getenv("WEMU_FRAME_BUFFER_SNAPSHOTS");
             return !setting || setting[0] != '0';
@@ -600,66 +708,66 @@ namespace {
             frameHost.bufferSnapshots->capture(Core::Gfx::gx2Stream(), cpu.m_memory);
         }
         // Uniform BLOCKS are bound before the game fills them (the GPU reads at submission), so
-        // their call-time payload snapshot is premature — refresh from memory now, at frame end.
-        static const bool regProbe = std::getenv("WEMU_GX2_REG_PROBE") != nullptr;
-        // Every refresh reads memory at this same point, so commands binding the same block
-        // (address and size) share one snapshot: draws rebind a few blocks hundreds of times.
-        static std::unordered_map<std::uint64_t, Core::Gfx::Gx2Payload> refreshed;
-        for (auto &c: Core::Gfx::gx2Stream().mutableCommands()) {
-            // Probe (WEMU_GX2_REG_PROBE): if a reg upload's source memory holds different data at
-            // frame end than it did at call time, the title fills the buffer after binding (would
-            // need frame-end snapshots for regs too). Logs first few diffs.
-            if ((c.type == Core::Gfx::Gx2Cmd::SetVertexUniformReg || c.type == Core::Gfx::Gx2Cmd::SetPixelUniformReg) && !c.payload.empty()) {
-                if (!regProbe)
-                    continue;
-                static int regDiffs = 0;
-                if (regDiffs < 8) {
-                    try {
-                        for (std::uint32_t i = 0; i < c.payload.size(); i++) {
-                            const auto now = cpu.m_memory.read<std::uint32_t>(c.gpr[2] + i * 4);
-                            if (now != c.payload[i]) {
-                                regDiffs++;
-                                Utils::Log::error("[GX2PROBE] reg upload off={} ptr=0x{:08X} changed after call: word{} {:08X}->{:08X}", c.gpr[0],
-                                                  c.gpr[2], i, c.payload[i], now);
-                                break;
-                            }
-                        }
-                    } catch (const Core::MemoryException &e) {
-                        Utils::Log::debug("[GX2PROBE] Cannot inspect guest memory: {}", e.what());
-                    }
-                }
-                continue;
-            }
-            if (c.type != Core::Gfx::Gx2Cmd::SetVertexUniformBlock && c.type != Core::Gfx::Gx2Cmd::SetPixelUniformBlock)
-                continue;
+        // their call-time payload snapshot is premature — snapshot each bound range from memory
+        // now, at frame end, once: draws rebind a few blocks hundreds of times. Replay reads the
+        // blocks from these snapshots (Gx2CommandStream::uniformBlock).
+        auto &frameStream = Core::Gfx::gx2Stream();
+        auto &uniforms = frameStream.uniformSnapshots();
+        uniforms.clear();
+        frameStream.forEachUniformBlock([&](const Core::Gfx::Gx2Command &c) {
             const std::uint32_t words = std::min<std::uint32_t>(c.gpr[1] / 4, 0x1000);
             if (!c.gpr[2] || !words)
-                continue;
+                return;
+            const auto [slot, inserted] = uniforms.try_emplace(Core::Gfx::uniformBlockKey(c));
+            if (!inserted)
+                return;
             if (const auto *source = std::as_const(cpu.m_memory).hostPtr(c.gpr[2], std::size_t(words) * 4)) {
-                const auto key = (std::uint64_t(c.gpr[2]) << 32) | words;
-                if (const auto found = refreshed.find(key); found != refreshed.end()) {
-                    c.payload = found->second;
-                    continue;
-                }
-                // Blocks spliced from display lists share their recorded words: detach once.
-                auto &payload = c.payload.overwrite(words);
+                auto &payload = slot->second.overwrite(words);
                 for (std::uint32_t i = 0; i < words; i++) {
                     std::uint32_t word;
                     std::memcpy(&word, source + std::size_t(i) * 4, 4);
                     payload[i] = std::byteswap(word);
                 }
-                refreshed.emplace(key, c.payload);
-                continue;
+                return;
             }
-            c.payload.clear();
             try {
                 for (std::uint32_t i = 0; i < words; i++)
-                    c.payload.push_back(cpu.m_memory.read<std::uint32_t>(c.gpr[2] + i * 4));
+                    slot->second.push_back(cpu.m_memory.read<std::uint32_t>(c.gpr[2] + i * 4));
             } catch (const Core::MemoryException &) {
-                c.payload.clear();
+                slot->second.clear();
             }
+        });
+        // Probe (WEMU_GX2_REG_PROBE): if a reg upload's source memory holds different data at
+        // frame end than it did at call time, the title fills the buffer after binding (would
+        // need frame-end snapshots for regs too). Logs first few diffs.
+        static const bool regProbe = std::getenv("WEMU_GX2_REG_PROBE") != nullptr;
+        if (regProbe)
+            for (const auto &c: frameStream.sequence()) {
+                if ((c.type != Core::Gfx::Gx2Cmd::SetVertexUniformReg && c.type != Core::Gfx::Gx2Cmd::SetPixelUniformReg) || c.payload.empty())
+                    continue;
+                static int regDiffs = 0;
+                if (regDiffs >= 8)
+                    break;
+                try {
+                    for (std::uint32_t i = 0; i < c.payload.size(); i++) {
+                        const auto now = cpu.m_memory.read<std::uint32_t>(c.gpr[2] + i * 4);
+                        if (now != c.payload[i]) {
+                            regDiffs++;
+                            Utils::Log::error("[GX2PROBE] reg upload off={} ptr=0x{:08X} changed after call: word{} {:08X}->{:08X}", c.gpr[0],
+                                              c.gpr[2], i, c.payload[i], now);
+                            break;
+                        }
+                    }
+                } catch (const Core::MemoryException &e) {
+                    Utils::Log::debug("[GX2PROBE] Cannot inspect guest memory: {}", e.what());
+                }
+            }
+        if (asyncReplay) {
+            if (!frameHost.worker)
+                frameHost.worker = std::make_unique<ReplayWorker>();
+            Core::Profile::Scope waiting(Core::Profile::Stage::GpuWait);
+            frameHost.worker->wait();
         }
-        refreshed.clear(); // The stream owns this frame's snapshots now.
         auto &host = hostReplayState();
         if (!host.replayer)
             host.replayer = std::make_unique<Core::Gfx::Gx2Replayer>();
@@ -737,7 +845,10 @@ namespace {
                                                         "SetStreamOutEnable",
                                                         "SetStreamOutBuffer",
                                                         "SetStreamOutContext",
-                                                        "SaveStreamOutContext"};
+                                                        "SaveStreamOutContext",
+                                                        "SetAlphaTest",
+                                                        "SetAlphaToMask",
+                                                        "SetScanBuffer"};
             std::size_t idx = 0;
             for (const auto &c: Core::Gfx::gx2Stream().commands()) {
                 const auto ti = static_cast<std::size_t>(c.type);
@@ -783,27 +894,34 @@ namespace {
         }();
         static std::uint64_t s_lastHash = 0;
         static bool s_haveFrame = false;
-        // The hash only serves frame skipping; it walks every command and payload word.
-        const std::uint64_t hash = noSkip ? 0 : Core::Gfx::gx2Stream().contentHash();
+        // The hash only serves frame skipping; it walks every command and payload word. With
+        // asynchronous replay the last replayed frame is still in host.frame (the replay thread
+        // is idle here), so it is compared directly instead: a changed frame stops at its first
+        // difference rather than costing a full walk of the stream every present.
+        const std::uint64_t hash = noSkip || asyncReplay ? 0 : Core::Gfx::gx2Stream().contentHash();
+        const bool sameFrame = !noSkip && s_haveFrame && (asyncReplay ? Core::Gfx::gx2Stream().sameContent(host.frame) : hash == s_lastHash);
         // WEMU_ASYNC_REPLAY=0 replays inside this call. Otherwise the previous frame, replayed
         // while the guest built this one, is finished and presented here, and this frame goes
         // to the replay thread: presentation trails the guest by one frame. Replay only reads
         // guest memory (uniform blocks were snapshotted above), like the GPU it stands for.
-        const auto present = [&] {
+        const auto present = [&](const std::vector<std::uint8_t> &tv, const std::vector<std::uint8_t> &drc) {
             const bool drcShown = cpu.m_renderer && cpu.m_renderer->drc_wanted();
-            if (drcShown && !replayer.drcFramebuffer().empty())
-                cpu.m_renderer->flip_drc(replayer.drcFramebuffer().data(), Core::Gfx::Gx2Replayer::kDrcWidth, Core::Gfx::Gx2Replayer::kDrcHeight);
+            if (drcShown && !drc.empty())
+                cpu.m_renderer->flip_drc(drc.data(), Core::Gfx::Gx2Replayer::kDrcWidth, Core::Gfx::Gx2Replayer::kDrcHeight);
             if (cpu.m_renderer)
-                cpu.m_renderer->flip_tv(replayer.framebuffer().data(), Core::Gfx::Gx2Replayer::kWidth, Core::Gfx::Gx2Replayer::kHeight,
-                                        cpu.m_scheduler.swapInterval());
+                cpu.m_renderer->flip_tv(tv.data(), Core::Gfx::Gx2Replayer::kWidth, Core::Gfx::Gx2Replayer::kHeight, cpu.m_scheduler.swapInterval());
         };
-        if (asyncReplay && s_haveFrame)
-            present();
+        // The previous frame is presented after this one is handed to the replay thread, which
+        // then renders while the presentation sends it.
+        if (asyncReplay && std::exchange(host.replayed, false))
+            replayer.exchangeFramebuffers(host.tvImage, host.drcImage);
+        const bool presentPrevious = asyncReplay && s_haveFrame;
         // A remote GamePad attached during a static stretch needs one rebuild to get its first image.
         const bool drcWanted = cpu.m_renderer && cpu.m_renderer->drc_wanted();
         replayer.setDrcCapture(drcWanted);
-        if (noSkip || !s_haveFrame || hash != s_lastHash || (drcWanted && replayer.drcFramebuffer().empty())) {
+        if (!sameFrame || (drcWanted && (asyncReplay ? host.drcImage : replayer.drcFramebuffer()).empty())) {
             if (asyncReplay) {
+                host.replayed = true;
                 std::swap(host.frame, Core::Gfx::gx2Stream());
                 host.worker->submit([&replayer, &frame = host.frame, memory = &cpu.m_memory, presents = g_swapCount] {
                     Core::Profile::timeline().reset();
@@ -816,8 +934,10 @@ namespace {
             s_lastHash = hash;
             s_haveFrame = true;
         }
+        if (presentPrevious)
+            present(host.tvImage, host.drcImage);
         if (!asyncReplay)
-            present();
+            present(replayer.framebuffer(), replayer.drcFramebuffer());
         Core::Gfx::gx2Stream().clear();
         g_swapCount++;
         g_flipCount = g_swapCount;
@@ -877,65 +997,148 @@ namespace {
         cpu.m_gpr[3] = (resources >> (Stack ? 8 : 0)) & 0xFF;
     }
 
+    // One mip level of a GX2Surface, in elements (4x4 blocks for BC formats). Level 0 uses the
+    // surface fields; smaller levels follow the layout GX2CalcSurfaceSizeAndAlignment computed,
+    // which the replayer reads them back with. `offset` is relative to the image (level 0) or
+    // mip chain pointer, and `sliceSize` the bytes of one array slice or cube face.
+    struct SurfaceLevel {
+            std::uint32_t offset, sliceSize, slices, width, height, pitch, tileMode;
+    };
+
+    std::optional<SurfaceLevel> surfaceLevel(Core::Interpreter &cpu, std::uint32_t surface, std::uint32_t level)
+    {
+        const auto read = [&](std::uint32_t offset) { return cpu.m_memory.read<std::uint32_t>(surface + offset); };
+        const std::uint32_t dim = read(0), width = read(SURF_WIDTH), height = read(SURF_HEIGHT), format = read(SURF_FORMAT);
+        const std::uint32_t depth = std::max(1u, read(SURF_DEPTH));
+        if (read(0x18) || (dim != 1 && dim != 3 && dim != 5) || level >= std::max(1u, read(0x10)) || level > 13 || !width || !height ||
+            width > 8192 || height > 8192)
+            return {};
+        SurfaceLevel result{0, read(SURF_IMAGE_SIZE), dim == 1 ? 1 : depth, 0, 0, read(SURF_PITCH), read(0x30)};
+        if (level) {
+            const auto layout = Core::Gfx::latteSurfaceLayout(width, height, depth, format, dim, result.tileMode, level);
+            const std::uint64_t offset = level == 1 ? 0 : read(0x40 + (level - 1) * 4);
+            if (!layout || offset + layout->imageSize > read(SURF_MIPMAP_SIZE))
+                return {};
+            result.offset = std::uint32_t(offset);
+            result.sliceSize = layout->imageSize;
+            result.pitch = layout->pitch;
+            result.tileMode = layout->tileMode;
+            result.slices = dim == 1 ? 1 : layout->depth; // Cube mips can pad storage to more than six slices.
+        }
+        if (result.sliceSize % result.slices)
+            return {};
+        result.sliceSize /= result.slices;
+        result.width = std::max(1u, width >> level);
+        result.height = std::max(1u, height >> level);
+        if (isBlockCompressed(format)) {
+            result.width = (result.width + 3) / 4;
+            result.height = (result.height + 3) / 4;
+        }
+        return result;
+    }
+
+    // GX2GetSurfaceMipPitch(surface, level): pitch in elements.
+    void gx2_GetSurfaceMipPitch(Core::Interpreter &cpu)
+    {
+        const auto level = surfaceLevel(cpu, cpu.m_gpr[3], cpu.m_gpr[4]);
+        cpu.m_gpr[3] = level ? level->pitch : 0;
+    }
+
+    // GX2GetSurfaceMipSliceSize(surface, level): bytes of one slice of the level.
+    void gx2_GetSurfaceMipSliceSize(Core::Interpreter &cpu)
+    {
+        const auto level = surfaceLevel(cpu, cpu.m_gpr[3], cpu.m_gpr[4]);
+        cpu.m_gpr[3] = level ? level->sliceSize : 0;
+    }
+
+    // The pipe and bank swizzle live in bits 8-15 of GX2Surface::swizzle; bits 16-23 hold the
+    // first level that is no longer macro tiled, where the swizzle stops applying.
+    void gx2_SetSurfaceSwizzle(Core::Interpreter &cpu)
+    {
+        const auto address = cpu.m_gpr[3] + 0x34;
+        cpu.m_memory.write<std::uint32_t>(address, (cpu.m_memory.read<std::uint32_t>(address) & 0xFFFF00FFu) | ((cpu.m_gpr[4] & 0xFF) << 8));
+    }
+
+    void gx2_GetSurfaceSwizzle(Core::Interpreter &cpu) { cpu.m_gpr[3] = (cpu.m_memory.read<std::uint32_t>(cpu.m_gpr[3] + 0x34) >> 8) & 0xFF; }
+
+    void gx2_GetSurfaceSwizzleOffset(Core::Interpreter &cpu)
+    {
+        const std::uint32_t surface = cpu.m_gpr[3], level = cpu.m_gpr[4];
+        const auto tileMode = cpu.m_memory.read<std::uint32_t>(surface + 0x30), swizzle = cpu.m_memory.read<std::uint32_t>(surface + 0x34);
+        const bool macro = tileMode >= 4 && tileMode != 16;
+        cpu.m_gpr[3] = macro && level < ((swizzle >> 16) & 0xFF) ? swizzle & 0xFF00 : 0;
+    }
+
+    // One mip level and slice of a surface in guest memory, ready to address element by element.
+    struct SurfacePlane {
+            std::uint32_t address, size, width, height, pitch, tileMode, swizzle;
+    };
+
+    std::optional<SurfacePlane> surfacePlane(Core::Interpreter &cpu, std::uint32_t surface, std::uint32_t level, std::uint32_t slice)
+    {
+        const auto layout = surfaceLevel(cpu, surface, level);
+        if (!layout || (layout->tileMode > 2 && layout->tileMode != 4 && layout->tileMode != 16) || slice >= layout->slices)
+            return {};
+        const std::uint64_t base = cpu.m_memory.read<std::uint32_t>(surface + (level ? 0x2C : 0x24));
+        const std::uint64_t address = base + layout->offset + std::uint64_t(layout->sliceSize) * slice;
+        SurfacePlane plane{std::uint32_t(address),
+                           layout->sliceSize,
+                           layout->width,
+                           layout->height,
+                           layout->pitch,
+                           layout->tileMode,
+                           cpu.m_memory.read<std::uint32_t>(surface + 0x34)};
+        if (!base || !plane.size || plane.pitch < plane.width || address + plane.size > 0x100000000ull || !cpu.m_memory.hostPtr(plane.address) ||
+            !cpu.m_memory.hostPtr(plane.address + plane.size - 1))
+            return {};
+        return plane;
+    }
+
+    // GX2CopySurface(src, srcLevel, srcSlice, dst, dstLevel, dstSlice): titles upload textures
+    // through it level by level and face by face, often block compressed.
     void gx2_CopySurface(Core::Interpreter &cpu)
     {
         const auto read = [&](std::uint32_t surface, std::uint32_t offset) { return cpu.m_memory.read<std::uint32_t>(surface + offset); };
         const std::uint32_t src = cpu.m_gpr[3], dst = cpu.m_gpr[6];
         const std::uint32_t srcFormat = read(src, SURF_FORMAT), dstFormat = read(dst, SURF_FORMAT);
-        const std::uint32_t srcTile = read(src, 0x30), dstTile = read(dst, 0x30);
-        const std::uint32_t width = std::min(read(src, SURF_WIDTH), read(dst, SURF_WIDTH));
-        const std::uint32_t height = std::min(read(src, SURF_HEIGHT), read(dst, SURF_HEIGHT));
-        const auto supportedTile = [](std::uint32_t tile) { return tile <= 2 || tile == 4 || tile == 16; };
         static const bool trace = std::getenv("WEMU_GX2_COPY_TRACE") != nullptr;
         if (trace)
-            Utils::Log::error("[GX2COPY] {}x{} f{:X}/f{:X} t{}/t{} pitch={}/{} image={:08X}/{:08X} level={}/{} slice={}/{}", width, height, srcFormat,
-                              dstFormat, srcTile, dstTile, read(src, SURF_PITCH), read(dst, SURF_PITCH), read(src, 0x24), read(dst, 0x24),
-                              cpu.m_gpr[4], cpu.m_gpr[7], cpu.m_gpr[5], cpu.m_gpr[8]);
-        // Initial transfer coverage: matching uncompressed base-level 2D images.
-        // Keep unsupported subresource/AA transfers visible instead of reading the wrong layout.
-        if (!width || !height || width > 8192 || height > 8192 || srcFormat != dstFormat || isBlockCompressed(srcFormat) || !supportedTile(srcTile) ||
-            !supportedTile(dstTile) || cpu.m_gpr[4] || cpu.m_gpr[5] || cpu.m_gpr[7] || cpu.m_gpr[8] || read(src, 0x18) || read(dst, 0x18)) {
+            Utils::Log::error("[GX2COPY] {}x{} f{:X}/f{:X} t{}/t{} pitch={}/{} image={:08X}/{:08X} level={}/{} slice={}/{}", read(src, SURF_WIDTH),
+                              read(src, SURF_HEIGHT), srcFormat, dstFormat, read(src, 0x30), read(dst, 0x30), read(src, SURF_PITCH),
+                              read(dst, SURF_PITCH), read(src, 0x24), read(dst, 0x24), cpu.m_gpr[4], cpu.m_gpr[7], cpu.m_gpr[5], cpu.m_gpr[8]);
+        cpu.m_gpr[3] = 0;
+        // Copies move raw elements, so both sides only need the same element size and encoding.
+        const std::uint32_t bytes = bytesPerElement(srcFormat);
+        const auto from = surfacePlane(cpu, src, cpu.m_gpr[4], cpu.m_gpr[5]), to = surfacePlane(cpu, dst, cpu.m_gpr[7], cpu.m_gpr[8]);
+        if (!from || !to || !bytes || bytes != bytesPerElement(dstFormat) || isBlockCompressed(srcFormat) != isBlockCompressed(dstFormat)) {
             static unsigned warnings = 0;
             if (warnings++ < 8)
-                Utils::Log::error("[GX2COPY] unsupported transfer {}x{} f{:X}/f{:X} t{}/t{}", width, height, srcFormat, dstFormat, srcTile, dstTile);
-            cpu.m_gpr[3] = 0;
+                Utils::Log::error("[GX2COPY] unsupported transfer {}x{} f{:X}/f{:X} t{}/t{} level={}/{} slice={}/{}", read(src, SURF_WIDTH),
+                                  read(src, SURF_HEIGHT), srcFormat, dstFormat, read(src, 0x30), read(dst, 0x30), cpu.m_gpr[4], cpu.m_gpr[7],
+                                  cpu.m_gpr[5], cpu.m_gpr[8]);
             return;
         }
-        const std::uint32_t bytes = bytesPerElement(srcFormat);
-        const std::uint32_t srcPitch = read(src, SURF_PITCH), dstPitch = read(dst, SURF_PITCH);
-        const std::uint32_t srcSwizzle = read(src, 0x34), dstSwizzle = read(dst, 0x34);
-        const std::uint32_t srcImage = read(src, 0x24), dstImage = read(dst, 0x24);
-        const std::uint32_t srcSize = read(src, SURF_IMAGE_SIZE), dstSize = read(dst, SURF_IMAGE_SIZE);
-        const auto offset = [&](std::uint32_t x, std::uint32_t y, bool source) {
-            return Core::Gfx::tiledElementOffset(x, y, source ? srcPitch : dstPitch, bytes * 8, source ? srcTile : dstTile,
-                                                 source ? srcSwizzle : dstSwizzle);
+        const std::uint32_t width = std::min(from->width, to->width), height = std::min(from->height, to->height);
+        const auto offset = [&](const SurfacePlane &plane, std::uint32_t x, std::uint32_t y) {
+            return Core::Gfx::tiledElementOffset(x, y, plane.pitch, bytes * 8, plane.tileMode, plane.swizzle);
         };
-        auto *source = cpu.m_memory.hostPtr(srcImage);
-        auto *dest = cpu.m_memory.hostPtr(dstImage);
-        if (!source || !dest || !srcSize || !dstSize || srcPitch < width || dstPitch < width || std::uint64_t(srcImage) + srcSize > 0x100000000ull ||
-            std::uint64_t(dstImage) + dstSize > 0x100000000ull || !cpu.m_memory.hostPtr(srcImage + srcSize - 1) ||
-            !cpu.m_memory.hostPtr(dstImage + dstSize - 1)) {
-            Utils::Log::error("[GX2COPY] invalid image range");
-            cpu.m_gpr[3] = 0;
-            return;
-        }
-        // Validate the complete transfer before writing; stage pixels so overlapping images work.
-        std::vector<std::uint8_t> pixels(std::size_t(width) * height * bytes);
+        const auto *source = cpu.m_memory.hostPtr(from->address);
+        auto *dest = cpu.m_memory.hostPtr(to->address);
+        // Validate the complete transfer before writing; stage elements so overlapping images work.
+        std::vector<std::uint8_t> elements(std::size_t(width) * height * bytes);
         for (std::uint32_t y = 0; y < height; y++) {
             for (std::uint32_t x = 0; x < width; x++) {
-                const std::uint32_t from = offset(x, y, true), to = offset(x, y, false);
-                if (std::uint64_t(from) + bytes > srcSize || std::uint64_t(to) + bytes > dstSize) {
+                const std::uint32_t in = offset(*from, x, y), out = offset(*to, x, y);
+                if (std::uint64_t(in) + bytes > from->size || std::uint64_t(out) + bytes > to->size) {
                     Utils::Log::error("[GX2COPY] layout exceeds image allocation at {},{}", x, y);
-                    cpu.m_gpr[3] = 0;
                     return;
                 }
-                std::memcpy(pixels.data() + (std::size_t(y) * width + x) * bytes, source + from, bytes);
+                std::memcpy(elements.data() + (std::size_t(y) * width + x) * bytes, source + in, bytes);
             }
         }
         for (std::uint32_t y = 0; y < height; y++)
             for (std::uint32_t x = 0; x < width; x++)
-                std::memcpy(dest + offset(x, y, false), pixels.data() + (std::size_t(y) * width + x) * bytes, bytes);
-        cpu.m_gpr[3] = 0;
+                std::memcpy(dest + offset(*to, x, y), elements.data() + (std::size_t(y) * width + x) * bytes, bytes);
     }
 
     void gx2_CalcTVSize(Core::Interpreter &cpu)
@@ -1141,15 +1344,17 @@ namespace {
         // Recorded lists are guest-owned GPU state, not disposable cache entries.
         // Keep live lists callable when more buffers are recorded; recording into
         // the same address replaces its previous contents. Session reset clears them.
-        const auto list = std::make_shared<const CapturedList>(std::move(open.commands));
-        g_displayLists[buf] = list;
+        if (!open.calls.empty())
+            open.closeRun();
+        const auto list = std::make_shared<const CapturedList>(std::move(open.commands), std::move(open.runs), std::move(open.calls));
+        g_displayLists.set(buf, list);
         g_dlStats.ends++;
-        g_dlStats.recorded += list->size();
-        if (list->empty())
+        g_dlStats.recorded += list->size;
+        if (!list->size)
             g_dlStats.emptyLists++;
         if ((g_dlStats.ends % 2000) == 0)
             dlReport();
-        cpu.m_gpr[3] = kDlBytesPerCmd * (static_cast<std::uint32_t>(list->size()) + 1);
+        cpu.m_gpr[3] = kDlBytesPerCmd * (static_cast<std::uint32_t>(list->size) + 1);
     }
 
     // GX2CallDisplayList(void *buffer, u32 size) / GX2DirectCallDisplayList: splice the recorded
@@ -1157,16 +1362,25 @@ namespace {
     void gx2_CallDisplayList(Core::Interpreter &cpu)
     {
         g_dlStats.calls++;
-        if (const auto it = g_displayLists.find(cpu.m_gpr[3]); it != g_displayLists.end()) {
-            // Splicing only appends to the stream or a distinct open recording.
-            // It cannot modify this completed list, so avoid a second payload copy.
-            const auto &cmds = *it->second;
+        if (const auto *found = g_displayLists.find(cpu.m_gpr[3])) {
+            // Splicing references the completed (immutable) list, into the stream or a distinct
+            // open recording.
+            const auto &list = *found;
             g_dlStats.hits++;
-            g_dlStats.spliced += cmds.size();
-            for (const auto &c: cmds) {
-                if (isDrawCmd(c.type))
-                    g_dlStats.splicedDraws++;
-                pushCmd(cpu, c);
+            g_dlStats.spliced += list->size;
+            const std::uint64_t draws = list->draws;
+            g_dlStats.splicedDraws += draws;
+            if (auto &lists = openLists(cpu); !lists.empty()) {
+                g_dlStats.recDraws += draws;
+                auto &open = lists.back();
+                if (list->size) {
+                    open.closeRun();
+                    open.runs.insert(open.runs.end(), list->runs.begin(), list->runs.end());
+                    open.calls.push_back(list);
+                }
+            } else {
+                g_dlStats.directDraws += draws;
+                Core::Gfx::gx2Stream().append(list);
             }
         } else {
             g_dlStats.misses++;
@@ -1256,6 +1470,37 @@ namespace {
         return unsigned(arg(1) != 0) | (unsigned(arg(2) != 0) << 1) | (unsigned(arg(0) != 0) << 2) | ((arg(3) & 3) << 3) | ((arg(4) & 7) << 5) |
                ((arg(5) & 7) << 8) | (unsigned(arg(6) != 0) << 11) | (unsigned(arg(7) != 0) << 12) | (unsigned(arg(8) != 0) << 13);
     }
+    // SX_ALPHA_TEST_CONTROL holds the compare function in bits 0-2 and the enable in bit 3; the
+    // reference is SX_ALPHA_REF's float.
+    void captureAlphaTest(Core::Interpreter &cpu, unsigned control, float reference)
+    {
+        Core::Gfx::Gx2Command cmd{Core::Gfx::Gx2Cmd::SetAlphaTest};
+        cmd.gpr[0] = (control >> 3) & 1;
+        cmd.gpr[1] = control & 7;
+        cmd.fpr[0] = reference;
+        cmd.callerLr = cpu.m_lr + Core::Memory::MemoryMap::ApplicationCode;
+        pushCmd(cpu, cmd);
+        cpu.m_gpr[3] = 0;
+    }
+    // GX2SetTVBuffer/GX2SetDRCBuffer(buffer, size, mode, format, buffering): the scan-out format
+    // decides how CopyColorBufferToScanBuffer converts the colour buffer (sRGB encodes it).
+    void captureScanBuffer(Core::Interpreter &cpu, std::uint32_t target)
+    {
+        Core::Gfx::Gx2Command cmd{Core::Gfx::Gx2Cmd::SetScanBuffer};
+        cmd.gpr[0] = target;
+        cmd.gpr[1] = cpu.m_gpr[6];
+        cmd.callerLr = cpu.m_lr + Core::Memory::MemoryMap::ApplicationCode;
+        pushCmd(cpu, cmd);
+    }
+    // DB_ALPHA_TO_MASK: bit 0 enables alpha to coverage.
+    void captureAlphaToMask(Core::Interpreter &cpu, bool enabled)
+    {
+        Core::Gfx::Gx2Command cmd{Core::Gfx::Gx2Cmd::SetAlphaToMask};
+        cmd.gpr[0] = enabled;
+        cmd.callerLr = cpu.m_lr + Core::Memory::MemoryMap::ApplicationCode;
+        pushCmd(cpu, cmd);
+        cpu.m_gpr[3] = 0;
+    }
     void capturePolygonControl(Core::Interpreter &cpu, unsigned word)
     {
         Core::Gfx::Gx2Command cmd{Core::Gfx::Gx2Cmd::SetPolygonControl};
@@ -1331,9 +1576,6 @@ namespace {
             "GX2QueryEndConditionalRender",
             "GX2SampleBottomGPUCycle",
             "GX2SampleTopGPUCycle",
-            "GX2SetAlphaTest",
-            "GX2SetAlphaTestReg",
-            "GX2SetAlphaToMask",
             "GX2SetBlendConstantColorReg",
             "GX2SetBlendControlReg",
             "GX2SetClearDepthStencil",
@@ -1342,7 +1584,6 @@ namespace {
             "GX2SetDefaultState",
             "GX2SetDepthOnlyControl",
             "GX2SetDepthStencilControlReg",
-            "GX2SetDRCBuffer",
             "GX2SetDRCEnable",
             "GX2SetDRCGamma",
             "GX2SetDRCScale",
@@ -1367,10 +1608,8 @@ namespace {
             "GX2SetShaderModeEx",
             "GX2SetStencilMask",
             "GX2SetStencilMaskReg",
-            "GX2SetSurfaceSwizzle",
             "GX2SetTargetChannelMasksReg",
             "GX2SetTessellation",
-            "GX2SetTVBuffer",
             "GX2SetTVEnable",
             "GX2SetTVGamma",
             "GX2SetTVScale",
@@ -1408,6 +1647,7 @@ void ReleaseGx2HostResources() noexcept
     host.frame.clear();
     host.nativeInitialized = false;
     g_openLists.clear();
+    g_openListsCached = nullptr;
     g_displayLists.clear();
     g_fetchLayouts.clear();
     Core::Gfx::gx2Stream().clear();
@@ -1417,17 +1657,17 @@ void CopyGx2DisplayListState(std::uint32_t destination, std::uint32_t source, st
 {
     if (!bytes || destination == source)
         return;
-    const auto found = g_displayLists.find(source);
-    const auto commands = found == g_displayLists.end() ? nullptr : found->second;
+    const auto *found = g_displayLists.find(source);
+    const auto commands = found ? *found : nullptr;
     g_displayLists.erase(destination);
-    if (!commands || bytes < std::uint64_t(kDlBytesPerCmd) * (commands->size() + 1))
+    if (!commands || bytes < std::uint64_t(kDlBytesPerCmd) * (commands->size + 1))
         return;
-    g_displayLists[destination] = commands;
+    g_displayLists.set(destination, commands);
     static const bool trace = std::getenv("WEMU_GX2_DL_COPY_TRACE") != nullptr;
     static unsigned reports{};
     if (trace && reports++ < 64)
         Utils::Log::error("[GX2DL_COPY] frame={} source={:08X} destination={:08X} bytes={} commands={}", g_swapCount, source, destination, bytes,
-                          commands->size());
+                          commands->size);
 }
 
 void Core::Gx2::onBufferAllocatorReturn(Interpreter &cpu)
@@ -1666,6 +1906,16 @@ void RegisterGx2Functions()
     Core::syscallHandler.registerSyscall("GX2CalcDRCSize", gx2_CalcDRCSize);
     Core::syscallHandler.registerSyscall("GX2CalcSurfaceSizeAndAlignment", gx2_CalcSurfaceSizeAndAlignment);
     Core::syscallHandler.registerSyscall("GX2CopySurface", gx2_CopySurface);
+    Core::syscallHandler.registerSyscall("GX2GetSurfaceMipPitch", gx2_GetSurfaceMipPitch);
+    Core::syscallHandler.registerSyscall("GX2GetSurfaceMipSliceSize", gx2_GetSurfaceMipSliceSize);
+    Core::syscallHandler.registerSyscall("GX2SetSurfaceSwizzle", gx2_SetSurfaceSwizzle);
+    Core::syscallHandler.registerSyscall("GX2GetSurfaceSwizzle", gx2_GetSurfaceSwizzle);
+    Core::syscallHandler.registerSyscall("GX2GetSurfaceSwizzleOffset", gx2_GetSurfaceSwizzleOffset);
+    Core::syscallHandler.registerSyscall("GX2SurfaceIsCompressed", [](Core::Interpreter &cpu) { cpu.m_gpr[3] = isBlockCompressed(cpu.m_gpr[3]); });
+    // Bits per texel: a BC block's bits spread over its 16 texels.
+    Core::syscallHandler.registerSyscall("GX2GetSurfaceFormatBits", [](Core::Interpreter &cpu) {
+        cpu.m_gpr[3] = bytesPerElement(cpu.m_gpr[3]) * 8 / (isBlockCompressed(cpu.m_gpr[3]) ? 16 : 1);
+    });
     Core::syscallHandler.registerSyscall("GX2CalcFetchShaderSizeEx", gx2_CalcFetchShaderSizeEx);
     Core::syscallHandler.registerSyscall("GX2InitFetchShaderEx", gx2_InitFetchShaderEx);
     Core::syscallHandler.registerSyscall("GX2CalcColorBufferAuxInfo", gx2_CalcAuxInfoNone);
@@ -1797,6 +2047,26 @@ void RegisterGx2Functions()
                 cpu.m_memory.write<unsigned>(output, (word >> shifts[index]) & masks[index]);
         cpu.m_gpr[3] = 0;
     });
+    Core::syscallHandler.registerSyscall("GX2SetAlphaTest", [](Core::Interpreter &cpu) {
+        captureAlphaTest(cpu, (cpu.m_gpr[4] & 7) | (unsigned(cpu.m_gpr[3] != 0) << 3), float(cpu.m_fpr[1]));
+    });
+    Core::syscallHandler.registerSyscall("GX2InitAlphaTestReg", [](Core::Interpreter &cpu) {
+        cpu.m_memory.write<unsigned>(cpu.m_gpr[3], (cpu.m_gpr[5] & 7) | (unsigned(cpu.m_gpr[4] != 0) << 3));
+        cpu.m_memory.write<unsigned>(cpu.m_gpr[3] + 4, std::bit_cast<unsigned>(float(cpu.m_fpr[1])));
+        cpu.m_gpr[3] = 0;
+    });
+    Core::syscallHandler.registerSyscall("GX2SetAlphaTestReg", [](Core::Interpreter &cpu) {
+        captureAlphaTest(cpu, cpu.m_memory.read<unsigned>(cpu.m_gpr[3]), std::bit_cast<float>(cpu.m_memory.read<unsigned>(cpu.m_gpr[3] + 4)));
+    });
+    Core::syscallHandler.registerSyscall("GX2SetAlphaToMask", [](Core::Interpreter &cpu) { captureAlphaToMask(cpu, cpu.m_gpr[3] != 0); });
+    Core::syscallHandler.registerSyscall("GX2SetTVBuffer", [](Core::Interpreter &cpu) { captureScanBuffer(cpu, 1); });
+    Core::syscallHandler.registerSyscall("GX2SetDRCBuffer", [](Core::Interpreter &cpu) { captureScanBuffer(cpu, 4); });
+    Core::syscallHandler.registerSyscall("GX2InitAlphaToMaskReg", [](Core::Interpreter &cpu) {
+        cpu.m_memory.write<unsigned>(cpu.m_gpr[3], unsigned(cpu.m_gpr[4] != 0) | ((cpu.m_gpr[5] & 0xFF) << 8));
+        cpu.m_gpr[3] = 0;
+    });
+    Core::syscallHandler.registerSyscall("GX2SetAlphaToMaskReg",
+                                         [](Core::Interpreter &cpu) { captureAlphaToMask(cpu, cpu.m_memory.read<unsigned>(cpu.m_gpr[3]) & 1); });
     Core::syscallHandler.registerSyscall("GX2SetPolygonControlReg",
                                          [](Core::Interpreter &cpu) { capturePolygonControl(cpu, cpu.m_memory.read<unsigned>(cpu.m_gpr[3])); });
     Core::syscallHandler.registerSyscall("GX2SetRasterizerClipControl", [](Core::Interpreter &cpu) {

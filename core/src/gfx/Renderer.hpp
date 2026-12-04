@@ -58,6 +58,14 @@ class Renderer {
         [[nodiscard]] bool drc_wanted() const { return m_hostPresenter && m_drcWanted; }
         // Analog GamePad state (sticks, touch, motion); neutral when no remote GamePad is attached.
         [[nodiscard]] Core::Gfx::GamepadState gamepad_state() const;
+        // Next sample of an extra controller (see HostPresenter::takeController). Stays connected
+        // while paused, without input.
+        [[nodiscard]] Core::Gfx::ControllerState take_controller(std::size_t channel);
+        // Whether an extra controller is connected now; its input is left for take_controller.
+        [[nodiscard]] bool controller_connected(std::size_t channel) const
+        {
+            return m_hostPresenter && m_hostPresenter->controller(channel).connected;
+        }
 
         bool poll_events();
 
@@ -273,7 +281,7 @@ class Renderer {
         std::vector<std::uint8_t> m_pauseBackground;
         std::uint32_t m_lastGameSlot{};
         bool m_haveGameFrame{}, m_pacingReady{};
-        Core::UI::FrameRate::Clock::time_point m_lastFlip{};
+        Core::UI::FrameRate::Clock::time_point m_lastFlip{}; // scheduled time of the last present
 
 
         bool m_framebufferResized = false;

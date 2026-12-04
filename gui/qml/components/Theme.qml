@@ -52,6 +52,10 @@ QtObject {
     readonly property color text: neutrals.text
     readonly property color textMuted: neutrals.textMuted
     readonly property color borderControl: neutrals.borderControl
+    // Player colors, seat 1 to 5: accent palettes, so they keep their contrast in both themes.
+    readonly property var playerAccentNames: ["blue", "red", "green", "amber", "purple"]
+    function player(seat) { return (dark ? darkAccents : lightAccents)[playerAccentNames[Math.max(0, seat - 1) % playerAccentNames.length]] }
+
     readonly property color accent: accents.accent
     readonly property color accentHover: accents.hover
     readonly property color accentSoft: accents.soft

@@ -73,6 +73,10 @@ class EmulatorLauncher : public QObject {
         // Host controllers, already mapped to VPAD bits and sticks by the active input profile: merged
         // with the keyboard and the phone. Buttons held when launching or pausing wait for a release.
         void setControllerInput(quint32 buttons, const std::array<float, 2> &leftStick, const std::array<float, 2> &rightStick);
+        // Players 2 to 5 (Pro Controllers), VPAD bits like the GamePad. Seated channels stay
+        // connected while paused; their input waits, like the GamePad's, for held buttons to rise.
+        using PlayerControllers = std::array<Core::Gfx::ControllerState, Core::Gfx::maxControllers>;
+        void setPlayerControllers(const PlayerControllers &controllers);
     signals:
         void runningChanged();
         void stateChanged(bool running);
@@ -93,6 +97,7 @@ class EmulatorLauncher : public QObject {
         void clearChannel();
         void sendButtons();
         void sendGamepad();
+        void sendPlayers();
         void dispatchFrame();
         int sessionVolume() const { return m_mode == Mode::Background ? 0 : audioVolume(); }
         Mode m_mode;
@@ -118,6 +123,8 @@ class EmulatorLauncher : public QObject {
         Core::Gfx::GamepadState m_remoteGamepad;
         std::array<float, 2> m_controllerLeftStick{}, m_controllerRightStick{};
         std::array<float, 2> m_keyboardLeftStick{};
+        PlayerControllers m_players{}, m_sentPlayers{};
+        std::array<quint32, Core::Gfx::maxControllers> m_suppressedPlayerButtons{};
         bool m_gamepadDirty{}, m_drcStreaming{};
         QTimer m_gamepadTimer;
         QSet<int> m_heldKeys, m_suppressedKeys;

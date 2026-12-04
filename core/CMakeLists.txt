@@ -28,6 +28,7 @@ include(cmake/SoundTouch.cmake)
 # ------------------------------------------------------------
 option(ENABLE_COVERAGE "Enable coverage reporting" OFF)
 option(WEMU_BUILD_GUI "Build the desktop game library" OFF)
+option(WEMU_EMBED_GLSLANG "Compile shaders in-process with glslang instead of launching glslangValidator" ON)
 option(WEMU_ENABLE_LLVM "Build experimental PPC native block compiler (LLVM 19)" OFF)
 option(WEMU_ENABLE_X64_JIT "Build the PPC x86-64 block recompiler (Linux x86-64)" ON)
 if(WEMU_BUILD_GUI AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -69,6 +70,8 @@ add_library(core STATIC
         src/hle/AsyncCallbacks.cpp
         src/hle/NnOnline.hpp
         src/hle/NnOnline.cpp
+        src/hle/Padscore.hpp
+        src/hle/Padscore.cpp
         src/cpu/interpreter/Interpreter.hpp
         src/cpu/interpreter/Interpreter.cpp
         src/cpu/recompiler/Block.cpp
@@ -125,6 +128,7 @@ add_library(core STATIC
         src/gfx/LatteSurfaceLayout.cpp
         src/gfx/LatteShaderLowering.cpp
         src/gfx/SpirvCompiler.cpp
+        src/gfx/PipelineBlobStore.cpp
         src/gfx/VulkanRasterBackend.cpp
         src/gfx/RasterWorkers.cpp
         src/hle/Fs.hpp
@@ -226,10 +230,17 @@ if(WEMU_ENABLE_X64_JIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_P
     target_include_directories(core SYSTEM PRIVATE third_party/xbyak)
     target_compile_definitions(core PUBLIC WEMU_HAS_X64_JIT=1)
 endif()
+if(WEMU_EMBED_GLSLANG)
+    include(cmake/Glslang.cmake)
+    target_link_libraries(core PRIVATE glslang SPIRV glslang-default-resource-limits)
+    target_compile_definitions(core PRIVATE WEMU_EMBEDDED_GLSLANG=1)
+endif()
+if(WEMU_RUNTIME_SPIRV_VAL)
+    target_compile_definitions(core PRIVATE WEMU_RUNTIME_SPIRV_VAL="${WEMU_RUNTIME_SPIRV_VAL}")
+endif()
 if(WEMU_RUNTIME_GLSLANG AND WEMU_RUNTIME_SPIRV_VAL)
     target_compile_definitions(core PRIVATE
-        WEMU_RUNTIME_GLSLANG="${WEMU_RUNTIME_GLSLANG}"
-        WEMU_RUNTIME_SPIRV_VAL="${WEMU_RUNTIME_SPIRV_VAL}")
+        WEMU_RUNTIME_GLSLANG="${WEMU_RUNTIME_GLSLANG}")
 endif()
 
 if(ENABLE_COVERAGE)

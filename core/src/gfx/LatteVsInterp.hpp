@@ -54,6 +54,9 @@ namespace Core::Gfx {
                     bool valid{false};
                     std::array<float, 4> color{}; // pixel EXPORT 0
                     bool colorValid{false};
+                    // Alpha of color export 0, which the fixed-function alpha test reads even when
+                    // another export is the one written.
+                    float exportAlpha{1.0f};
                     float depth{}; // pixel EXPORT_Z (base 61), X component
                     bool depthValid{};
                     bool discarded{}; // All supported pixel exports were masked off.

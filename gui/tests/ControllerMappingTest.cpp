@@ -27,10 +27,10 @@ TEST(ControllerMappingTest, DefaultProfileMapsEveryControllerButtonToItsVpadBit)
     EXPECT_EQ(buttonsFor(bindings, {"B", "X", "Y"}), 0x4000u | 0x2000u | 0x1000u);
     EXPECT_EQ(buttonsFor(bindings, {"Left", "Right", "Up", "Down"}), 0x0800u | 0x0400u | 0x0200u | 0x0100u);
     EXPECT_EQ(buttonsFor(bindings, {"LT", "RT", "LB", "RB"}), 0x0080u | 0x0040u | 0x0020u | 0x0010u);
-    EXPECT_EQ(buttonsFor(bindings, {"START", "BACK"}), 0x0008u | 0x0004u);
+    EXPECT_EQ(buttonsFor(bindings, {"XBOX_GUIDE", "BACK"}), 0x0008u | 0x0004u);
     EXPECT_EQ(buttonsFor(bindings, {"RIGHTSTICK_BUTTON", "LEFTSTICK_BUTTON"}), 0x20000u | 0x40000u);
-    // The Guide button opens the session menu, it is no VPAD button.
-    EXPECT_EQ(buttonsFor(bindings, {"XBOX_GUIDE"}), 0u);
+    // The Menu button opens the session menu, it is no VPAD button.
+    EXPECT_EQ(buttonsFor(bindings, {"START"}), 0u);
 }
 
 TEST(ControllerMappingTest, RebindingFollowsTheProfile)

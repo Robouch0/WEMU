@@ -9,18 +9,19 @@ refreshes; it does not replace the saved folder.
 - The library, game image and QML pause menu share one Qt window. The emulation
   core remains a separate process; a core crash returns to the selected library
   entry with a session error and log link.
-- Press **O** or **Escape** in the game view, or a controller's **Guide** button,
+- Press **O** or **Escape** in the game view, or a controller's **Menu** (Start) button,
   to pause and open the translucent menu.
 - Use **Up/Down** and **Enter** (a controller's D-pad or left stick and **A**), or
   click a menu row, to select an action.
-- **Resume**, **O**, **Escape**, **Guide** or a controller's **B** resumes the paused
+- **Resume**, **O**, **Escape**, **Menu** or a controller's **B** resumes the paused
   game. Each first cancels an open quit confirmation.
 - **Show FPS** enables or disables the display for the current game session.
 - **Return to library** opens a confirmation. Cancel keeps the game paused;
   confirming stops the session and focuses the library carousel.
 
 During a running game, **Enter** sends Wii U A, **Backspace** sends B,
-**P** sends Plus/Start and **M** sends Minus. **WASD** drives the left analog
+**P** sends Plus/Start and **M** sends Minus. On a controller, **Guide** sends
+Plus and **View** (Back) sends Minus. **WASD** drives the left analog
 stick; opposite directions cancel and diagonals stay within the stick's unit
 circle. Arrow keys send the separate digital directional pad.
 

@@ -36,3 +36,13 @@ see [emulation timing](emulation-timing.md) for speed and swap-interval diagnosi
 CPU, including texture preparation and command recording; see
 [texture layer reuse](texture-layer-reuse.md) for fields and a Balloon Battle
 investigation. Neither diagnostic is a GPU timestamp measurement.
+
+`WEMU_HLE_PROFILE=N` times every HLE call and, every N presents, logs the 15
+imports with the most host time per present as `[HLE_PROFILE]` (inclusive time and
+calls per present). Unlike sampling, it attributes time correctly when the guest
+calls in from recompiled code. The timer adds a few tens of nanoseconds per call.
+
+`WEMU_VERIFY_SLICE_DECODE=1` checks the whole-slice texture decode that mip and
+cube snapshots use: every slice is also decoded texel by texel through
+`sampleTexture`, differing values are counted in `[SLICE_DECODE_VERIFY]`, and
+slices the fast decode does not cover are listed as `[SLICE_DECODE_FALLBACK]`.

@@ -162,9 +162,6 @@ void RegisterNnOnlineFunctions()
 
     // ---- high-frequency polls: register explicit no-op stubs so they stop appearing as
     // "unknown import" spam (all currently return 0 already; this just makes it intentional) ----
-    sh.registerSyscall("KPADReadEx", retFalse); // 0 samples: no Wii Remotes connected
-    sh.registerSyscall("KPADSetConnectCallback", ok);
-    sh.registerSyscall("WPADProbe", [](Core::Interpreter &cpu) { cpu.m_gpr[3] = static_cast<std::uint32_t>(-1); }); // no controller
     sh.registerSyscall("VPADBASEGetHeadphoneStatus", retFalse);
     sh.registerSyscall("WPADGetSpeakerVolume", retFalse);
     sh.registerSyscall("VPADStopMotor", ok);

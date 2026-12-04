@@ -1,5 +1,6 @@
 #include <bit>
 #include <cstdlib>
+#include <filesystem>
 #include <gtest/gtest.h>
 
 #include "gfx/ColorTarget.hpp"
@@ -473,6 +474,112 @@ TEST(VulkanRasterTest, GuestCullModesMatchFramebufferWindingAndSeparatePipelines
                 EXPECT_EQ(result->rgba[0], (cull & (front ? 1u : 2u)) ? 0 : 255);
             }
     }
+}
+
+TEST(VulkanRasterTest, PixelFrontFaceRegisterFollowsGuestWinding)
+{
+    // SPI_PS_IN_CONTROL_1: FRONT_FACE_ENA, CHAN 0 (x), ADDR 0, sign mode (+1 front, -1 back).
+    constexpr unsigned frontFace = 0x100;
+    const std::vector<unsigned> words{0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0x688u};
+    Latte::FragmentShaderCache cache;
+    const auto facing = cache.get(words, {}, false, 0, 32, frontFace);
+    const auto bits = cache.get(words, {}, false, 0, 32, frontFace | 0x800);
+    ASSERT_TRUE(*facing) << facing->error;
+    ASSERT_TRUE(*bits) << bits->error;
+    EXPECT_NE(cache.get(words), facing);
+    EXPECT_NE(bits, facing);
+    EXPECT_EQ(cache.get(words, {}, false, 0, 32, frontFace), facing);
+    EXPECT_EQ(cache.get(words)->source.find("gl_FrontFacing"), std::string::npos);
+    EXPECT_NE(facing->source.find("(gl_FrontFacing ? 1.0 : -1.0)"), std::string::npos);
+    EXPECT_NE(bits->source.find("uintBitsToFloat(gl_FrontFacing ? 1u : 0u)"), std::string::npos);
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {2, 0, {}}, {0, 2, {}}}};
+    for (auto &vertex: vertices)
+        vertex.inputs[0] = {.5f, 0, 0, 1};
+    std::vector<std::uint8_t> target(16);
+    RasterDraw draw{*facing, vertices, {}, {}, target, 2, 2, 2, {0, 0, 2, 2}, 15, {}};
+    VulkanRasterBackend backend;
+    for (bool reverse: {false, true}) {
+        if (reverse)
+            std::swap(vertices[1], vertices[2]);
+        for (bool clockwise: {false, true}) {
+            SCOPED_TRACE(reverse);
+            SCOPED_TRACE(clockwise);
+            draw.frontFaceClockwise = clockwise;
+            const auto result = backend.render(draw);
+            ASSERT_TRUE(result) << backend.lastError();
+            EXPECT_EQ(result->rgba[0], !reverse == clockwise ? 255 : 0);
+        }
+    }
+}
+
+TEST(VulkanRasterTest, LinearPixelInputsInterpolateInScreenSpace)
+{
+    // SPI_PS_INPUT_CNTL SEL_LINEAR: the input skips the perspective divide and interpolates linearly in screen space.
+    const std::vector<unsigned> words{0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0x688u};
+    Latte::FragmentShaderCache cache;
+    const auto perspective = cache.get(words);
+    const auto linear = cache.get(words, {}, false, 0, 32, 0, 1);
+    ASSERT_TRUE(*perspective) << perspective->error;
+    ASSERT_TRUE(*linear) << linear->error;
+    EXPECT_NE(linear, perspective);
+    EXPECT_EQ(cache.get(words, {}, false, 0, 32, 0, 1), linear);
+    EXPECT_EQ(perspective->source.find("noperspective"), std::string::npos);
+    EXPECT_NE(linear->source.find("noperspective in vec4 fragmentInput0;"), std::string::npos);
+    EXPECT_EQ(linear->source.find("noperspective in vec4 fragmentInput1;"), std::string::npos);
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    // The far corner (w=4) carries 1, the others 0. At pixel (1,0) the screen weight of that corner
+    // is 0.375; perspective correction shrinks it to 0.09375 / 0.71875 = 0.13.
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {4, 0, {}}, {0, 4, {}}}};
+    vertices[1].reciprocalW = .25f;
+    for (auto &vertex: vertices)
+        vertex.inputs[0] = {0, 0, 0, 1};
+    vertices[1].inputs[0][0] = 1;
+    std::vector<std::uint8_t> target(64);
+    VulkanRasterBackend backend;
+    for (const auto &[shader, expected]: {std::pair{*perspective, 33}, std::pair{*linear, 96}}) {
+        SCOPED_TRACE(expected);
+        RasterDraw draw{shader, vertices, {}, {}, target, 4, 4, 4, {0, 0, 4, 4}, 15, {}};
+        const auto result = backend.render(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        EXPECT_NEAR(result->rgba[4], expected, 2);
+    }
+}
+
+TEST(VulkanRasterTest, LaterBackendsReuseStoredPipelineBinaries)
+{
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    auto pattern = (std::filesystem::temp_directory_path() / "wemu-pipelines-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+    const std::filesystem::path directory = pattern;
+    const std::string previous = std::getenv("WEMU_PIPELINE_CACHE_DIR") ? std::getenv("WEMU_PIPELINE_CACHE_DIR") : "";
+    ASSERT_EQ(setenv("WEMU_PIPELINE_CACHE_DIR", directory.c_str(), 1), 0);
+    const auto shader = Latte::lowerFragmentShader(*Latte::decodeProgram({0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(shader);
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {4, 0, {}}, {0, 4, {}}}};
+    for (auto &vertex: vertices)
+        vertex.inputs[0] = {0.25f, 0.5f, 1, 1};
+    const std::vector<std::uint8_t> target(64);
+    const RasterDraw draw{shader, vertices, {}, {}, target, 4, 4, 4, {0, 0, 4, 4}, 15, {}};
+    std::vector<std::uint8_t> first;
+    for (unsigned run = 0; run < 2; ++run) {
+        SCOPED_TRACE(run);
+        // A new backend is a new device context, as in a later run of the emulator.
+        VulkanRasterBackend backend;
+        const auto result = backend.render(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        EXPECT_EQ(backend.storedPipelineHits(), run);
+        if (run == 0)
+            first = result->rgba;
+        else
+            EXPECT_EQ(result->rgba, first);
+        EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory), std::filesystem::directory_iterator()), 1);
+    }
+    setenv("WEMU_PIPELINE_CACHE_DIR", previous.c_str(), 1);
+    std::filesystem::remove_all(directory);
 }
 
 TEST(VulkanRasterTest, CulledFullscreenTrianglesPreservePreviousTarget)

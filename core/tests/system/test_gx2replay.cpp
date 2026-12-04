@@ -61,6 +61,136 @@ TEST(Gx2PayloadTest, CopiesShareWordsUntilOneIsWritten)
     EXPECT_EQ(spliced.payload.begin(), spliced.payload.end());
 }
 
+TEST(Gx2CommandStreamTest, SplicedListsAreReferencedInOrderAndFlattenedOnDemand)
+{
+    std::vector<Gx2Command> recorded{Gx2Command{Gx2Cmd::SetVertexUniformBlock, {0, 12, 0x1000}, {.5f}}, Gx2Command{Gx2Cmd::DrawEx, {4}}};
+    recorded[0].payload = {1, 2, 3};
+    const auto list = std::make_shared<const Gx2CommandList>(std::move(recorded));
+    EXPECT_EQ(list->uniformBlocks, std::vector<std::uint32_t>{0});
+    EXPECT_EQ(list->draws, 1u);
+    const auto build = [&](Gx2CommandStream &stream) {
+        stream.push(Gx2Command{Gx2Cmd::ClearColor});
+        stream.append(list);
+        stream.push(Gx2Command{Gx2Cmd::SetPixelUniformBlock, {1, 4, 0x2000}});
+        stream.append(list);
+    };
+    Gx2CommandStream stream, again;
+    build(stream);
+    build(again);
+    ASSERT_EQ(stream.size(), 6u);
+    std::vector<Gx2Cmd> types;
+    for (const auto &command: stream.sequence())
+        types.push_back(command.type);
+    EXPECT_EQ(types, (std::vector{Gx2Cmd::ClearColor, Gx2Cmd::SetVertexUniformBlock, Gx2Cmd::DrawEx, Gx2Cmd::SetPixelUniformBlock,
+                                  Gx2Cmd::SetVertexUniformBlock, Gx2Cmd::DrawEx}));
+    // The list's commands are walked in place, not copied.
+    auto at = stream.sequence().begin();
+    ++at;
+    EXPECT_EQ(&*at, &list->commands[0]);
+    unsigned bindings = 0;
+    stream.forEachUniformBlock([&](const Gx2Command &) { ++bindings; });
+    EXPECT_EQ(bindings, 3u);
+    EXPECT_TRUE(stream.sameContent(again));
+    // Frame-end snapshots stand in for a binding's call-time words.
+    EXPECT_EQ(stream.uniformBlock(list->commands[0]), Gx2Payload({1, 2, 3}));
+    stream.uniformSnapshots()[uniformBlockKey(list->commands[0])] = Gx2Payload({7, 8, 9});
+    EXPECT_EQ(stream.uniformBlock(list->commands[0]), Gx2Payload({7, 8, 9}));
+    EXPECT_FALSE(stream.sameContent(again));
+    EXPECT_NE(stream.contentHash(), again.contentHash());
+    again.uniformSnapshots()[uniformBlockKey(list->commands[0])] = Gx2Payload({7, 8, 9});
+    EXPECT_TRUE(stream.sameContent(again));
+    EXPECT_EQ(stream.contentHash(), again.contentHash());
+    // A flat view copies the spliced commands (sharing their words) and stays in order.
+    const auto &flat = again.commands();
+    ASSERT_EQ(flat.size(), 6u);
+    EXPECT_EQ(flat[4].type, Gx2Cmd::SetVertexUniformBlock);
+    EXPECT_EQ(std::as_const(flat[4]).payload.data(), std::as_const(list->commands[0]).payload.data());
+    EXPECT_TRUE(stream.sameContent(again));
+    // Writing a copy detaches it and leaves the recording intact.
+    again.mutableCommands()[1].payload.overwrite(1)[0] = 9;
+    EXPECT_EQ(list->commands[0].payload, Gx2Payload({1, 2, 3}));
+    EXPECT_FALSE(stream.sameContent(again));
+    again.push(Gx2Command{Gx2Cmd::DrawEx});
+    EXPECT_EQ(again.size(), 7u);
+    stream.clear();
+    EXPECT_TRUE(stream.empty());
+    EXPECT_EQ(stream.sequence().begin(), stream.sequence().end());
+}
+
+TEST(Gx2CommandStreamTest, BufferCommandsKeepSubmissionOrderAcrossSplicedLists)
+{
+    const auto list = std::make_shared<const Gx2CommandList>(
+            std::vector{Gx2Command{Gx2Cmd::SetAttribBuffer}, Gx2Command{Gx2Cmd::DrawEx}, Gx2Command{Gx2Cmd::DrawIndexedEx}});
+    EXPECT_EQ(list->bufferCommands, (std::vector<std::uint32_t>{0, 2}));
+    Gx2CommandStream stream;
+    stream.push(Gx2Command{Gx2Cmd::SetContextState});
+    stream.push(Gx2Command{Gx2Cmd::ClearColor});
+    stream.append(list);
+    stream.push(Gx2Command{Gx2Cmd::SetStreamOutBuffer});
+    const auto visited = [&] {
+        std::vector<Gx2Cmd> types;
+        stream.forEachBufferCommand([&](const Gx2Command &command) { types.push_back(command.type); });
+        return types;
+    };
+    const std::vector expected{Gx2Cmd::SetContextState, Gx2Cmd::SetAttribBuffer, Gx2Cmd::DrawIndexedEx, Gx2Cmd::SetStreamOutBuffer};
+    EXPECT_EQ(visited(), expected);
+    EXPECT_EQ(stream.commands().size(), 6u); // flattened
+    EXPECT_EQ(visited(), expected);
+}
+
+TEST(Gx2CommandStreamTest, ListsCalledWhileRecordingAreReferencedInOrder)
+{
+    std::vector<Gx2Command> innerCommands{Gx2Command{Gx2Cmd::SetVertexUniformBlock, {0, 16, 0x3000}}, Gx2Command{Gx2Cmd::DrawIndexedEx, {7}}};
+    const auto inner = std::make_shared<const Gx2CommandList>(std::move(innerCommands));
+    // outer: own command 0, the call, own command 1 (as GX2EndDisplayList builds it).
+    std::vector<Gx2Command> own{Gx2Command{Gx2Cmd::SetAttribBuffer, {1}}, Gx2Command{Gx2Cmd::DrawEx, {2}}};
+    std::vector<Gx2CommandRun> runs{{nullptr, 0, 1}};
+    runs.insert(runs.end(), inner->runs.begin(), inner->runs.end());
+    runs.push_back({nullptr, 1, 2});
+    const auto outer = std::make_shared<const Gx2CommandList>(std::move(own), std::move(runs), std::vector{inner});
+    EXPECT_EQ(outer->size, 4u);
+    EXPECT_EQ(outer->draws, 2u);
+    Gx2CommandStream stream;
+    stream.append(outer);
+    stream.append(inner);
+    std::vector<std::uint32_t> order;
+    for (const auto &command: stream.sequence())
+        order.push_back(command.gpr[0]);
+    EXPECT_EQ(order, (std::vector<std::uint32_t>{1, 0, 7, 2, 0, 7}));
+    std::vector<Gx2Cmd> buffers;
+    stream.forEachBufferCommand([&](const Gx2Command &command) { buffers.push_back(command.type); });
+    EXPECT_EQ(buffers, (std::vector{Gx2Cmd::SetAttribBuffer, Gx2Cmd::DrawIndexedEx, Gx2Cmd::DrawIndexedEx}));
+    unsigned blocks = 0;
+    stream.forEachUniformBlock([&](const Gx2Command &) { ++blocks; });
+    EXPECT_EQ(blocks, 2u); // once through outer's call, once spliced directly
+    EXPECT_EQ(stream.commands().size(), 6u);
+}
+
+TEST(Gx2CommandStreamTest, SameContentMatchesTheFrameHash)
+{
+    const auto frame = [](float red, std::uint32_t version) {
+        Gx2CommandStream stream;
+        Gx2Command clear{Gx2Cmd::ClearColor, {}, {red, 0, 0, 1}};
+        clear.payload = {5, 6};
+        stream.push(clear);
+        stream.push(Gx2Command{Gx2Cmd::DrawEx, {3}});
+        stream.bufferSnapshots().push_back({0x1000, 16, Gx2Payload({0, 0, 0, 0}), version});
+        return stream;
+    };
+    EXPECT_TRUE(frame(.5f, 1).sameContent(frame(.5f, 1)));
+    EXPECT_EQ(frame(.5f, 1).contentHash(), frame(.5f, 1).contentHash());
+    EXPECT_FALSE(frame(.25f, 1).sameContent(frame(.5f, 1)));
+    EXPECT_FALSE(frame(.5f, 2).sameContent(frame(.5f, 1)));
+    auto longer = frame(.5f, 1);
+    longer.push(Gx2Command{Gx2Cmd::DrawEx, {3}});
+    EXPECT_FALSE(longer.sameContent(frame(.5f, 1)));
+    // The caller's LR is diagnostic metadata, outside both the hash and the comparison.
+    auto traced = frame(.5f, 1);
+    traced.mutableCommands()[1].callerLr = 0x02000000;
+    EXPECT_TRUE(traced.sameContent(frame(.5f, 1)));
+    EXPECT_EQ(traced.contentHash(), frame(.5f, 1).contentHash());
+}
+
 TEST(TextureFormatTest, R32FloatPreservesRangePrecisionAndSelectors)
 {
     for (const float value: {-2.0f, 0.0f, 0.123456f, 1.0f, 123.5f}) {
@@ -79,6 +209,30 @@ TEST(TextureFormatTest, Rg16UnormUsesBothLittleEndianWordsWithoutByteQuantizatio
     EXPECT_EQ(decodeRg16Unorm(bytes.data()), (std::array<float, 4>{1.f / 65535.f, 65534.f / 65535.f, 0.f, 1.f}));
     const std::array<std::uint8_t, 4> endpoints{0, 0, 255, 255};
     EXPECT_EQ(decodeRg16Unorm(endpoints.data()), (std::array<float, 4>{0, 1, 0, 1}));
+}
+
+TEST(LatteProgramTest, SampledTextureResourcesComeFromTexClausesWithoutLowering)
+{
+    using namespace Core::Gfx::Latte;
+    // CF0 CALL_FS, CF1 TEX clause at word 8 with three slots, CF2 end of program.
+    std::vector<std::uint32_t> words(20);
+    words[1] = 0x13u << 23;
+    words[2] = 4; // clause address in 8-byte units
+    words[3] = (CF_TEX << 23) | (2u << 10);
+    words[5] = (CF_NOP << 23) | (1u << 21);
+    words[8] = 0x13u | (4u << 8); // SAMPLE_LZ, resource 4
+    words[12] = 0x00u | (130u << 8); // uniform block 2 fetch: not a texture
+    words[16] = 0x10u | (4u << 8); // resource 4 again
+    EXPECT_EQ(sampledTextureResources(words), (std::vector<unsigned>{4}));
+    words[16] = 0x10u | (1u << 8);
+    EXPECT_EQ(sampledTextureResources(words), (std::vector<unsigned>{4, 1}));
+    // A subroutine may hold clauses past the end marker, and a missing end marker is malformed.
+    auto call = words;
+    call[5] = (0x12u << 23) | (1u << 21);
+    EXPECT_FALSE(sampledTextureResources(call));
+    auto open = words;
+    open[5] = CF_NOP << 23;
+    EXPECT_FALSE(sampledTextureResources(std::span(open).first(6)));
 }
 
 TEST(LatteProgramTest, SharedDecoderPreservesGroupsLiteralsAndSourceModifiers)
