@@ -116,6 +116,8 @@ namespace Core::Gfx {
             static std::once_flag initialized;
             std::call_once(initialized, [] { glslang::InitializeProcess(); });
             const auto language = stage == ShaderStage::Vertex ? EShLangVertex : stage == ShaderStage::Fragment ? EShLangFragment : EShLangCompute;
+            // EShMessages is a set of bit flags, so combinations are outside its enumerators.
+            // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
             const auto messages = EShMessages(EShMsgSpvRules | EShMsgVulkanRules);
             glslang::TShader shader(language);
             const char *text = source.data();

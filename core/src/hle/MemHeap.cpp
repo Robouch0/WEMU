@@ -252,7 +252,10 @@ namespace {
                 const auto block = free.first(size, fromTop, [&](std::uint32_t start, std::uint32_t len) { return place(start, len).has_value(); });
                 if (!block)
                     return 0;
-                const auto p = *place(block->first, block->second);
+                const auto placed = place(block->first, block->second);
+                if (!placed) // first() only returns blocks place() accepts
+                    return 0;
+                const auto p = *placed;
                 carve(block->first, block->second, p, size);
                 return p;
             }

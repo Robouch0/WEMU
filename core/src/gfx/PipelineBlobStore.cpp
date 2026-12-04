@@ -206,7 +206,7 @@ namespace Core::Gfx {
             return {};
         char magic[sizeof(kMagic)]{};
         std::uint64_t storedKey{}, size{};
-        if (!readAll(file.fd, magic, sizeof(magic)) || std::memcmp(magic, kMagic, sizeof(magic)) ||
+        if (!readAll(file.fd, magic, sizeof(magic)) || std::memcmp(magic, kMagic, sizeof(magic)) != 0 ||
             !readAll(file.fd, &storedKey, sizeof(storedKey)) || storedKey != key || !readAll(file.fd, &size, sizeof(size)) || size == 0 ||
             size > kMaxBlobBytes || std::uint64_t(info.st_size) != kHeaderBytes + size)
             return {};

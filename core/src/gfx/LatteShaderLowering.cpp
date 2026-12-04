@@ -581,7 +581,7 @@ namespace Core::Gfx::Latte {
         bool jumpsFallThrough(const std::vector<std::uint32_t> &words)
         {
             struct Op {
-                    enum Kind { Guarded, Opaque, Alu, Jump, Else, Push, Pop } kind;
+                    enum Kind : std::uint8_t { Guarded, Opaque, Alu, Jump, Else, Push, Pop } kind;
                     unsigned aluKind{}, target{}, count{};
             };
             std::vector<Op> ops;

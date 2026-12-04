@@ -2914,6 +2914,7 @@ void main() {
                 ~RecordQueue() { stop(); }
                 void push(std::function<void()> task)
                 {
+                    throwIfLost();
                     std::unique_lock lock(m_mutex);
                     if (m_error)
                         std::rethrow_exception(std::exchange(m_error, {}));
@@ -2946,9 +2947,12 @@ void main() {
                         if (wake)
                             m_work.notify_one();
                     } catch (...) {
-                        // Out of memory: the batch stays unrecorded until the next draw retries it.
+                        // Out of memory: the task is lost, so the next push or drain reports it.
+                        markLost();
                     }
                 }
+                // A task that could not be queued; the producer learns of it at its next push or drain.
+                void markLost() noexcept { m_lost.store(true, std::memory_order_relaxed); }
                 // Waits for every pushed task. A task cannot drain the queue it runs on.
                 void drain()
                 {
@@ -2961,6 +2965,7 @@ void main() {
                     }
                     if (m_error)
                         std::rethrow_exception(std::exchange(m_error, {}));
+                    throwIfLost();
                 }
                 // Readers of statistics only need the tasks to have run; errors stay for the producer.
                 void settle() noexcept
@@ -2985,6 +2990,11 @@ void main() {
                 }
 
             private:
+                void throwIfLost()
+                {
+                    if (m_lost.exchange(false, std::memory_order_relaxed))
+                        throw std::runtime_error("a direct draw recording was dropped: out of memory");
+                }
                 void run()
                 {
 #ifdef __linux__
@@ -3025,6 +3035,7 @@ void main() {
                 std::condition_variable m_work, m_idle;
                 std::deque<std::function<void()>> m_tasks;
                 std::exception_ptr m_error;
+                std::atomic<bool> m_lost{};
                 bool m_busy{}, m_sleeping{}, m_stopping{}, m_stopped{};
                 std::thread m_thread;
         };
@@ -3224,6 +3235,7 @@ void main() {
                     key.cull = unsigned(draw.cullFront) | (unsigned(draw.cullBack) << 1) | (unsigned(draw.frontFaceClockwise) << 2);
                     key.attributeStride = draw.vertexStage.attributeStride;
                     std::vector<unsigned> textureBindings;
+                    textureBindings.reserve(textures.size());
                     for (const auto &texture: textures)
                         textureBindings.push_back(texture.binding);
                     key.bindings = textureBindings;
@@ -3234,10 +3246,9 @@ void main() {
                 {
                     auto result = prepare(*queued);
                     // A new pipeline starts compiling now, while earlier draws are still recorded.
-                    if (recorder && context.compiler && queued->draw && queued->vertex && queued->fragment) {
-                        auto [key, textureBindings] = pipelineKey(*queued->draw, *queued->vertex, *queued->fragment, queued->textures);
-                        context.prefetchPipeline(key, queued->vertex, queued->fragment, *queued->draw, std::move(textureBindings),
-                                                 pipelinePass(*queued->draw));
+                    if (const auto &draw = queued->draw; recorder && context.compiler && draw.has_value() && queued->vertex && queued->fragment) {
+                        auto [key, textureBindings] = pipelineKey(*draw, *queued->vertex, *queued->fragment, queued->textures);
+                        context.prefetchPipeline(key, queued->vertex, queued->fragment, *draw, std::move(textureBindings), pipelinePass(*draw));
                     }
                     if (!recorder) {
                         record(*queued);
@@ -3267,6 +3278,15 @@ void main() {
                         recorder->push(std::move(task));
                     else
                         recorder->pushNoThrow(std::move(task));
+                }
+                // For destruction and statistics readers: a failure is reported by the next push or drain.
+                void handOverNoThrow() noexcept
+                {
+                    try {
+                        handOver(false);
+                    } catch (...) {
+                        recorder->markLost();
+                    }
                 }
                 // Recorded draws are recycled on the thread that allocated their buffers, which glibc's
                 // allocator does without cross-thread locking, and their images become reusable.
@@ -3302,6 +3322,8 @@ void main() {
                 // recorded later, in queue order, by record().
                 RasterResult prepare(QueuedDraw &queued)
                 {
+                    if (!queued.draw)
+                        throw std::logic_error("queued direct draw without a draw");
                     const auto &draw = *queued.draw;
                     const bool hasColor = !depthOnly(draw);
                     const bool colorInPlace = hasColor && queued.targetSource && queued.targetSource->direct && queued.supersedes;
@@ -4927,6 +4949,8 @@ void main() {{
         // owners that keep borrowed bytes alive and immutable are retained, other bytes are copied.
         void keepInputs(QueuedDraw &queued, const RasterDraw &source, std::vector<DrawResources::Texture> textures)
         {
+            if (!queued.draw)
+                throw std::logic_error("queued direct draw without a draw");
             auto &draw = *queued.draw;
             const bool hasColor = !depthOnly(draw);
             if (hasColor && !queued.targetSource && !queued.overwriteTarget && !queued.targetClear)
@@ -5024,7 +5048,7 @@ void main() {{
                 // batched, then stop. Later recordings (from tickets) run on their caller.
                 if (recorder) {
                     if (direct)
-                        direct->handOver(false);
+                        direct->handOverNoThrow();
                     recorder->settle();
                     recorder->stop();
                 }
@@ -5035,7 +5059,7 @@ void main() {{
                 if (!recorder)
                     return;
                 if (direct)
-                    direct->handOver(false);
+                    direct->handOverNoThrow();
                 recorder->settle();
             }
     };
@@ -5750,7 +5774,7 @@ void main() {
                     (texture.renderedDepth ? nativeDepthFormat(native->storage->format)
                                            : native->storage->format == colorVkFormat(texture.renderedFormat)))
                     resident = native->storage;
-                if (texture.renderedDepth) {
+                if (texture.renderedDepth || texture.renderedFormat == ColorFormat::R32Float) {
                     texture.r32Bytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
                     texture.r32Pitch = texture.unorm8Pitch;
                     texture.r32Map = texture.unorm8Map;
@@ -5763,11 +5787,6 @@ void main() {
                     texture.halfBytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
                     texture.halfPitch = texture.unorm8Pitch;
                     texture.halfFormat = texture.renderedFormat;
-                    texture.unorm8 = {};
-                } else if (texture.renderedFormat == ColorFormat::R32Float) {
-                    texture.r32Bytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
-                    texture.r32Pitch = texture.unorm8Pitch;
-                    texture.r32Map = texture.unorm8Map;
                     texture.unorm8 = {};
                 } else if (texture.renderedFormat == ColorFormat::RGBA32Float) {
                     texture.rgba32Bytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
@@ -5824,7 +5843,7 @@ void main() {
                     }
                     packed = bytes;
                 }
-                if (texture.renderedDepth) {
+                if (texture.renderedDepth || texture.renderedFormat == ColorFormat::R32Float) {
                     texture.r32Bytes = packed;
                     texture.r32Pitch = texture.width;
                     texture.r32Map = texture.unorm8Map;
@@ -5837,11 +5856,6 @@ void main() {
                     texture.halfBytes = packed;
                     texture.halfPitch = texture.width;
                     texture.halfFormat = texture.renderedFormat;
-                    texture.unorm8 = {};
-                } else if (texture.renderedFormat == ColorFormat::R32Float) {
-                    texture.r32Bytes = packed;
-                    texture.r32Pitch = texture.width;
-                    texture.r32Map = texture.unorm8Map;
                     texture.unorm8 = {};
                 } else if (texture.renderedFormat == ColorFormat::RGBA32Float) {
                     texture.rgba32Bytes = packed;
