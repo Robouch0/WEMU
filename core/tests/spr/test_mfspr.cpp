@@ -211,3 +211,14 @@ TEST_F(InstructionTest, MFSPR_UnknownSPR_GPRUnchanged)
 
     EXPECT_EQ(cpu->m_gpr[3], 0xDEADC0DEu);
 }
+
+// mftb r9, TBL (0x7D2C42E6) / mftb r5, TBU (0x7CAD42E6): user-mode time base reads.
+TEST_F(InstructionTest, MFTB_ReadsSchedulerTimeBase)
+{
+    cpu->m_scheduler = Core::Scheduler{};
+    cpu->m_scheduler.advanceTicks(0x123456789ull);
+    Core::Instruction::MFTB(*cpu, EncodedInstruction(0x7D2C42E6u));
+    EXPECT_EQ(cpu->m_gpr[9], 0x23456789u);
+    Core::Instruction::MFTB(*cpu, EncodedInstruction(0x7CAD42E6u));
+    EXPECT_EQ(cpu->m_gpr[5], 1u);
+}

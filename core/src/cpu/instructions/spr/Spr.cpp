@@ -52,6 +52,12 @@ namespace Core::Instruction {
     }
 
     /**
+     * @brief Move From Time Base. Same encoding as mfspr, with TBR 268 (TBL) or 269 (TBU);
+     *        user-mode code reads the time base this way (mfspr of TBL/TBU is privileged).
+     */
+    void MFTB(Interpreter &cpu, const EncodedInstruction &instr) { MFSPR(cpu, instr); }
+
+    /**
      * @brief Move To Special Purpose Register.
      *        SPR = RS. Supported: XER (1), LR (8), CTR (9), UGQR0-7 (896-903) and GQR0-7 (912-919).
      * @param cpu   Interpreter state.
