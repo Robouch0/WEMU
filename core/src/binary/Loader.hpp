@@ -16,6 +16,8 @@
 #include "utils/BeDecoder.hpp"
 
 #define SHF_DEFLATED 0x08000000
+// Cafe RPL marks thread-local sections (.thrdata/.thrbss) with this flag rather than SHF_TLS.
+#define SHF_RPL_TLS 0x04000000
 
 namespace Core {
     class LoaderException final : public Core::Exception {
@@ -60,6 +62,7 @@ namespace Core {
 
             // Parse the RPL FILEINFO section for the SDA base pointers (r13/r2).
             void loadFileInfo();
+            void loadTlsImage();
 
             // Relocations (SHT_RELA): patch loaded code/data with resolved symbol
             // addresses. Mandatory for real RPX files -- homebrew often links without

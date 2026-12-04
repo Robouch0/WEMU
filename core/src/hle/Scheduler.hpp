@@ -54,6 +54,7 @@ namespace Core {
             std::uint32_t retryCount{0}; // consecutive yieldRetryOnce slices taken at retryPc
             std::int32_t priority{16}; // Cafe priority: 0 = highest, 31 = lowest (default 16)
             std::uint32_t affinity{2}; // core mask (bit0-2); default core 1, where main runs
+            std::uint32_t tlsBlock{0}; // this thread's copy of the module TLS image (0 until first use)
             std::string name;
     };
 
@@ -133,6 +134,7 @@ namespace Core {
             [[nodiscard]] std::uint32_t mainHandle() const { return m_mainHandle; }
             [[nodiscard]] const std::vector<std::unique_ptr<ThreadContext>> &threads() const { return m_threads; }
             [[nodiscard]] const ThreadContext *current() const { return m_current; }
+            [[nodiscard]] ThreadContext *current() { return m_current; }
             [[nodiscard]] std::uint64_t now() const { return m_now; } // Espresso time-base ticks
             void setCurrentName(const std::string &name)
             {

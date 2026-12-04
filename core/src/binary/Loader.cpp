@@ -7,6 +7,7 @@
 
 #include "Loader.hpp"
 
+#include <algorithm>
 #include <bitset>
 #include <cassert>
 #include <cpu/types/InstructionID.hpp>
@@ -27,6 +28,7 @@ Core::Loader::Loader(const std::string &filepath) : m_bin({}), m_beDecoder(filep
 {
     loadHeader();
     loadSections();
+    loadTlsImage();
     loadSymbols();
     loadSectionsInMemory();
     loadRelocations();
@@ -62,6 +64,28 @@ void Core::Loader::resolveDataImports()
         m_bin.m_memory.write<std::uint32_t>(slot, symbol.raw.header.st_value);
         Utils::Log::debug("[LOADER] data-import slot 0x{:08X} = 0x{:08X} ({})", slot, symbol.raw.header.st_value, symbol.name);
     }
+}
+
+void Core::Loader::loadTlsImage()
+{
+    std::uint32_t start = 0;
+    std::uint32_t end = 0;
+    for (const auto &section: m_bin.sections) {
+        if (!(section.raw.header.sh_flags & SHF_RPL_TLS) || !(section.raw.header.sh_flags & SHF_ALLOC))
+            continue;
+        const auto sectionStart = static_cast<std::uint32_t>(section.meta.virtAddress);
+        const auto sectionEnd = sectionStart + static_cast<std::uint32_t>(section.meta.size);
+        if (!end || sectionStart < start)
+            start = sectionStart;
+        if (sectionEnd > end)
+            end = sectionEnd;
+        m_bin.tlsImageAlign = std::max(m_bin.tlsImageAlign, section.raw.header.sh_addralign);
+    }
+    if (end <= start)
+        return;
+    m_bin.tlsImageAddress = start;
+    m_bin.tlsImageSize = end - start;
+    Utils::Log::info("[LOADER] TLS image 0x{:08X} size 0x{:X}", start, end - start);
 }
 
 void Core::Loader::loadFileInfo()
@@ -153,6 +177,14 @@ void Core::Loader::loadSectionData(Section &section)
 
 void Core::Loader::loadAndDecompressSectionData(Section &section)
 {
+    // A deflated RPL section stores a big-endian inflated size followed by the zlib stream, and
+    // sh_size covers both. Reading sh_size bytes after the prefix over-reads by 4, which throws
+    // when the section is the last thing in the file.
+    if (section.raw.header.sh_size < sizeof(uint32_t)) {
+        section.raw.data.clear();
+        return;
+    }
+    const auto compressedSize = section.raw.header.sh_size - static_cast<uint32_t>(sizeof(uint32_t));
     auto stream = z_stream{};
     auto ret = Z_OK;
     section.raw.data.resize(m_beDecoder.extractSwap<uint32_t>());
@@ -164,8 +196,8 @@ void Core::Loader::loadAndDecompressSectionData(Section &section)
     if (ret != Z_OK) {
         section.raw.data.clear();
     } else {
-        stream.avail_in = section.raw.header.sh_size;
-        stream.next_in = const_cast<unsigned char *>(m_beDecoder.extract<Bytef>(section.raw.header.sh_size));
+        stream.avail_in = compressedSize;
+        stream.next_in = const_cast<unsigned char *>(m_beDecoder.extract<Bytef>(compressedSize));
         stream.avail_out = static_cast<uInt>(section.raw.data.size());
         stream.next_out = reinterpret_cast<Bytef *>(section.raw.data.data());
         ret = inflate(&stream, Z_FINISH);
@@ -460,6 +492,14 @@ void Core::Loader::applyRelocation(const Elf32_Rela &rela)
             break;
         case R_PPC_RELATIVE:
             mem.write<std::uint32_t>(P, value);
+            break;
+        // TLS: a tls_index {module, offset} pair that __tls_get_addr resolves per thread. The
+        // symbol value of an STT_TLS symbol is already its offset in the module's TLS image.
+        case R_PPC_DTPMOD32:
+            mem.write<std::uint32_t>(P, Binary::kTlsModuleIndex);
+            break;
+        case R_PPC_DTPREL32:
+            mem.write<std::uint32_t>(P, m_bin.symbols[symIdx].raw.header.st_value + static_cast<std::uint32_t>(A));
             break;
         default:
             // Notably still TODO: R_PPC_EMB_SDA21 (small-data-area, r2/r13-relative).

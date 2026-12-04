@@ -422,6 +422,33 @@ namespace {
         cpu.m_hle_redirected = true;
     }
 
+    // OSGetMemBound(OSMemoryType type, u32 *addr, u32 *size): reports the application's MEM1 (1)
+    // or MEM2 (2) arena, the same ranges the base heaps cover. Leaving the out-pointers unwritten
+    // made titles that size their own heaps from it build allocators on stack garbage.
+    void os_GetMemBound(Core::Interpreter &cpu)
+    {
+        std::uint32_t base = 0;
+        std::uint32_t size = 0;
+        switch (cpu.m_gpr[3]) {
+            case 1:
+                base = MEM1_BASE;
+                size = MEM1_SIZE;
+                break;
+            case 2:
+                base = MEM2_BASE;
+                size = mem2Size();
+                break;
+            default:
+                cpu.m_gpr[3] = static_cast<std::uint32_t>(-1);
+                return;
+        }
+        if (cpu.m_gpr[4])
+            cpu.m_memory.write<std::uint32_t>(cpu.m_gpr[4], base);
+        if (cpu.m_gpr[5])
+            cpu.m_memory.write<std::uint32_t>(cpu.m_gpr[5], size);
+        cpu.m_gpr[3] = 0;
+    }
+
 } // namespace
 
 namespace Core::Hle {
@@ -448,6 +475,7 @@ namespace Core::Hle {
 void RegisterMemHeapFunctions()
 {
     Core::syscallHandler.registerSyscall("MEMGetBaseHeapHandle", mem_GetBaseHeapHandle);
+    Core::syscallHandler.registerSyscall("OSGetMemBound", os_GetMemBound);
     Core::syscallHandler.registerSyscall("MEMCreateExpHeapEx", mem_CreateExpHeapEx);
     Core::syscallHandler.registerSyscall("MEMCreateFrmHeapEx", mem_CreateFrmHeapEx);
     Core::syscallHandler.registerSyscall("MEMDestroyExpHeap", mem_DestroyHeap);

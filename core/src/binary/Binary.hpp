@@ -117,5 +117,13 @@ namespace Core {
             // control flow reads garbage.
             std::uint32_t sdaBase{0}; // -> r13
             std::uint32_t sda2Base{0}; // -> r2
+
+            // Thread-local storage template: the module's .thrdata/.thrbss span in guest memory.
+            // __tls_get_addr gives each thread its own copy; DTPREL relocations are offsets in it.
+            std::uint32_t tlsImageAddress{0};
+            std::uint32_t tlsImageSize{0};
+            std::uint32_t tlsImageAlign{4};
+            // Module index written by R_PPC_DTPMOD32. Only the title module carries TLS here.
+            static constexpr std::uint32_t kTlsModuleIndex = 1;
     };
 } // namespace Core

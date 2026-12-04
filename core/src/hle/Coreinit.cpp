@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <unordered_map>
 
 #include "MessageQueue.hpp"
@@ -492,6 +493,35 @@ static void hle_OSYieldThread(Core::Interpreter &cpu)
 }
 
 static void hle_OSGetCurrentThread(Core::Interpreter &cpu) { cpu.m_gpr[3] = cpu.m_scheduler.currentHandle(); }
+
+// void *__tls_get_addr(tls_index *index): index = {module, offset} as written by the loader's
+// DTPMOD32/DTPREL32 relocations. Each thread gets its own copy of the module TLS image, made from
+// the loaded template on first access.
+static void hle_tls_get_addr(Core::Interpreter &cpu)
+{
+    const std::uint32_t module = cpu.m_memory.read<std::uint32_t>(cpu.m_gpr[3]);
+    const std::uint32_t offset = cpu.m_memory.read<std::uint32_t>(cpu.m_gpr[3] + 4);
+    const auto &binary = cpu.m_binary;
+    Core::ThreadContext *thread = cpu.m_scheduler.current();
+    if (module != Core::Binary::kTlsModuleIndex || !binary.tlsImageSize || !thread || offset >= binary.tlsImageSize) {
+        Utils::Log::error("[HLE] __tls_get_addr: unresolved index module={} offset=0x{:X}", module, offset);
+        cpu.m_gpr[3] = 0;
+        return;
+    }
+    if (!thread->tlsBlock) {
+        const std::uint32_t block = cpu.m_memory.heapAllocate(binary.tlsImageSize, binary.tlsImageAlign);
+        auto *dst = block ? cpu.m_memory.hostPtr(block, binary.tlsImageSize) : nullptr;
+        const auto *src = std::as_const(cpu.m_memory).hostPtr(binary.tlsImageAddress, binary.tlsImageSize);
+        if (!dst || !src) {
+            Utils::Log::error("[HLE] __tls_get_addr: cannot allocate 0x{:X} bytes of TLS", binary.tlsImageSize);
+            cpu.m_gpr[3] = 0;
+            return;
+        }
+        std::memcpy(dst, src, binary.tlsImageSize);
+        thread->tlsBlock = block;
+    }
+    cpu.m_gpr[3] = thread->tlsBlock + offset;
+}
 
 static void hle_OSIsThreadSuspended(Core::Interpreter &cpu)
 {
@@ -1290,6 +1320,7 @@ void RegisterCoreinitFunctions()
     Core::syscallHandler.registerSyscall("OSSleepTicks", hle_OSSleepTicks);
     Core::syscallHandler.registerSyscall("OSYieldThread", hle_OSYieldThread);
     Core::syscallHandler.registerSyscall("OSGetCurrentThread", hle_OSGetCurrentThread);
+    Core::syscallHandler.registerSyscall("__tls_get_addr", hle_tls_get_addr);
     Core::syscallHandler.registerSyscall("OSIsThreadSuspended", hle_OSIsThreadSuspended);
     Core::syscallHandler.registerSyscall("OSGetThreadAffinity", hle_OSGetThreadAffinity);
     Core::syscallHandler.registerSyscall("OSIsThreadTerminated", hle_OSIsThreadTerminated);

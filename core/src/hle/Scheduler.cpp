@@ -158,6 +158,8 @@ namespace Core {
         if (existing) {
             // Reusing guest OSThread storage must replace its finished context;
             // a duplicate handle would make resume/find keep selecting the old one.
+            if (existing->tlsBlock)
+                cpu.m_memory.heapFree(existing->tlsBlock);
             *existing = std::move(*t);
             p = existing;
         } else {

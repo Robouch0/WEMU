@@ -490,14 +490,41 @@ namespace {
             cpu.m_memory.write<std::uint32_t>(cpu.m_gpr[6], fontSize);
         cpu.m_gpr[3] = fontSize ? 1 : 0;
     }
+    // Overlay arena: Memory backs the hardware range permanently, so these calls only track the
+    // enabled state and report the range. A title may also hard-code the address.
+    bool g_overlayArenaEnabled = false;
+
+    void writeOverlayArenaRange(Core::Interpreter &cpu, std::uint32_t addrPtr, std::uint32_t sizePtr)
+    {
+        if (addrPtr)
+            cpu.m_memory.write<std::uint32_t>(addrPtr, Core::Memory::OVERLAY_ARENA_BASE);
+        if (sizePtr)
+            cpu.m_memory.write<std::uint32_t>(sizePtr, Core::Memory::OVERLAY_ARENA_SIZE);
+    }
+
+    // void OSGetOverlayArenaRange(u32 *addr, u32 *size)
     void hle_OSGetOverlayArenaRange(Core::Interpreter &cpu)
     {
-        if (cpu.m_gpr[3])
-            cpu.m_memory.write<std::uint32_t>(cpu.m_gpr[3], 0);
-        if (cpu.m_gpr[4])
-            cpu.m_memory.write<std::uint32_t>(cpu.m_gpr[4], 0);
+        writeOverlayArenaRange(cpu, cpu.m_gpr[3], cpu.m_gpr[4]);
         cpu.m_gpr[3] = 0;
     }
+
+    // void OSEnableOverlayArena(u32 unused, u32 *addr, u32 *size)
+    void hle_OSEnableOverlayArena(Core::Interpreter &cpu)
+    {
+        g_overlayArenaEnabled = true;
+        writeOverlayArenaRange(cpu, cpu.m_gpr[4], cpu.m_gpr[5]);
+        cpu.m_gpr[3] = 0;
+    }
+
+    void hle_OSDisableOverlayArena(Core::Interpreter &cpu)
+    {
+        g_overlayArenaEnabled = false;
+        cpu.m_gpr[3] = 0;
+    }
+
+    // BOOL OSIsEnabledOverlayArena(void)
+    void hle_OSIsEnabledOverlayArena(Core::Interpreter &cpu) { cpu.m_gpr[3] = g_overlayArenaEnabled ? 1 : 0; }
 
     // ---- zlib125.rpl bridge -----------------------------------------------------------
     // Guest z_stream (32-bit BE): next_in @0x00, avail_in @0x04, total_in @0x08, next_out @0x0C,
@@ -907,9 +934,9 @@ void RegisterCoreinitExtraFunctions()
     sh.registerSyscall("OSTryLockMutex", hle_OSTryLockMutex);
     sh.registerSyscall("ENVGetEnvironmentVariable", hle_ENVGetEnvironmentVariable);
     sh.registerSyscall("OSGetSharedData", hle_OSGetSharedData);
-    sh.registerSyscall("OSIsEnabledOverlayArena", hle_ghs_noop);
-    sh.registerSyscall("OSEnableOverlayArena", hle_ghs_noop);
-    sh.registerSyscall("OSDisableOverlayArena", hle_ghs_noop);
+    sh.registerSyscall("OSIsEnabledOverlayArena", hle_OSIsEnabledOverlayArena);
+    sh.registerSyscall("OSEnableOverlayArena", hle_OSEnableOverlayArena);
+    sh.registerSyscall("OSDisableOverlayArena", hle_OSDisableOverlayArena);
     sh.registerSyscall("OSGetOverlayArenaRange", hle_OSGetOverlayArenaRange);
     sh.registerSyscall("OSSavesDone_ReadyToRelease", hle_ghs_noop);
 

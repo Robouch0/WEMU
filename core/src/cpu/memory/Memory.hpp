@@ -6,6 +6,7 @@
 #include <atomic>
 #include <bit>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <iomanip>
@@ -58,6 +59,11 @@ namespace Core {
             static constexpr uint32_t DIMPORT_SIZE = 0x4000; // 16 KB
             static constexpr std::uint32_t LOCKED_CACHE_SIZE = 0x4000;
             static constexpr std::array<std::uint32_t, 3> LOCKED_CACHE_BASES{0xFFC00000, 0xFFC40000, 0xFFC80000};
+            // Cafe OS overlay arena: 448 MB the system lends to a title that calls
+            // OSEnableOverlayArena. Titles may hard-code its address instead of querying
+            // OSGetOverlayArenaRange, so it lives at the hardware location.
+            static constexpr std::uint32_t OVERLAY_ARENA_BASE = 0xA0000000;
+            static constexpr std::uint32_t OVERLAY_ARENA_SIZE = 0x1C000000;
 
             explicit Memory(const std::size_t &size = ApplicationMemoryEnd - ApplicationCode) :
                 m_memory(), m_virtAddress(ApplicationCode), m_memSize(size)
@@ -70,6 +76,9 @@ namespace Core {
                 m_stack.resize(STACK_SIZE);
                 m_dimport.resize(DIMPORT_SIZE);
                 m_lockedCache.resize(LOCKED_CACHE_SIZE * LOCKED_CACHE_BASES.size());
+                // calloc hands out lazily zeroed pages for a block this large, so the arena costs
+                // nothing until a title touches it.
+                m_overlayArena.reset(static_cast<char *>(std::calloc(OVERLAY_ARENA_SIZE, 1)));
                 m_codePages.resize((size >> kCodePageShift) / 64 + 1, 0);
                 m_tracking = std::make_unique<WriteTracking>(m_codePages.size(), (size >> kCodePageShift) + 1);
                 m_slowPages = m_tracking->slowPages.data();
@@ -102,6 +111,10 @@ namespace Core {
                 const std::size_t stackOffset = static_cast<std::size_t>(address) - STACK_BASE;
                 if (address >= STACK_BASE && stackOffset < m_stack.size() && bytes <= m_stack.size() - stackOffset)
                     return reinterpret_cast<const std::uint8_t *>(m_stack.data() + stackOffset);
+                const std::size_t overlayOffset = static_cast<std::size_t>(address) - OVERLAY_ARENA_BASE;
+                if (m_overlayArena && address >= OVERLAY_ARENA_BASE && overlayOffset < OVERLAY_ARENA_SIZE &&
+                    bytes <= OVERLAY_ARENA_SIZE - overlayOffset)
+                    return reinterpret_cast<const std::uint8_t *>(m_overlayArena.get() + overlayOffset);
                 const std::size_t importOffset = static_cast<std::size_t>(address) - DIMPORT_BASE;
                 if (address >= DIMPORT_BASE && importOffset < m_dimport.size() && bytes <= m_dimport.size() - importOffset)
                     return reinterpret_cast<const std::uint8_t *>(m_dimport.data() + importOffset);
@@ -412,6 +425,10 @@ namespace Core {
             std::vector<char> m_stack;
             std::vector<char> m_dimport;
             std::vector<char> m_lockedCache;
+            struct FreeDeleter {
+                    void operator()(char *ptr) const noexcept { std::free(ptr); }
+            };
+            std::unique_ptr<char, FreeDeleter> m_overlayArena;
             std::vector<std::uint64_t> m_codePages;
             std::unique_ptr<WriteTracking> m_tracking;
             std::atomic<std::uint64_t> *m_slowPages{};
