@@ -205,6 +205,16 @@ namespace Core::Gfx {
         std::array<bool, 32> activeStack{};
         unsigned activeDepth = 0;
         std::array<float, 256> cubeIndices{};
+        // Open loops: the LOOP_START/LOOP_END slots, the stack depth and execute state on entry,
+        // and the iterations run so far.
+        struct LoopFrame {
+                std::uint32_t start, end;
+                unsigned depth;
+                bool active;
+                std::uint32_t iterations;
+        };
+        std::array<LoopFrame, 8> loops; // entries are written by LOOP_START before any read
+        unsigned loopDepth = 0;
         auto popActive = [&](std::uint32_t n) {
             while (n--) {
                 active = activeDepth ? activeStack[--activeDepth] : true;
@@ -905,6 +915,50 @@ namespace Core::Gfx {
                 } else {
                     active = (activeDepth ? activeStack[activeDepth - 1] : true) && !active;
                 }
+                continue;
+            }
+            // Loops. This scalar reference tracks one lane: a lane that breaks resumes after
+            // LOOP_END with its entry state; one that continues goes straight to LOOP_END.
+            if (inst == CF_LOOP_START_DX10) {
+                const auto cfCount = program.size() / 2;
+                if (!isSupportedLoopWord(w1, false) || w0 <= cf + 1 || w0 > cfCount || isAluClause(program[std::uint64_t(w0) * 2 - 1]) ||
+                    cfInst(program[std::uint64_t(w0) * 2 - 1]) != CF_LOOP_END || program[std::uint64_t(w0) * 2 - 2] != cf + 1)
+                    return {};
+                if (!active) {
+                    cf = w0 - 1; // skip the loop: resume after LOOP_END
+                    continue;
+                }
+                if (loopDepth == loops.size())
+                    return {};
+                loops[loopDepth++] = {cf, w0 - 1, activeDepth, active, 0};
+                continue;
+            }
+            if (inst == CF_LOOP_END || inst == CF_LOOP_BREAK || inst == CF_LOOP_CONTINUE) {
+                if (!loopDepth)
+                    return {};
+                auto &loop = loops[loopDepth - 1];
+                const bool end = inst == CF_LOOP_END;
+                if (!isSupportedLoopWord(w1, !end) || (end ? (cf != loop.end || w0 != loop.start + 1 || activeDepth != loop.depth)
+                                                           : (w0 != loop.end || (w1 & 7) > activeDepth - loop.depth)))
+                    return {};
+                if (end) {
+                    if (active && ++loop.iterations < kLoopIterationLimit) {
+                        cf = loop.start; // next iteration starts after LOOP_START
+                        continue;
+                    }
+                } else if (!active) {
+                    popActive(w1 & 7);
+                    continue;
+                } else if (inst == CF_LOOP_CONTINUE) {
+                    activeDepth = loop.depth;
+                    cf = loop.end - 1; // LOOP_END decides whether another iteration runs
+                    continue;
+                }
+                // LOOP_END exit or LOOP_BREAK: leave with the entry state.
+                active = loop.active;
+                activeDepth = loop.depth;
+                cf = loop.end;
+                --loopDepth;
                 continue;
             }
             if (inst == 0x0E) { // POP

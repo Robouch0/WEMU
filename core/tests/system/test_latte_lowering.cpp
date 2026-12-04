@@ -5303,3 +5303,92 @@ TEST(LatteLoweringTest, AddressRelativeGprReadsPreserveSimultaneousValuesAndBoun
         }
     }
 }
+
+namespace {
+    // while (true) { if (R1.x >= R0.x) break; R1.x += 1; if (R0.y > R1.x) continue; R1.y += 1; }
+    // then export R1. Break and continue each pop the PUSH that guards them.
+    std::vector<std::uint32_t> dx10LoopProgram()
+    {
+        constexpr std::uint32_t last = 1u << 31;
+        return {7,
+                CF_LOOP_START_DX10 << 23,
+                8,
+                9u << 26, // ALU_PUSH_BEFORE, 1 slot
+                6,
+                (CF_LOOP_BREAK << 23) | 1u,
+                9,
+                (9u << 26) | (1u << 18), // ALU_PUSH_BEFORE, 2 slots
+                6,
+                (CF_LOOP_CONTINUE << 23) | 1u,
+                11,
+                8u << 26,
+                1,
+                CF_LOOP_END << 23,
+                1u << 15,
+                (CF_EXP_DONE << 23) | (1u << 21) | 0x688u,
+                // slot 8: PRED_SETGE R1.x, R0.x (updates execute mask and predicate)
+                1u | last,
+                (OP2_PRED_SETGE << 7) | 12u,
+                // slots 9-10: ADD R1.x, R1.x, 1.0; PRED_SETGT R0.y, R1.x
+                1u | (SRC_1 << 13) | last,
+                (OP2_ADD << 7) | 16u | (1u << 21),
+                (1u << 10) | (1u << 13) | last,
+                (OP2_PRED_SETGT << 7) | 12u,
+                // slot 11: ADD R1.y, R1.y, 1.0
+                1u | (1u << 10) | (SRC_1 << 13) | last,
+                (OP2_ADD << 7) | 16u | (1u << 21) | (1u << 29)};
+    }
+} // namespace
+
+TEST(LatteLoweringTest, Dx10LoopsBreakAndContinueLikeTheReference)
+{
+    const auto program = decodeProgram(dx10LoopProgram());
+    ASSERT_TRUE(program->valid);
+    const auto shader = lowerFragmentShader(*program);
+    ASSERT_TRUE(shader) << shader.error;
+    EXPECT_FALSE(shader.alwaysWritesColor);
+    ASSERT_NO_FATAL_FAILURE(validateSpirv(shader));
+    struct Case {
+            float limit, skip;
+            std::array<float, 4> expected;
+    };
+    // The last case never breaks: both paths stop after kLoopIterationLimit iterations.
+    for (const auto &[limit, skip, expected]: {Case{5.f, 3.f, {5.f, 3.f, 0.f, 0.f}}, Case{0.f, 3.f, {0.f, 0.f, 0.f, 0.f}},
+                                               Case{4.f, 0.f, {4.f, 4.f, 0.f, 0.f}}, Case{4.f, 9.f, {4.f, 0.f, 0.f, 0.f}},
+                                               Case{1e9f, 2.f, {float(kLoopIterationLimit), float(kLoopIterationLimit - 1), 0.f, 0.f}}}) {
+        SCOPED_TRACE(std::format("limit={} skip={}", limit, skip));
+        VulkanFragmentProbe::Inputs inputs{};
+        inputs[0] = {limit, skip, 0.f, 0.f};
+        const auto reference = Core::Gfx::LatteVsInterp::runPixel(*program, inputs, nullptr, 0, {});
+        ASSERT_TRUE(reference.colorValid);
+        EXPECT_EQ(reference.color, expected);
+        ASSERT_NO_FATAL_FAILURE(compareNativeControlFlow(*program, inputs, reference.color));
+    }
+}
+
+TEST(LatteLoweringTest, MalformedLoopsAndJumpsAcrossLoopsRemainFallback)
+{
+    auto words = dx10LoopProgram();
+    // LOOP_END must return to the slot after its LOOP_START.
+    auto badEnd = words;
+    badEnd[12] = 2;
+    EXPECT_FALSE(lowerFragmentShader(*decodeProgram(badEnd)));
+    EXPECT_FALSE(Core::Gfx::LatteVsInterp::runPixel(*decodeProgram(badEnd), VulkanFragmentProbe::Inputs{}, nullptr, 0, {}).completed);
+    // A break must target the innermost LOOP_END.
+    auto badBreak = words;
+    badBreak[4] = 5;
+    EXPECT_FALSE(lowerFragmentShader(*decodeProgram(badBreak)));
+    EXPECT_FALSE(Core::Gfx::LatteVsInterp::runPixel(*decodeProgram(badBreak), VulkanFragmentProbe::Inputs{}, nullptr, 0, {}).completed);
+    // Conditional (COND) and counted loops are not modelled.
+    auto conditional = words;
+    conditional[5] |= 2u << 8;
+    EXPECT_FALSE(lowerFragmentShader(*decodeProgram(conditional)));
+    auto counted = words;
+    counted[1] = 4u << 23; // LOOP_START reads the loop constants
+    EXPECT_FALSE(lowerFragmentShader(*decodeProgram(counted)));
+    // A JUMP out of the loop body (to the export) crosses the loop boundary.
+    auto jumpOut = words;
+    jumpOut[8] = 7;
+    jumpOut[9] = (0x0Au << 23) | 1u;
+    EXPECT_FALSE(lowerFragmentShader(*decodeProgram(jumpOut)));
+}

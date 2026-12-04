@@ -29,6 +29,24 @@ namespace Core::Gfx::Latte {
         CF_EXP = 0x27,
         CF_EXP_DONE = 0x28,
     };
+    // Loops (R700 CF_INST 0x05 LOOP_END, 0x06 LOOP_START_DX10, 0x08 LOOP_CONTINUE, 0x09 LOOP_BREAK).
+    // LOOP_START_DX10 ignores the loop constants: hardware repeats the body until every pixel
+    // has left it. Emulation bounds a non-terminating loop at this many iterations, in the
+    // reference interpreter and the lowered shaders alike, so both paths stay identical.
+    enum CfLoopOp : std::uint32_t {
+        CF_LOOP_END = 0x05,
+        CF_LOOP_START_DX10 = 0x06,
+        CF_LOOP_CONTINUE = 0x08,
+        CF_LOOP_BREAK = 0x09,
+    };
+    constexpr std::uint32_t kLoopIterationLimit = 4096;
+    // Loop CF words carry only the opcode, BARRIER and (break/continue) POP_COUNT. COND,
+    // CF_CONST, VALID_PIXEL_MODE, WHOLE_QUAD_MODE and COUNT stay unsupported.
+    constexpr bool isSupportedLoopWord(std::uint32_t w1, bool allowPop)
+    {
+        return !(w1 & ~((allowPop ? 7u : 0u) | (127u << 23) | (1u << 31)));
+    }
+
     // CF_ALU_WORD1: CF_INST is 4 bits at 26-29. Values 8..15 are all ALU clause variants
     // (ALU, ALU_PUSH_BEFORE, ALU_POP_AFTER, ALU_POP2_AFTER, ALU_CONTINUE, ALU_BREAK,
     // ALU_ELSE_AFTER). Execution backends implement their predicate-stack effects.

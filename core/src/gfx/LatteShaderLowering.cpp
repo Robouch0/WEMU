@@ -548,6 +548,21 @@ namespace Core::Gfx::Latte {
             std::vector<unsigned> entryDepth;
             std::vector<std::pair<unsigned, unsigned>> jumpTargets;
             const auto &words = program.words;
+            // Loops become GLSL loops around their body's pc-dispatch blocks. A lane that
+            // breaks leaves the GLSL loop; one that continues jumps to LOOP_END. Lanes thus
+            // diverge, so loop shaders keep every proof that needs quad lockstep disabled:
+            // no whole-quad execution, no derivative LOD, no LOD queries (allActive=false).
+            struct OpenLoop {
+                    unsigned start, end, depth, index;
+            };
+            std::vector<OpenLoop> loops;
+            std::vector<std::pair<unsigned, unsigned>> loopRanges, jumpEdges;
+            bool hasLoops = false;
+            for (std::size_t cf = 0; cf + 1 < words.size(); cf += 2) {
+                hasLoops |= !isAluClause(words[cf + 1]) && cfInst(words[cf + 1]) >= 4 && cfInst(words[cf + 1]) <= 9;
+                if ((!isAluClause(words[cf + 1]) && cfEop(words[cf + 1])) || (!isAluClause(words[cf + 1]) && cfInst(words[cf + 1]) == CF_RETURN))
+                    break;
+            }
             for (std::size_t cf = 0; cf + 1 < words.size(); cf += 2) {
                 const auto w0 = words[cf], w1 = words[cf + 1];
                 if (const auto incoming = incomingWholeQuadWrites.find(cf / 2); incoming != incomingWholeQuadWrites.end())
@@ -579,7 +594,7 @@ namespace Core::Gfx::Latte {
                     const auto kind = cfAluInst(w1);
                     const bool wholeQuad = w1 & (1u << 30);
                     if (kind < 8 || (kind > 11 && kind != 15) || (kind == 15 && !depth) || (w0 >> 30) == 3 || (w1 & 3) == 3 ||
-                        (vertexStage && wholeQuad) || (wholeQuad && (kind != 8 || !depth)))
+                        (vertexStage && wholeQuad) || (wholeQuad && (kind != 8 || !depth || hasLoops)))
                         throw std::runtime_error(std::format("unsupported ALU clause: cf={} kind={} uniform={} whole_quad={}", cf / 2, kind,
                                                              bool((w0 >> 30) || (w1 & 3)), bool(w1 & (1u << 30))));
                     constants.bank = {(w0 >> 22) & 15, (w0 >> 26) & 15};
@@ -933,6 +948,8 @@ namespace Core::Gfx::Latte {
                     result.streamBufferMask |= 1u << buffer;
                     exported = true;
                 } else if (op == CF_EXP || op == CF_EXP_DONE) {
+                    if (!loops.empty())
+                        throw std::runtime_error("export inside a loop");
                     if (vertexStage) {
                         const auto target = w0 & 0x1FFF, type = (w0 >> 13) & 3;
                         constexpr auto word0Mask = 0x1FFFu | (3u << 13) | (127u << 15);
@@ -1016,6 +1033,7 @@ namespace Core::Gfx::Latte {
                         if (w0 <= cf / 2 || count > depth)
                             throw std::runtime_error("unsupported backward jump or stack pop");
                         jumpTargets.emplace_back(w0, depth - count);
+                        jumpEdges.emplace_back(cf / 2, w0);
                         // A conditional jump restores the mask only on its taken
                         // edge. Poisoning the fall-through here wrongly rejects
                         // values still confined to that branch's original mask.
@@ -1051,6 +1069,44 @@ namespace Core::Gfx::Latte {
                         else
                             pop(count);
                     }
+                } else if (op == CF_LOOP_START_DX10) {
+                    const auto start = unsigned(cf / 2);
+                    if (!isSupportedLoopWord(w1, false) || w0 <= start + 1 || w0 > words.size() / 2 ||
+                        isAluClause(words[std::size_t(w0) * 2 - 1]) || cfInst(words[std::size_t(w0) * 2 - 1]) != CF_LOOP_END ||
+                        words[std::size_t(w0) * 2 - 2] != start + 1)
+                        throw std::runtime_error(std::format("unsupported loop start: cf={} words={:08X},{:08X}", start, w0, w1));
+                    // Lanes inactive on entry skip the loop; the rest iterate with the entry state.
+                    maskedControl = true;
+                    rootMaskChanged = true;
+                    allActive = false;
+                    maskUniform = false;
+                    varyingControlSeen = true;
+                    loops.push_back({start, w0 - 1, depth, unsigned(loopRanges.size())});
+                    loopRanges.emplace_back(start, w0 - 1);
+                    body += std::format("if(!laneActive) pc={}u;\n}}\n", w0);
+                    body += std::format("if(pc<={}u) {{ for(uint loopIterations{}=0u;;) {{ pc={}u; laneActive=true;\n", w0 - 1, loops.back().index,
+                                        start + 1);
+                    continue;
+                } else if (op == CF_LOOP_END || op == CF_LOOP_BREAK || op == CF_LOOP_CONTINUE) {
+                    const bool end = op == CF_LOOP_END;
+                    const auto count = w1 & 7u;
+                    if (loops.empty() || !isSupportedLoopWord(w1, !end) ||
+                        (end ? (cf / 2 != loops.back().end || w0 != loops.back().start + 1 || depth != loops.back().depth)
+                             : (w0 != loops.back().end || count > depth - loops.back().depth)))
+                        throw std::runtime_error(std::format("unsupported loop control: cf={} op={:#x} words={:08X},{:08X}", cf / 2, op, w0, w1));
+                    if (end) {
+                        body += std::format("if(!laneActive || ++loopIterations{}>={}u) break;\n}}\n}} laneActive=true; }}\n", loops.back().index,
+                                            kLoopIterationLimit);
+                        loops.pop_back();
+                        continue;
+                    }
+                    if (op == CF_LOOP_BREAK)
+                        body += "if(laneActive) break;\n";
+                    else
+                        body += std::format("if(laneActive) pc={}u; else {{\n", loops.back().end);
+                    pop(count);
+                    if (op == CF_LOOP_CONTINUE)
+                        body += "}\n";
                 } else {
                     constexpr auto controlMask = (1u << 21) | (127u << 23) | (1u << 31);
                     if ((op != CF_NOP && op != CF_RETURN && !(vertexStage && op == CF_CALL_FS)) || w0 || (w1 & ~controlMask))
@@ -1075,8 +1131,13 @@ namespace Core::Gfx::Latte {
             // same texels without helper derivatives. Validate that per draw;
             // shader-wide rejection would also discard these safe resources.
             result.requiresDerivativeFreeSampling = varyingWholeQuadUsed && implicitSamples;
-            if (depth)
+            if (depth || !loops.empty())
                 throw std::runtime_error("unbalanced control-flow stack");
+            // A jump stays within its own loops: none enters a loop body or leaves one.
+            for (const auto [from, target]: jumpEdges)
+                for (const auto [start, end]: loopRanges)
+                    if ((from > start && from <= end) != (target > start && target <= end))
+                        throw std::runtime_error("jump crosses a loop boundary");
             for (const auto [target, expectedDepth]: jumpTargets)
                 if (target >= entryDepth.size() || entryDepth[target] != expectedDepth)
                     throw std::runtime_error("jump target has incompatible control-flow stack");
