@@ -11,6 +11,10 @@ if(WEMU_GLSLANG_VALIDATOR AND WEMU_SPIRV_VAL)
     )
 endif()
 
+# Repository root, for tests that boot the homebrew titles in games/.
+get_filename_component(WEMU_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+target_compile_definitions(wemu_tests PRIVATE WEMU_SOURCE_ROOT="${WEMU_SOURCE_ROOT}")
+
 target_include_directories(wemu_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
 )
