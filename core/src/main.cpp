@@ -26,6 +26,7 @@
 #include "binary/Loader.hpp"
 #include "cpu/interpreter/Interpreter.hpp"
 #include "cpu/memory/Memory.hpp"
+#include "gfx/PipelineBlobStore.hpp"
 #include "hle/Coreinit.hpp"
 #include "hle/CoreinitExtra.hpp"
 #include "hle/Fs.hpp"
@@ -99,6 +100,9 @@ void print_section(const Core::Section &section)
 
 int main(const int ac, char const *const *av)
 {
+    // Before any thread or Vulkan instance exists: the driver reads it once, and setenv is not
+    // safe while other threads read the environment.
+    Core::Gfx::PipelineBlobStore::configureDriverCache();
     const bool guiSession = (ac == 3 || ac == 5) && std::string(av[1]) == "--gui-session";
     const bool windowChannel = guiSession && ac == 5 && std::string(av[3]) == "--window-channel";
     if (ac != 2 && (!guiSession || (ac == 5 && !windowChannel))) {

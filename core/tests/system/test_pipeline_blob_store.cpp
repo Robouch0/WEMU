@@ -1,7 +1,10 @@
+#include <array>
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <optional>
+#include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -91,3 +94,45 @@ TEST(PipelineBlobStoreTest, EvictsTheLeastRecentlyUsedBlobsPastTheCapacity)
     EXPECT_FALSE(store.load(4).empty());
     EXPECT_FALSE(store.load(5).empty());
 }
+
+#ifdef __linux__
+TEST(PipelineBlobStoreTest, DriverShaderCacheGoesBesideTheStoreUnlessConfigured)
+{
+    ScratchDirectory scratch;
+    const std::array<const char *, 4> names{"WEMU_PIPELINE_CACHE_DIR", "WEMU_PIPELINE_CACHE_MB", "__GL_SHADER_DISK_CACHE_PATH",
+                                            "__GL_SHADER_DISK_CACHE_SIZE"};
+    std::array<std::optional<std::string>, 4> saved;
+    for (std::size_t i = 0; i < names.size(); ++i)
+        if (const char *value = std::getenv(names[i]))
+            saved[i] = value;
+    const auto pipelines = scratch.path / "cache" / "pipelines";
+    ::setenv("WEMU_PIPELINE_CACHE_DIR", pipelines.c_str(), 1);
+    ::setenv("WEMU_PIPELINE_CACHE_MB", "64", 1);
+    ::unsetenv("__GL_SHADER_DISK_CACHE_PATH");
+    ::unsetenv("__GL_SHADER_DISK_CACHE_SIZE");
+    Core::Gfx::PipelineBlobStore::configureDriverCache();
+    const auto driver = (scratch.path / "cache" / "driver").string();
+    ASSERT_NE(std::getenv("__GL_SHADER_DISK_CACHE_PATH"), nullptr);
+    EXPECT_EQ(std::getenv("__GL_SHADER_DISK_CACHE_PATH"), driver);
+    ASSERT_NE(std::getenv("__GL_SHADER_DISK_CACHE_SIZE"), nullptr);
+    EXPECT_EQ(std::getenv("__GL_SHADER_DISK_CACHE_SIZE"), std::to_string(std::uint64_t{64} << 20));
+    struct stat info{};
+    ASSERT_EQ(::stat(driver.c_str(), &info), 0); // the driver does not create it
+    EXPECT_TRUE(S_ISDIR(info.st_mode));
+    EXPECT_EQ(info.st_mode & 0777, 0700u);
+    // An explicit driver cache wins, and a disabled store leaves the driver's default alone.
+    ::setenv("__GL_SHADER_DISK_CACHE_PATH", "/elsewhere", 1);
+    Core::Gfx::PipelineBlobStore::configureDriverCache();
+    EXPECT_STREQ(std::getenv("__GL_SHADER_DISK_CACHE_PATH"), "/elsewhere");
+    ::unsetenv("__GL_SHADER_DISK_CACHE_PATH");
+    ::setenv("WEMU_PIPELINE_CACHE_DIR", "", 1);
+    Core::Gfx::PipelineBlobStore::configureDriverCache();
+    EXPECT_EQ(std::getenv("__GL_SHADER_DISK_CACHE_PATH"), nullptr);
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        if (saved[i])
+            ::setenv(names[i], saved[i]->c_str(), 1);
+        else
+            ::unsetenv(names[i]);
+    }
+}
+#endif

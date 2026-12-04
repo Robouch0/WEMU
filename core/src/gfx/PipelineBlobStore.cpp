@@ -7,6 +7,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -116,6 +117,32 @@ namespace Core::Gfx {
                 return megabytes * 1024 * 1024;
         }
         return std::uint64_t{4096} * 1024 * 1024;
+    }
+
+    void PipelineBlobStore::configureDriverCache()
+    {
+#ifdef __linux__
+        // NVIDIA's driver keeps its own shader cache, shared by all of the user's programs. Once they
+        // fill it, the driver writes every pipeline it creates again, about 3 ms even when the stored
+        // binary is reused, so dozens of pipelines appearing together stalled a frame. A private
+        // driver cache keeps its entries, which also let the driver reuse compiled shaders across
+        // pipeline states. The driver reads these variables when the process creates its first
+        // Vulkan instance and does not create the directory; explicit settings win.
+        const auto directory = defaultDirectory();
+        const auto parent = directory.rfind('/');
+        if (directory.empty() || parent == 0 || parent == std::string::npos || std::getenv("__GL_SHADER_DISK_CACHE_PATH"))
+            return;
+        const auto driver = directory.substr(0, parent) + "/driver";
+        for (auto slash = driver.find('/', 1); slash != std::string::npos; slash = driver.find('/', slash + 1))
+            ::mkdir(driver.substr(0, slash).c_str(), 0700);
+        if (::mkdir(driver.c_str(), 0700) && errno != EEXIST)
+            return;
+        struct stat info{};
+        if (::lstat(driver.c_str(), &info) || !S_ISDIR(info.st_mode) || !privateOwner(info))
+            return;
+        ::setenv("__GL_SHADER_DISK_CACHE_PATH", driver.c_str(), 0);
+        ::setenv("__GL_SHADER_DISK_CACHE_SIZE", std::to_string(defaultCapacity()).c_str(), 0);
+#endif
     }
 
     std::uint64_t PipelineBlobStore::storedBytes() const

@@ -33,6 +33,9 @@ namespace Core::Gfx {
             static std::string defaultDirectory();
             // WEMU_PIPELINE_CACHE_MB, else 4 GiB.
             static std::uint64_t defaultCapacity();
+            // Points the NVIDIA driver's own shader cache at a private directory beside the default
+            // one, sized like it. Must run before the process creates a Vulkan instance.
+            static void configureDriverCache();
             // Bytes of blobs in the directory, as last counted or tracked by this store.
             std::uint64_t storedBytes() const;
 
