@@ -3009,6 +3009,35 @@ void main() {
     EXPECT_FALSE(lowerFragmentShader(*decodeProgram(invalid))); // non-ACTIVE condition
 }
 
+TEST(LatteLoweringTest, JumpsThatOnlySkipInactiveLanesLowerWithoutSkipGuards)
+{
+    // if/else: the JUMP and the ELSE skip clauses only for lanes whose mask is off there, so
+    // falling through computes the same values and the clauses need no skip guards.
+    const auto structured = lowerFragmentShader(
+            *decodeProgram({6, 9u << 26, 3, 0x0Au << 23, 7, 8u << 26, 5, (0x0Du << 23) | 1u, 8, 10u << 26, 3u << 15,
+                            (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x80000000u | (1u << 13), (OP2_PRED_SETGT << 7) | 12u, 0x80000000u | SRC_1,
+                            (OP2_MOV << 7) | 16u | (3u << 21), 0x80000000u | SRC_1, (OP2_MOV << 7) | 16u | (3u << 21) | (1u << 29)}));
+    ASSERT_TRUE(structured) << structured.error;
+    EXPECT_EQ(structured.source.find("if(pc<="), std::string::npos);
+
+    // The JUMP skips a NOP, a clause the proof does not model: the guards stay.
+    const auto program =
+            decodeProgram({6, 9u << 26, 3, 0x0Au << 23, 0, 0, 7, 10u << 26, 3u << 15, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0, 0,
+                           0x80000000u | (1u << 13), (OP2_PRED_SETGT << 7) | 12u, 0x80000000u | SRC_1, (OP2_MOV << 7) | 16u | (3u << 21)});
+    const auto guarded = lowerFragmentShader(*program);
+    ASSERT_TRUE(guarded) << guarded.error;
+    EXPECT_NE(guarded.source.find("if(pc<="), std::string::npos);
+    for (bool condition: {false, true}) {
+        VulkanFragmentProbe::Inputs inputs{};
+        inputs[0][0] = condition ? 2.f : 0.f;
+        inputs[1][0] = 1.f;
+        const auto out = Core::Gfx::LatteVsInterp::runPixel(*program, inputs, nullptr, 0, {});
+        ASSERT_TRUE(out.colorValid);
+        EXPECT_EQ(out.color[0], condition ? 1.f : 0.f);
+        ASSERT_NO_FATAL_FAILURE(compareNativeControlFlow(*program, inputs, out.color));
+    }
+}
+
 TEST(LatteLoweringTest, AluElseAfterPreservesParentAndRunsBothBranchBodies)
 {
     const auto program = decodeProgram({6,

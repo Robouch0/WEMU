@@ -570,6 +570,132 @@ namespace Core::Gfx::Latte {
                 copies += std::format("    fragmentInput{}=inputs[{}];\n", i, i);
             return copies;
         }
+
+        // A forward JUMP or ELSE skips clauses only for lanes whose execute mask is off. The GPU
+        // jumps only when the whole wavefront is off and otherwise runs the clauses masked, so
+        // for compiler-generated code falling through is equivalent. This proves it per jump on
+        // a lane's symbolic mask and stack: falling through, the lane stays inactive at every
+        // clause before the target, and the jumping and falling lanes reach the same mask and
+        // stack before anything reads them. Programs that pass are emitted without skip guards,
+        // which drivers compile several times faster in long vertex programs.
+        bool jumpsFallThrough(const std::vector<std::uint32_t> &words)
+        {
+            struct Op {
+                    enum Kind { Guarded, Opaque, Alu, Jump, Else, Push, Pop } kind;
+                    unsigned aluKind{}, target{}, count{};
+            };
+            std::vector<Op> ops;
+            bool jumps = false;
+            for (std::size_t cf = 0; cf + 1 < words.size(); cf += 2) {
+                const auto w0 = words[cf], w1 = words[cf + 1];
+                if (isAluClause(w1)) {
+                    ops.push_back({Op::Alu, cfAluInst(w1)});
+                    continue;
+                }
+                const auto op = cfInst(w1);
+                if (op == 0x0A || op == 0x0D) {
+                    ops.push_back({op == 0x0A ? Op::Jump : Op::Else, 0, w0, w1 & 7u});
+                    jumps = true;
+                } else if (op == 0x0B)
+                    ops.push_back({Op::Push});
+                else if (op == 0x0E)
+                    ops.push_back({Op::Pop, 0, 0, w1 & 7u});
+                else if (op == CF_TEX || op == CF_VTX || op == CF_VTX_TC || op == CF_EXP || op == CF_EXP_DONE)
+                    ops.push_back({Op::Guarded}); // emitted under if(laneActive)
+                else
+                    ops.push_back({Op::Opaque});
+                if (cfEop(w1) || op == CF_RETURN)
+                    break;
+            }
+            if (!jumps)
+                return true;
+            // Mask values: kTrue, kFalse, or the unknown stack entry k >= 0 of the state at the jump.
+            constexpr int kTrue = -1, kFalse = -2;
+            struct Lane {
+                    int active{};
+                    std::vector<int> stack;
+                    bool operator==(const Lane &) const = default;
+            };
+            const auto invert = [](Lane &lane) {
+                // laneActive=activeStack[depth-1]&&!laneActive
+                if (lane.stack.empty() || (lane.active != kTrue && lane.active != kFalse))
+                    return false;
+                lane.active = lane.active == kTrue ? kFalse : lane.stack.back();
+                return true;
+            };
+            const auto pop = [](Lane &lane, unsigned count) {
+                if (count > lane.stack.size())
+                    return false;
+                if (count) {
+                    lane.active = lane.stack[lane.stack.size() - count];
+                    lane.stack.resize(lane.stack.size() - count);
+                }
+                return true;
+            };
+            // Applies a clause's stack effects as emitted without jumps. Guarded and ALU clauses
+            // read the mask on entry (a push before the ALU body leaves it unchanged).
+            const auto step = [&](Lane &lane, const Op &op) {
+                switch (op.kind) {
+                    case Op::Alu:
+                        if (op.aluKind == 9)
+                            lane.stack.push_back(lane.active);
+                        if (op.aluKind == 10 || op.aluKind == 11)
+                            return pop(lane, op.aluKind - 9);
+                        return op.aluKind != 15 || invert(lane);
+                    case Op::Push:
+                        lane.stack.push_back(lane.active);
+                        return true;
+                    case Op::Pop:
+                        return pop(lane, op.count);
+                    case Op::Else:
+                        return invert(lane);
+                    default:
+                        return true;
+                }
+            };
+            std::vector<unsigned> depths; // stack depth entering each clause
+            unsigned depth = 0;
+            for (const auto &op: ops) {
+                depths.push_back(depth);
+                const unsigned pushes = op.kind == Op::Push || (op.kind == Op::Alu && op.aluKind == 9);
+                const unsigned pops = op.kind == Op::Pop                                             ? op.count
+                                      : op.kind == Op::Alu && (op.aluKind == 10 || op.aluKind == 11) ? op.aluKind - 9
+                                                                                                     : 0;
+                if (depth + pushes < pops || ((op.kind == Op::Else || (op.kind == Op::Alu && op.aluKind == 15)) && !depth))
+                    return false;
+                depth = depth + pushes - pops;
+            }
+            for (std::size_t at = 0; at < ops.size(); ++at) {
+                const auto &op = ops[at];
+                if (op.kind != Op::Jump && op.kind != Op::Else)
+                    continue;
+                depth = depths[at];
+                if (op.target <= at || op.target >= ops.size() || op.count > depth || depths[op.target] != depth - op.count)
+                    return false;
+                Lane falling;
+                for (unsigned k = 0; k < depth; ++k)
+                    falling.stack.push_back(int(k));
+                // JUMP is taken by inactive lanes, ELSE by active ones; both may pop on the way.
+                Lane jumping = falling;
+                jumping.active = op.count ? jumping.stack[depth - op.count] : op.kind == Op::Jump ? kFalse : kTrue;
+                jumping.stack.resize(depth - op.count);
+                // Falling through, the JUMP's lane stays inactive and the ELSE turns the active lane off.
+                falling.active = kFalse;
+                for (auto skipped = at + 1; skipped < op.target; ++skipped) {
+                    const auto kind = ops[skipped].kind;
+                    if (kind == Op::Opaque || ((kind == Op::Guarded || kind == Op::Alu) && falling.active != kFalse) || !step(falling, ops[skipped]))
+                        return false;
+                }
+                // From the target on both lanes run the same clauses: only stack moves may come
+                // before they agree. Paths that never agree are never read again.
+                for (auto next = std::size_t(op.target); next < ops.size() && jumping != falling; ++next) {
+                    const auto kind = ops[next].kind;
+                    if ((kind != Op::Push && kind != Op::Pop) || !step(jumping, ops[next]) || !step(falling, ops[next]))
+                        return false;
+                }
+            }
+            return true;
+        }
     } // namespace
 
     static FragmentShader lowerShader(const Program &program, std::span<const TextureType> resourceTypes, bool vertexStage,
@@ -603,7 +729,7 @@ namespace Core::Gfx::Latte {
                 body += std::format("r[{}][{}]={};\n", frontFaceRegister, frontFaceChannel,
                                     frontFace & 0x800 ? "uintBitsToFloat(gl_FrontFacing ? 1u : 0u)" : "(gl_FrontFacing ? 1.0 : -1.0)");
             if (vertexStage)
-                body += "vec4 position=vec4(0.0,0.0,0.0,1.0); vec4 parameters[32]; for(int i=0;i<32;++i) parameters[i]=vec4(0.0);\n";
+                body += "vec4 position=vec4(0.0,0.0,0.0,1.0);\n";
             body += "vec4 pv=vec4(0.0); float ps=0.0; float exportAlpha=1.0;\nbool pred=true,laneActive=true,wroteOutput=false,killed=false; bool activeStack[32]; uint "
                     "pc=0u;\n";
             bool exported = false, terminated = false, ignoredColorExports = false;
@@ -627,6 +753,7 @@ namespace Core::Gfx::Latte {
             std::vector<std::pair<unsigned, unsigned>> jumpTargets;
             const auto &words = program.words;
             const auto externalResults = externalResultReads(program);
+            const bool fallThrough = jumpsFallThrough(words);
             for (std::size_t cf = 0; cf + 1 < words.size(); cf += 2) {
                 const auto w0 = words[cf], w1 = words[cf + 1];
                 if (const auto incoming = incomingWholeQuadWrites.find(cf / 2); incoming != incomingWholeQuadWrites.end())
@@ -634,7 +761,7 @@ namespace Core::Gfx::Latte {
                 if (const auto incoming = incomingUniformValues.find(cf / 2); incoming != incomingUniformValues.end())
                     uniformValues.merge(incoming->second);
                 entryDepth.push_back(depth);
-                body += std::format("if(pc<={}u) {{\n", cf / 2);
+                body += fallThrough ? std::string("{\n") : std::format("if(pc<={}u) {{\n", cf / 2);
                 const auto push = [&] {
                     maskedControl = true;
                     if (depth == 32)
@@ -1033,7 +1160,7 @@ namespace Core::Gfx::Latte {
                         if ((w0 & ~word0Mask) || (w1 & ~word1Mask) || !((type == 1 && target == 60) || (type == 2 && target < 32)))
                             throw std::runtime_error("unsupported vertex export addressing or target");
                         const auto reg = std::format("r[{}]", (w0 >> 15) & 127);
-                        const auto dst = type == 1 ? std::string("position") : std::format("parameters[{}]", target);
+                        const auto dst = type == 1 ? std::string("position") : std::format("param{}", target);
                         bool writesComponent = false;
                         body += "if(laneActive) {\n";
                         for (unsigned channel = 0; channel < 4; ++channel) {
@@ -1126,13 +1253,18 @@ namespace Core::Gfx::Latte {
                             maskUniform = maskUniform && uniformMaskStack[depth - 1];
                             allActive = false;
                         }
-                        body += op == 0x0A ? "if(!laneActive) {\n" : "if(laneActive) {\n";
-                        if (count)
-                            body += std::format("laneActive=activeStack[{}];\n", depth - count);
-                        body += std::format("pc={}u;\n}}", w0);
-                        if (op == 0x0D)
-                            body += std::format(" else {{ laneActive=activeStack[{}]&&!laneActive; }}", depth - 1);
-                        body += "\n";
+                        if (fallThrough) {
+                            if (op == 0x0D)
+                                body += std::format("laneActive=activeStack[{}]&&!laneActive;\n", depth - 1);
+                        } else {
+                            body += op == 0x0A ? "if(!laneActive) {\n" : "if(laneActive) {\n";
+                            if (count)
+                                body += std::format("laneActive=activeStack[{}];\n", depth - count);
+                            body += std::format("pc={}u;\n}}", w0);
+                            if (op == 0x0D)
+                                body += std::format(" else {{ laneActive=activeStack[{}]&&!laneActive; }}", depth - 1);
+                            body += "\n";
+                        }
                     } else {
                         // R700 POP never jumps; its address field is ignored.
                         // Retain strict PUSH handling until its reconvergence fields are modeled.
@@ -1206,10 +1338,12 @@ namespace Core::Gfx::Latte {
                             "vec4 srgbToLinear4(vec4 c) { return mix(c/12.92,pow((c+0.055)/1.055,vec4(2.4)),greaterThan(c,vec4(0.04045))); }\n"
                             "float minReference(float a,float b) { return isnan(a) ? b : isnan(b) ? a : min(a,b); }\n"
                             "float maxReference(float a,float b) { return isnan(a) ? b : isnan(b) ? a : max(a,b); }\n"
-                            "float roundEvenReference(float x) { if(isnan(x)||isinf(x)) return x; float v=roundEven(x); "
-                            "return v==0.0 ? uintBitsToFloat(floatBitsToUint(x)&2147483648u) : v; }\n"
-                            "float truncReference(float x) { if(isnan(x)||isinf(x)) return x; float v=trunc(x); "
-                            "return v==0.0 ? uintBitsToFloat(floatBitsToUint(x)&2147483648u) : v; }\n"
+                            // Selects, not early returns: every call is inlined, and drivers compile
+                            // the branches of a long vertex program noticeably slower.
+                            "float roundEvenReference(float x) { float v=roundEven(x); "
+                            "return isnan(x)||isinf(x) ? x : v==0.0 ? uintBitsToFloat(floatBitsToUint(x)&2147483648u) : v; }\n"
+                            "float truncReference(float x) { float v=trunc(x); "
+                            "return isnan(x)||isinf(x) ? x : v==0.0 ? uintBitsToFloat(floatBitsToUint(x)&2147483648u) : v; }\n"
                             "float sqrtReference(float x) { if(isnan(x)) return x; if(x<0.0) return uintBitsToFloat(2143289344u); "
                             "if(x==0.0||isinf(x)) return x; return sqrt(x); }\n"
                             "float logReference(float x) { if(isnan(x)) return x; if(x==0.0) return uintBitsToFloat(4286578688u); "
@@ -1346,6 +1480,19 @@ vec3 cubeDirectionReference(vec3 coord) {
                     for (const auto &instruction: group)
                         for (unsigned operand = 0; operand < (instruction.op3 ? 3u : 2u); ++operand)
                             dynamicGpr |= instruction.src[operand].rel && instruction.src[operand].sel < 128;
+            // One variable per exported parameter, not an array the interface copies index
+            // dynamically: drivers keep such arrays in memory and compile them much slower.
+            std::string parameterChoice;
+            if (vertexStage) {
+                std::string parameters;
+                for (unsigned target = 0; target < 32; ++target)
+                    if (result.parameterMask >> target & 1) {
+                        parameters += std::format("vec4 param{}=vec4(0.0);\n", target);
+                        parameterChoice += std::format("p=={} ? param{} : ", target, target);
+                    }
+                body.insert(body.find('\n') + 1, parameters);
+            }
+            parameterChoice += "vec4(0.0)";
             if (dynamicGpr)
                 body.insert(body.find('\n') + 1, "vec4 r[128]; for(int i=0;i<128;++i) r[i]=vec4(0.0);\n");
             else
@@ -1363,8 +1510,8 @@ vec3 cubeDirectionReference(vec3 coord) {
     vec2 screen=viewport.window.xy+(ndc*vec2(1.0,-1.0)+vec2(1.0))*viewport.window.zw;
     windowDepth=(viewport.depth.x+viewport.depth.y)*0.5+(position.z/divisor)*(viewport.depth.y-viewport.depth.x)*0.5;
     gl_Position=wroteOutput ? vec4((screen*viewport.scale-vec2(1.0))*divisor,viewport.depthEnabled!=0.0 ? windowDepth*divisor : 0.0,divisor) : vec4(2.0,2.0,2.0,1.0);
-    vec4 inputs[16]; for(int i=0;i<16;++i) { int p=viewport.inputParams[i/4][i%4]; inputs[i]=p>=0 ? parameters[p] : vec4(0.0); }
-)" + interfaceCopies() + "}\n";
+    vec4 inputs[16]; for(int i=0;i<16;++i) { int p=viewport.inputParams[i/4][i%4]; inputs[i]=)" +
+                                 parameterChoice + "; }\n" + interfaceCopies() + "}\n";
             else
                 result.source += "if(!wroteOutput||killed) discard;\n}\n";
         } catch (const std::runtime_error &error) {
