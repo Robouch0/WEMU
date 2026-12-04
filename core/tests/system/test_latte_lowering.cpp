@@ -3558,8 +3558,8 @@ TEST(VulkanPointsTest, AlphaTestDiscardsFragmentsBeforeTheyWrite)
     points[0].inputs[0] = {1.f, 0.f, 0.f, .25f};
     points[1].inputs[0] = {0.f, 1.f, 0.f, .75f};
     VulkanRasterBackend backend;
-    for (const auto [function, first, second]: {std::tuple{4u, false, true}, std::tuple{1u, true, false}, std::tuple{7u, true, true},
-                                                std::tuple{0u, false, false}}) {
+    for (const auto [function, first, second]:
+         {std::tuple{4u, false, true}, std::tuple{1u, true, false}, std::tuple{7u, true, true}, std::tuple{0u, false, false}}) {
         SCOPED_TRACE(std::format("function={}", function));
         std::vector<std::uint8_t> target(2 * 4, 9);
         RasterDraw draw{shader, points, {}, {}, target, 2, 1, 2, {0, 0, 2, 1}, 15, {}};

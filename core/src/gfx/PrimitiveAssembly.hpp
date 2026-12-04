@@ -66,9 +66,8 @@ namespace Core::Gfx {
             if (end < indices.size() && indices[end] != restart)
                 continue;
             const auto run = indices.subspan(start, end - start);
-            assembleTriangles(mode, std::uint32_t(run.size()), [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
-                list.insert(list.end(), {run[a], run[b], run[c]});
-            });
+            assembleTriangles(mode, std::uint32_t(run.size()),
+                              [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) { list.insert(list.end(), {run[a], run[b], run[c]}); });
             start = end + 1;
         }
         return list;

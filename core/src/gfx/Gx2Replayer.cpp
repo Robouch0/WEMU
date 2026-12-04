@@ -4462,8 +4462,8 @@ namespace Core::Gfx {
                         facing = front ? 1.0f : -1.0f;
                     inputCount = std::max(inputCount, reg + 1);
                 }
-                auto pixel = LatteVsInterp::runPixel(*pixelProgram, std::span(inputs).first(inputCount), m_psRegs, 64, pixelSample,
-                                                     pixelConstants, pixelGather, pixelFetch, colorExport);
+                auto pixel = LatteVsInterp::runPixel(*pixelProgram, std::span(inputs).first(inputCount), m_psRegs, 64, pixelSample, pixelConstants,
+                                                     pixelGather, pixelFetch, colorExport);
                 if (pixel.colorValid && !pixel.discarded && !depthCompare(pixel.exportAlpha, alphaReference, alphaFunction))
                     pixel.discarded = true;
                 *output = pixel;
@@ -4665,13 +4665,16 @@ namespace Core::Gfx {
             std::string feedback;
             for (unsigned slot = 0; slot < m_vertexTextures.size(); ++slot)
                 if (vertexFeedback(m_vertexTextures[slot]))
-                    feedback += std::format(" t{}={:08X}:dim{}:{}x{}:fmt{:X}", slot, m_vertexTextures[slot].imagePtr, m_vertexTextures[slot].dimension,
-                                            m_vertexTextures[slot].width, m_vertexTextures[slot].height, m_vertexTextures[slot].format);
+                    feedback +=
+                            std::format(" t{}={:08X}:dim{}:{}x{}:fmt{:X}", slot, m_vertexTextures[slot].imagePtr, m_vertexTextures[slot].dimension,
+                                        m_vertexTextures[slot].width, m_vertexTextures[slot].height, m_vertexTextures[slot].format);
             Utils::Log::error("[NATIVE_GATE] split_bias={} stencil={} multi={} inputs={} dim={} mip={} slice={} pitch={} vertex_program={} "
                               "vertex_feedback={}",
                               splitBias, m_stencilTest, m_multiWriteEnable, m_pixelInputCount, m_color.dimension, m_color.firstMip,
                               m_color.firstSlice, m_color.pitch,
-                              !vertexProgram ? "none" : *vertexProgram ? "lowered" : "unlowered: " + vertexProgram->error,
+                              !vertexProgram   ? "none"
+                              : *vertexProgram ? "lowered"
+                                               : "unlowered: " + vertexProgram->error,
                               feedback.empty() ? "none" : feedback);
             if (m_depthTest && !drawDepth)
                 Utils::Log::error("[NATIVE_GATE_DEPTH] size={}x{} pitch={} bytes={} dim={} depth={} aa={} mip={} slice={} tile={} swizzle={:X}",
@@ -5686,8 +5689,9 @@ namespace Core::Gfx {
                             }
                     if (!surface.sliceCount || layers.size() != surface.sliceCount) {
                         supported = false;
-                        unsupportedReason = std::format("depth array view ptr={:08X} {}x{} slices={}+{} of {} fmt={:X}", surface.imagePtr, surface.width,
-                                                        surface.height, surface.firstSlice, surface.sliceCount, surface.depth, surface.format);
+                        unsupportedReason =
+                                std::format("depth array view ptr={:08X} {}x{} slices={}+{} of {} fmt={:X}", surface.imagePtr, surface.width,
+                                            surface.height, surface.firstSlice, surface.sliceCount, surface.depth, surface.format);
                         break;
                     }
                     textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler],
@@ -5717,10 +5721,10 @@ namespace Core::Gfx {
                     auto *depthTexture = depthBacking(surface, !residentTextures);
                     if (!depthTexture) {
                         supported = false;
-                        unsupportedReason = std::format("depth texture view ptr={:08X} {}x{} pitch={} dim={} depth={} mip={}/{} slice={}/{} fmt={:X} aa={}",
-                                                        surface.imagePtr, surface.width, surface.height, surface.pitch, surface.dimension,
-                                                        surface.depth, surface.firstMip, surface.mipCount, surface.firstSlice, surface.sliceCount,
-                                                        surface.format, surface.aa);
+                        unsupportedReason =
+                                std::format("depth texture view ptr={:08X} {}x{} pitch={} dim={} depth={} mip={}/{} slice={}/{} fmt={:X} aa={}",
+                                            surface.imagePtr, surface.width, surface.height, surface.pitch, surface.dimension, surface.depth,
+                                            surface.firstMip, surface.mipCount, surface.firstSlice, surface.sliceCount, surface.format, surface.aa);
                         break;
                     }
                     textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
@@ -6244,7 +6248,8 @@ namespace Core::Gfx {
                     }();
                     const bool compare = interval && m_presentCount >= verifyFrom && m_nativeDraws % interval == 0 &&
                                          (verifyFrame < 0 || m_presentCount == unsigned(verifyFrame)) &&
-                                         (verifyDraws.first < 0 || (m_stats.draws >= unsigned(verifyDraws.first) && m_stats.draws <= unsigned(verifyDraws.second))) &&
+                                         (verifyDraws.first < 0 ||
+                                          (m_stats.draws >= unsigned(verifyDraws.first) && m_stats.draws <= unsigned(verifyDraws.second))) &&
                                          (!verifyShader || shaderHash(psProgram()) == *verifyShader);
                     ++m_nativeDraws;
                     if (compare) {
@@ -6297,7 +6302,8 @@ namespace Core::Gfx {
                                 }
                             }
                             if (const auto *directory = std::getenv("WEMU_NATIVE_VERIFY_DIR")) {
-                                if (auto *file = std::fopen(std::format("{}/verify_frame{}_draw{}_ps.hex", directory, m_presentCount, m_stats.draws).c_str(), "w")) {
+                                if (auto *file = std::fopen(
+                                            std::format("{}/verify_frame{}_draw{}_ps.hex", directory, m_presentCount, m_stats.draws).c_str(), "w")) {
                                     for (const auto word: psProgram())
                                         std::fprintf(file, "%08X\n", word);
                                     std::fclose(file);
@@ -6345,8 +6351,8 @@ namespace Core::Gfx {
                             }
                             if (const auto *directory = std::getenv("WEMU_NATIVE_VERIFY_DIR"))
                                 for (const auto native: {false, true})
-                                    if (auto *file = std::fopen(std::format("{}/verify_{}_frame{}_draw{}.ppm", directory, native ? "native" : "reference",
-                                                                            m_presentCount, m_stats.draws)
+                                    if (auto *file = std::fopen(std::format("{}/verify_{}_frame{}_draw{}.ppm", directory,
+                                                                            native ? "native" : "reference", m_presentCount, m_stats.draws)
                                                                         .c_str(),
                                                                 "wb")) {
                                         std::fprintf(file, "P6\n%u %u\n255\n", m_color.width, m_color.height);
@@ -6401,8 +6407,8 @@ namespace Core::Gfx {
                                     dump("software", target);
                                     dump("native", result->rgba.data());
                                     // The shader words, for wemu_shader_lower.
-                                    if (auto *file = std::fopen(std::format("{}/native_verify_{}_{}_ps.hex", dir, m_presentCount, m_stats.draws).c_str(),
-                                                                "w")) {
+                                    if (auto *file = std::fopen(
+                                                std::format("{}/native_verify_{}_{}_ps.hex", dir, m_presentCount, m_stats.draws).c_str(), "w")) {
                                         for (const auto word: psProgram())
                                             std::fprintf(file, "%08X\n", word);
                                         std::fclose(file);
@@ -6608,8 +6614,8 @@ namespace Core::Gfx {
                     const auto &sampler = m_pixelSamplers[binding.sampler];
                     Utils::Log::error("[NATIVETEX] resource={} sampler={} image={:08X} size={}x{} dim={} fmt={:X} mip={}/{} slice={} aa={} "
                                       "feedback={} tile={} pitch={} image_bytes={} regs={:08X},{:08X},{:08X}",
-                                      binding.resource, binding.sampler, texture.imagePtr, texture.width, texture.height, texture.dimension, texture.format,
-                                      texture.firstMip, texture.mipCount, texture.firstSlice, texture.aa,
+                                      binding.resource, binding.sampler, texture.imagePtr, texture.width, texture.height, texture.dimension,
+                                      texture.format, texture.firstMip, texture.mipCount, texture.firstSlice, texture.aa,
                                       makeSurfaceKey(texture) == makeSurfaceKey(m_color), texture.tileMode, texture.pitch, texture.imageSize,
                                       sampler.regs[0], sampler.regs[1], sampler.regs[2]);
                 }

@@ -1217,7 +1217,12 @@ namespace {
             return {};
         const std::uint64_t base = cpu.m_memory.read<std::uint32_t>(surface + (level ? 0x2C : 0x24));
         const std::uint64_t address = base + layout->offset + std::uint64_t(layout->sliceSize) * slice;
-        SurfacePlane plane{std::uint32_t(address), layout->sliceSize, layout->width, layout->height, layout->pitch, layout->tileMode,
+        SurfacePlane plane{std::uint32_t(address),
+                           layout->sliceSize,
+                           layout->width,
+                           layout->height,
+                           layout->pitch,
+                           layout->tileMode,
                            cpu.m_memory.read<std::uint32_t>(surface + 0x34)};
         if (!base || !plane.size || plane.pitch < plane.width || address + plane.size > 0x100000000ull || !cpu.m_memory.hostPtr(plane.address) ||
             !cpu.m_memory.hostPtr(plane.address + plane.size - 1))

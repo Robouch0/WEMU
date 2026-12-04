@@ -208,7 +208,7 @@ namespace Core::Gfx {
         }
         unsigned imageElementBytes(VkFormat format)
         {
-            return format == VK_FORMAT_R32G32B32A32_SFLOAT                                            ? 16u
+            return format == VK_FORMAT_R32G32B32A32_SFLOAT                                        ? 16u
                    : format == VK_FORMAT_R32G32_SFLOAT || format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u
                    : format == VK_FORMAT_R16_SFLOAT                                               ? 2u
                                                                                                   : 4u;
@@ -5337,12 +5337,11 @@ void main() {{
             const auto compressedFormat = blockVkFormat(texture.blockFormat);
             const bool compressed = texture.blockFormat != TextureBlockFormat::None;
             if ((!compressed && !texture.blocks.empty()) ||
-                (compressed &&
-                 (compressedFormat == VK_FORMAT_UNDEFINED || array || texture.rendered || !texture.unorm8.empty() || !texture.rgba32.empty() ||
-                  !texture.r32.empty() || !texture.r32Bytes.empty() || !texture.rgba32Bytes.empty() || !texture.rg32Bytes.empty() ||
-                  !texture.halfBytes.empty() || !texture.r11g11b10Bytes.empty() ||
-                  texture.blocks.size() !=
-                          std::uint64_t((texture.width + 3) / 4) * ((texture.height + 3) / 4) * blockElementBytes(compressedFormat))))
+                (compressed && (compressedFormat == VK_FORMAT_UNDEFINED || array || texture.rendered || !texture.unorm8.empty() ||
+                                !texture.rgba32.empty() || !texture.r32.empty() || !texture.r32Bytes.empty() || !texture.rgba32Bytes.empty() ||
+                                !texture.rg32Bytes.empty() || !texture.halfBytes.empty() || !texture.r11g11b10Bytes.empty() ||
+                                texture.blocks.size() !=
+                                        std::uint64_t((texture.width + 3) / 4) * ((texture.height + 3) / 4) * blockElementBytes(compressedFormat))))
                 return reject("Invalid compressed base texture snapshot");
             if (cube && (texture.width != texture.height || texture.layers % 6))
                 return reject("Invalid cube texture dimensions or face count");
@@ -5388,7 +5387,8 @@ void main() {{
                 (!halfFloatFormat(texture.halfFormat) || !texture.unorm8.empty() || !texture.rgba32.empty() || !texture.r32.empty() ||
                  !texture.r32Bytes.empty() || !texture.rgba32Bytes.empty() || !texture.rg32Bytes.empty() || !texture.r11g11b10Bytes.empty() ||
                  texture.halfPitch < texture.width ||
-                 std::uint64_t(texture.halfPitch) * texture.height * texture.layers * colorElementBytes(texture.halfFormat) > texture.halfBytes.size()))
+                 std::uint64_t(texture.halfPitch) * texture.height * texture.layers * colorElementBytes(texture.halfFormat) >
+                         texture.halfBytes.size()))
                 return reject("Invalid half-float texture snapshot");
             if (!texture.rg32Bytes.empty() &&
                 (!texture.unorm8.empty() || !texture.rgba32.empty() || !texture.r32.empty() || !texture.r32Bytes.empty() ||
@@ -5584,47 +5584,48 @@ void main() {
         const auto fragmentVariant = unsigned(biasedDepth) | (quantizedDepth ? draw.depth.format == DepthFormat::UNorm16 ? 2u : 4u : 0u) |
                                      (alphaTested ? (draw.alphaTest.function + 1) << 3 : 0u);
         const auto alphaKey = alphaTested ? std::bit_cast<std::uint32_t>(draw.alphaTest.reference) : 0u;
-        const auto fragment = cachedModule(draw.shader.sourceHash ? mixKey(mixKey(mixKey(0x4653, draw.shader.sourceHash), fragmentVariant), alphaKey) : 0, [&] {
-            std::string_view fragmentView = draw.shader.source;
-            std::string fragmentSource;
-            if (alphaTested) {
-                // The fixed-function alpha test runs on the exported color before any write.
-                constexpr const char *compare[]{"false", "<", "==", "<=", ">", "!=", ">="};
-                const auto reference = std::format("uintBitsToFloat({}u)", std::bit_cast<std::uint32_t>(draw.alphaTest.reference));
-                const auto test = draw.alphaTest.function == 0
-                                          ? std::string("if(wroteOutput) discard;\n")
-                                          : std::format("if(wroteOutput&&!(exportAlpha{}{})) discard;\n", compare[draw.alphaTest.function], reference);
-                fragmentSource = draw.shader.source;
-                if (const auto end = fragmentSource.rfind("if(!wroteOutput||killed) discard;"); end != std::string::npos)
-                    fragmentSource.insert(end, test);
-                fragmentView = fragmentSource;
-            }
-            if (biasedDepth) {
-                if (fragmentSource.empty())
-                    fragmentSource = draw.shader.source;
-                fragmentSource.insert(fragmentSource.find('\n') + 1,
-                                      "layout(push_constant) uniform Bias { layout(offset=112) vec4 value; } bias;\n"
-                                      "float biasedDepth() { float slope=max(abs(dFdx(gl_FragCoord.z)),abs(dFdy(gl_FragCoord.z))); "
-                                      "float b=bias.value.x+bias.value.y*slope; "
-                                      "if(bias.value.z>0.0) b=min(b,bias.value.z); else if(bias.value.z<0.0) b=max(b,bias.value.z); "
-                                      "return clamp(gl_FragCoord.z+b,0.0,1.0); }\n");
-                const auto initial = fragmentSource.find("gl_FragDepth=gl_FragCoord.z;");
-                if (initial != std::string::npos)
-                    fragmentSource.replace(initial, std::string("gl_FragDepth=gl_FragCoord.z;").size(), "gl_FragDepth=biasedDepth();");
-                else
-                    fragmentSource.insert(fragmentSource.find("void main() {") + std::string("void main() {").size(),
-                                          "\ngl_FragDepth=biasedDepth();\n");
-                fragmentView = fragmentSource;
-            }
-            if (quantizedDepth) {
-                // Direct draws store fixed-point depth from the fragment shader instead of the bundle
-                // quantization pass (three full-surface copies per draw). Rounding matches that pass;
-                // the depth test then compares quantized incoming values, as fixed-point hardware does.
-                if (fragmentSource.empty())
-                    fragmentSource = draw.shader.source;
-                const bool writesDepth = fragmentSource.find("gl_FragDepth=") != std::string::npos;
-                const auto maximum = draw.depth.format == DepthFormat::UNorm16 ? "65535u" : "16777215u";
-                fragmentSource.insert(fragmentSource.find('\n') + 1, std::format(R"(float wemuQuantizedDepth(float depth) {{
+        const auto fragment =
+                cachedModule(draw.shader.sourceHash ? mixKey(mixKey(mixKey(0x4653, draw.shader.sourceHash), fragmentVariant), alphaKey) : 0, [&] {
+                    std::string_view fragmentView = draw.shader.source;
+                    std::string fragmentSource;
+                    if (alphaTested) {
+                        // The fixed-function alpha test runs on the exported color before any write.
+                        constexpr const char *compare[]{"false", "<", "==", "<=", ">", "!=", ">="};
+                        const auto reference = std::format("uintBitsToFloat({}u)", std::bit_cast<std::uint32_t>(draw.alphaTest.reference));
+                        const auto test = draw.alphaTest.function == 0 ? std::string("if(wroteOutput) discard;\n")
+                                                                       : std::format("if(wroteOutput&&!(exportAlpha{}{})) discard;\n",
+                                                                                     compare[draw.alphaTest.function], reference);
+                        fragmentSource = draw.shader.source;
+                        if (const auto end = fragmentSource.rfind("if(!wroteOutput||killed) discard;"); end != std::string::npos)
+                            fragmentSource.insert(end, test);
+                        fragmentView = fragmentSource;
+                    }
+                    if (biasedDepth) {
+                        if (fragmentSource.empty())
+                            fragmentSource = draw.shader.source;
+                        fragmentSource.insert(fragmentSource.find('\n') + 1,
+                                              "layout(push_constant) uniform Bias { layout(offset=112) vec4 value; } bias;\n"
+                                              "float biasedDepth() { float slope=max(abs(dFdx(gl_FragCoord.z)),abs(dFdy(gl_FragCoord.z))); "
+                                              "float b=bias.value.x+bias.value.y*slope; "
+                                              "if(bias.value.z>0.0) b=min(b,bias.value.z); else if(bias.value.z<0.0) b=max(b,bias.value.z); "
+                                              "return clamp(gl_FragCoord.z+b,0.0,1.0); }\n");
+                        const auto initial = fragmentSource.find("gl_FragDepth=gl_FragCoord.z;");
+                        if (initial != std::string::npos)
+                            fragmentSource.replace(initial, std::string("gl_FragDepth=gl_FragCoord.z;").size(), "gl_FragDepth=biasedDepth();");
+                        else
+                            fragmentSource.insert(fragmentSource.find("void main() {") + std::string("void main() {").size(),
+                                                  "\ngl_FragDepth=biasedDepth();\n");
+                        fragmentView = fragmentSource;
+                    }
+                    if (quantizedDepth) {
+                        // Direct draws store fixed-point depth from the fragment shader instead of the bundle
+                        // quantization pass (three full-surface copies per draw). Rounding matches that pass;
+                        // the depth test then compares quantized incoming values, as fixed-point hardware does.
+                        if (fragmentSource.empty())
+                            fragmentSource = draw.shader.source;
+                        const bool writesDepth = fragmentSource.find("gl_FragDepth=") != std::string::npos;
+                        const auto maximum = draw.depth.format == DepthFormat::UNorm16 ? "65535u" : "16777215u";
+                        fragmentSource.insert(fragmentSource.find('\n') + 1, std::format(R"(float wemuQuantizedDepth(float depth) {{
     const uint maximum={0};
     float value=clamp(depth,0.0,1.0);
     float scaled=value*float(maximum+1u);
@@ -5638,13 +5639,13 @@ void main() {
     return uintBitsToFloat((exponent<<23)|(significand&0x7fffffu));
 }}
 )",
-                                                                                 maximum));
-                fragmentSource.insert(fragmentSource.rfind('}'),
-                                      std::format("gl_FragDepth=wemuQuantizedDepth({});\n", writesDepth ? "gl_FragDepth" : "gl_FragCoord.z"));
-                fragmentView = fragmentSource;
-            }
-            return m_impl->compiler.compile(ShaderStage::Fragment, fragmentView);
-        });
+                                                                                         maximum));
+                        fragmentSource.insert(fragmentSource.rfind('}'),
+                                              std::format("gl_FragDepth=wemuQuantizedDepth({});\n", writesDepth ? "gl_FragDepth" : "gl_FragCoord.z"));
+                        fragmentView = fragmentSource;
+                    }
+                    return m_impl->compiler.compile(ShaderStage::Fragment, fragmentView);
+                });
         if (!*vertex || !*fragment) {
             m_impl->error = !*vertex ? vertex->error : fragment->error;
             return std::nullopt;
@@ -5952,11 +5953,11 @@ void main() {
                 };
                 uploaded.components = {channel(0), channel(1), channel(2), channel(3)};
                 const bool packed = textureFormat == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-                uploaded.snapshot = packed                         ? std::as_bytes(texture.r11g11b10Bytes)
+                uploaded.snapshot = packed                       ? std::as_bytes(texture.r11g11b10Bytes)
                                     : !texture.rg32Bytes.empty() ? std::as_bytes(texture.rg32Bytes)
                                     : !texture.halfBytes.empty() ? std::as_bytes(texture.halfBytes)
                                                                  : std::as_bytes(texture.rgba32Bytes);
-                uploaded.sourcePitch = packed                         ? std::size_t(texture.r11g11b10Pitch) * 4
+                uploaded.sourcePitch = packed                       ? std::size_t(texture.r11g11b10Pitch) * 4
                                        : !texture.rg32Bytes.empty() ? std::size_t(texture.rg32Pitch) * 8
                                        : !texture.halfBytes.empty() ? std::size_t(texture.halfPitch) * colorElementBytes(texture.halfFormat)
                                                                     : std::size_t(texture.rgba32Pitch) * 16;
