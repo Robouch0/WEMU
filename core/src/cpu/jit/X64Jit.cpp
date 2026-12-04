@@ -132,6 +132,9 @@ namespace Core::Jit {
             {
                 if (!buffer.valid())
                     return false;
+                // Growing the maps rehashes every block at once, a frame-long stall with 100k blocks.
+                blocks.reserve(kBlockSlots);
+                unlinked.reserve(kBlockSlots);
                 table = reinterpret_cast<TableEntry *>(buffer.data());
                 slots = reinterpret_cast<BlockSlot *>(buffer.data() + kTableBytes);
                 context.gprBase = reinterpret_cast<std::uint8_t *>(&cpu.m_gpr[0]);
@@ -400,7 +403,7 @@ namespace Core::Jit {
                            std::format("ppc_{:08x}+{:08x}_{}_cold", guestPc, guestPc + index * kInstructionBytes,
                                        index < instrs.size() ? instructionIDToString(instrs[index].id) : "exit"));
             }
-        } else {
+        } else if (d.perfMap) {
             d.name(block.code, hotSize, std::format("ppc_{:08x}", pc + Memory::ApplicationCode));
             d.name(block.code + coldOffset, coldSize, std::format("ppc_{:08x}_cold", pc + Memory::ApplicationCode));
         }

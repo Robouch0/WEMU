@@ -264,6 +264,11 @@ namespace Core {
                     bool store{false}; // may write guest memory: leave the block if it hit decoded code
                     InstructionID id{};
             };
+            // Dispatches of a decoded block before the x86-64 recompiler compiles it. Compiling a
+            // block costs about as much as interpreting it a hundred times, and code that runs a few
+            // times on a new path (the setup of a move or an effect) arrived in bursts of thousands
+            // of blocks within one frame.
+            static constexpr std::uint32_t kCompileAfterVisits = 16;
             struct Block {
                     std::vector<DecodedInstr> instrs; // straight-line run, terminator (branch) last
                     // Guest-order words of every validated instruction (instrs plus native lookahead),
@@ -279,6 +284,7 @@ namespace Core {
                             std::uint64_t generation{};
                     };
                     mutable std::array<Successor, 2> successors{};
+                    mutable std::uint32_t jitVisits{}; // dispatches while not compiled, up to kCompileAfterVisits
 #ifdef WEMU_HAS_LLVM
                     std::vector<std::uint32_t> nativeWords; // supported prefix, empty when not eligible
                     mutable Ppc::NativeBinding nativeCode; // Cache invalidation expires this binding.
