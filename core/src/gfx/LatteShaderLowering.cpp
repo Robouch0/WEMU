@@ -1054,7 +1054,7 @@ namespace Core::Gfx::Latte {
                 } else {
                     constexpr auto controlMask = (1u << 21) | (127u << 23) | (1u << 31);
                     if ((op != CF_NOP && op != CF_RETURN && !(vertexStage && op == CF_CALL_FS)) || w0 || (w1 & ~controlMask))
-                        throw std::runtime_error("unsupported control flow");
+                        throw std::runtime_error(std::format("unsupported control flow: cf={} op={:#x} words={:08X},{:08X}", cf / 2, op, w0, w1));
                 }
                 body += "}\n";
                 if (cfEop(w1) || op == CF_RETURN) {
