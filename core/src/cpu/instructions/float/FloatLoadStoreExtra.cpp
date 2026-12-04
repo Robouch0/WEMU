@@ -80,6 +80,12 @@ namespace Core::Instruction {
         const std::uint32_t ea = (i.ra == 0 ? 0 : cpu.m_gpr[i.ra]) + cpu.m_gpr[i.rb];
         cpu.m_fpr[i.frt] = loadDouble(cpu, ea);
     }
+    void LFDUX(Interpreter &cpu, const EncodedInstruction &i)
+    {
+        const std::uint32_t ea = cpu.m_gpr[i.ra] + cpu.m_gpr[i.rb];
+        cpu.m_fpr[i.frt] = loadDouble(cpu, ea);
+        cpu.m_gpr[i.ra] = ea;
+    }
 
     // ---- Stores ----
     void STFS(Interpreter &cpu, const EncodedInstruction &i) { storeSingle(cpu, dform(cpu, i), cpu.m_fpr[i.frt]); }
@@ -111,6 +117,12 @@ namespace Core::Instruction {
     {
         const std::uint32_t ea = (i.ra == 0 ? 0 : cpu.m_gpr[i.ra]) + cpu.m_gpr[i.rb];
         storeDouble(cpu, ea, cpu.m_fpr[i.frt]);
+    }
+    void STFDUX(Interpreter &cpu, const EncodedInstruction &i)
+    {
+        const std::uint32_t ea = cpu.m_gpr[i.ra] + cpu.m_gpr[i.rb];
+        storeDouble(cpu, ea, cpu.m_fpr[i.frt]);
+        cpu.m_gpr[i.ra] = ea;
     }
 
     /** @brief Store Floating-Point as Integer Word Indexed. MEM(EA,4) = low 32 bits of FRS. */

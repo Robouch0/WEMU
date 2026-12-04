@@ -328,6 +328,7 @@ namespace Core::Jit::Arm64 {
             case E_LFD: isDouble = true; break;
             case E_LFDU: isDouble = update = true; break;
             case E_LFDX: isDouble = indexed = true; break;
+            case E_LFDUX: isDouble = indexed = update = true; break;
             case E_STFS: isLoad = false; break;
             case E_STFSU: isLoad = false; update = true; break;
             case E_STFSX: isLoad = false; indexed = true; break;
@@ -335,6 +336,7 @@ namespace Core::Jit::Arm64 {
             case E_STFD: isLoad = false; isDouble = true; break;
             case E_STFDU: isLoad = false; isDouble = update = true; break;
             case E_STFDX: isLoad = false; isDouble = indexed = true; break;
+            case E_STFDUX: isLoad = false; isDouble = indexed = update = true; break;
             case E_STFIWX:
                 // Low word of the FPR bits.
                 effectiveAddress(i, true, false);

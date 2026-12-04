@@ -326,6 +326,9 @@ namespace Core::Jit {
             case E_LFDX:
                 isDouble = indexed = true;
                 break;
+            case E_LFDUX:
+                isDouble = indexed = update = true;
+                break;
             case E_STFS:
                 isLoad = false;
                 break;
@@ -352,6 +355,10 @@ namespace Core::Jit {
             case E_STFDX:
                 isLoad = false;
                 isDouble = indexed = true;
+                break;
+            case E_STFDUX:
+                isLoad = false;
+                isDouble = indexed = update = true;
                 break;
             case E_STFIWX:
                 // Low word of the FPR bits.
