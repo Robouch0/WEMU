@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <unordered_map>
+#include <vector>
 
 #include "CoreinitExtra.hpp"
 #include "cpu/interpreter/Interpreter.hpp"
@@ -45,10 +47,167 @@ namespace {
     constexpr std::uint32_t MEM1_BASE = 0x68000000, MEM1_SIZE = 0x02000000; // 32 MB MEM1 (hardware size; MK8 takes it all)
     constexpr std::uint32_t FG_BASE = 0x6A000000, FG_SIZE = 0x02800000; // 40 MB FG bucket (hardware size)
 
+    // Free blocks in address order. Each node also holds the largest block of its subtree, so
+    // first fit skips every subtree too small for a request: titles fragment a heap into
+    // thousands of blocks and allocate dozens of times per frame, and walking them all cost a
+    // millisecond per frame. The tree is a treap: random priorities keep it balanced.
+    class FreeBlocks {
+        public:
+            void clear()
+            {
+                m_nodes.clear();
+                m_spare.clear();
+                m_root = kNone;
+            }
+            bool contains(std::uint32_t start) const { return find(start) != kNone; }
+            void insert(std::uint32_t start, std::uint32_t length)
+            {
+                const auto [below, above] = split(m_root, start);
+                m_root = merge(merge(below, make(start, length)), above);
+            }
+            void erase(std::uint32_t start)
+            {
+                const auto [below, rest] = split(m_root, start);
+                const auto [found, above] = split(rest, start + 1);
+                if (found != kNone)
+                    m_spare.push_back(found);
+                m_root = merge(below, above);
+            }
+            // The last block starting below `start`, and the first one starting above it.
+            std::optional<std::pair<std::uint32_t, std::uint32_t>> before(std::uint32_t start) const
+            {
+                std::optional<std::pair<std::uint32_t, std::uint32_t>> best;
+                for (auto at = m_root; at != kNone;)
+                    if (m_nodes[at].start < start) {
+                        best.emplace(m_nodes[at].start, m_nodes[at].length);
+                        at = m_nodes[at].right;
+                    } else
+                        at = m_nodes[at].left;
+                return best;
+            }
+            std::optional<std::pair<std::uint32_t, std::uint32_t>> after(std::uint32_t start) const
+            {
+                std::optional<std::pair<std::uint32_t, std::uint32_t>> best;
+                for (auto at = m_root; at != kNone;)
+                    if (m_nodes[at].start > start) {
+                        best.emplace(m_nodes[at].start, m_nodes[at].length);
+                        at = m_nodes[at].left;
+                    } else
+                        at = m_nodes[at].right;
+                return best;
+            }
+            // The lowest (or, `fromTop`, highest) block accepted by `fits`, which must reject
+            // every block shorter than `length`.
+            template<typename Fits>
+            std::optional<std::pair<std::uint32_t, std::uint32_t>> first(std::uint32_t length, bool fromTop, const Fits &fits) const
+            {
+                const auto at = search(m_root, length, fromTop, fits);
+                if (at == kNone)
+                    return std::nullopt;
+                return std::pair{m_nodes[at].start, m_nodes[at].length};
+            }
+            // Visits every block in address order.
+            template<typename Visit>
+            void forEach(const Visit &visit) const
+            {
+                walk(m_root, visit);
+            }
+
+        private:
+            static constexpr std::uint32_t kNone = ~0u;
+            struct Node {
+                    std::uint32_t start, length, largest, priority;
+                    std::uint32_t left{kNone}, right{kNone};
+            };
+            std::vector<Node> m_nodes;
+            std::vector<std::uint32_t> m_spare;
+            std::uint32_t m_root{kNone};
+            std::uint32_t m_seed{0x9E3779B9u};
+
+            std::uint32_t make(std::uint32_t start, std::uint32_t length)
+            {
+                m_seed ^= m_seed << 13;
+                m_seed ^= m_seed >> 17;
+                m_seed ^= m_seed << 5;
+                const Node node{start, length, length, m_seed};
+                if (m_spare.empty()) {
+                    m_nodes.push_back(node);
+                    return std::uint32_t(m_nodes.size() - 1);
+                }
+                const auto at = m_spare.back();
+                m_spare.pop_back();
+                m_nodes[at] = node;
+                return at;
+            }
+            std::uint32_t largest(std::uint32_t at) const { return at == kNone ? 0 : m_nodes[at].largest; }
+            void update(std::uint32_t at)
+            {
+                auto &node = m_nodes[at];
+                node.largest = std::max({node.length, largest(node.left), largest(node.right)});
+            }
+            // Splits into the blocks starting below `start` and the rest.
+            std::pair<std::uint32_t, std::uint32_t> split(std::uint32_t at, std::uint32_t start)
+            {
+                if (at == kNone)
+                    return {kNone, kNone};
+                if (m_nodes[at].start < start) {
+                    const auto [below, above] = split(m_nodes[at].right, start);
+                    m_nodes[at].right = below;
+                    update(at);
+                    return {at, above};
+                }
+                const auto [below, above] = split(m_nodes[at].left, start);
+                m_nodes[at].left = above;
+                update(at);
+                return {below, at};
+            }
+            std::uint32_t merge(std::uint32_t below, std::uint32_t above)
+            {
+                if (below == kNone || above == kNone)
+                    return below == kNone ? above : below;
+                if (m_nodes[below].priority > m_nodes[above].priority) {
+                    m_nodes[below].right = merge(m_nodes[below].right, above);
+                    update(below);
+                    return below;
+                }
+                m_nodes[above].left = merge(below, m_nodes[above].left);
+                update(above);
+                return above;
+            }
+            std::uint32_t find(std::uint32_t start) const
+            {
+                auto at = m_root;
+                while (at != kNone && m_nodes[at].start != start)
+                    at = start < m_nodes[at].start ? m_nodes[at].left : m_nodes[at].right;
+                return at;
+            }
+            template<typename Fits>
+            std::uint32_t search(std::uint32_t at, std::uint32_t length, bool fromTop, const Fits &fits) const
+            {
+                if (at == kNone || m_nodes[at].largest < length)
+                    return kNone;
+                const auto &node = m_nodes[at];
+                if (const auto found = search(fromTop ? node.right : node.left, length, fromTop, fits); found != kNone)
+                    return found;
+                if (node.length >= length && fits(node.start, node.length))
+                    return at;
+                return search(fromTop ? node.left : node.right, length, fromTop, fits);
+            }
+            template<typename Visit>
+            void walk(std::uint32_t at, const Visit &visit) const
+            {
+                if (at == kNone)
+                    return;
+                walk(m_nodes[at].left, visit);
+                visit(m_nodes[at].start, m_nodes[at].length);
+                walk(m_nodes[at].right, visit);
+            }
+    };
+
     struct ExpHeap {
             std::uint32_t dataStart{0};
             std::uint32_t dataEnd{0};
-            std::map<std::uint32_t, std::uint32_t> free; // start -> size, coalesced, address-ordered
+            FreeBlocks free; // coalesced
             std::unordered_map<std::uint32_t, std::uint32_t> used; // start -> size
 
             void init(std::uint32_t start, std::uint32_t end)
@@ -57,20 +216,21 @@ namespace {
                 dataEnd = end;
                 free.clear();
                 used.clear();
-                free[start] = end - start;
+                free.insert(start, end - start);
             }
 
             void carve(std::uint32_t blockStart, std::uint32_t blockSize, std::uint32_t p, std::uint32_t size)
             {
                 free.erase(blockStart);
                 if (p > blockStart)
-                    free[blockStart] = p - blockStart;
+                    free.insert(blockStart, p - blockStart);
                 if (blockStart + blockSize > p + size)
-                    free[p + size] = blockStart + blockSize - (p + size);
+                    free.insert(p + size, blockStart + blockSize - (p + size));
                 used[p] = size;
             }
 
-            // Negative alignment is the Cafe convention for "allocate from the top of the heap".
+            // First fit, like the Cafe allocator. Negative alignment is the Cafe convention for
+            // "allocate from the top of the heap".
             std::uint32_t alloc(std::uint32_t size, std::int32_t alignSigned)
             {
                 const bool fromTop = alignSigned < 0;
@@ -78,28 +238,23 @@ namespace {
                 if (align < 4)
                     align = 4;
                 size = (std::max(size, 1u) + 3) & ~3u;
-
-                if (!fromTop) {
-                    for (const auto &[start, len]: free) {
+                const auto place = [&](std::uint32_t start, std::uint32_t len) {
+                    if (!fromTop) {
                         const std::uint32_t p = (start + align - 1) & ~(align - 1);
-                        if (p + size <= start + len && p + size > p) {
-                            carve(start, len, p, size);
-                            return p;
-                        }
+                        return p + size <= start + len && p + size > p ? std::optional(p) : std::nullopt;
                     }
-                } else {
-                    for (auto it = free.rbegin(); it != free.rend(); ++it) {
-                        const std::uint32_t end = it->first + it->second;
-                        if (end < size)
-                            continue;
-                        const std::uint32_t p = (end - size) & ~(align - 1);
-                        if (p >= it->first) {
-                            carve(it->first, it->second, p, size);
-                            return p;
-                        }
-                    }
-                }
-                return 0;
+                    const std::uint32_t end = start + len;
+                    if (end < size)
+                        return std::optional<std::uint32_t>();
+                    const std::uint32_t p = (end - size) & ~(align - 1);
+                    return p >= start ? std::optional(p) : std::nullopt;
+                };
+                const auto block = free.first(size, fromTop, [&](std::uint32_t start, std::uint32_t len) { return place(start, len).has_value(); });
+                if (!block)
+                    return 0;
+                const auto p = *place(block->first, block->second);
+                carve(block->first, block->second, p, size);
+                return p;
             }
 
             void release(std::uint32_t p)
@@ -107,21 +262,20 @@ namespace {
                 const auto it = used.find(p);
                 if (it == used.end())
                     return;
-                const std::uint32_t size = it->second;
+                std::uint32_t start = p, size = it->second;
                 used.erase(it);
-                const auto [ins, ok] = free.emplace(p, size);
-                if (!ok)
+                if (free.contains(p))
                     return;
-                if (const auto next = std::next(ins); next != free.end() && ins->first + ins->second == next->first) {
-                    ins->second += next->second;
-                    free.erase(next);
+                if (const auto next = free.after(p); next && start + size == next->first) {
+                    size += next->second;
+                    free.erase(next->first);
                 }
-                if (ins != free.begin()) {
-                    if (const auto prev = std::prev(ins); prev->first + prev->second == ins->first) {
-                        prev->second += ins->second;
-                        free.erase(ins);
-                    }
+                if (const auto prev = free.before(p); prev && prev->first + prev->second == start) {
+                    start = prev->first;
+                    size += prev->second;
+                    free.erase(prev->first);
                 }
+                free.insert(start, size);
             }
 
             [[nodiscard]] std::uint32_t largestAllocatable(std::int32_t alignSigned) const
@@ -130,19 +284,18 @@ namespace {
                 if (align < 4)
                     align = 4;
                 std::uint32_t best = 0;
-                for (const auto &[start, len]: free) {
+                free.forEach([&](std::uint32_t start, std::uint32_t len) {
                     const std::uint32_t p = (start + align - 1) & ~(align - 1);
                     if (p < start + len)
                         best = std::max(best, start + len - p);
-                }
+                });
                 return best;
             }
 
             [[nodiscard]] std::uint32_t totalFree() const
             {
                 std::uint32_t sum = 0;
-                for (const auto &[_, len]: free)
-                    sum += len;
+                free.forEach([&](std::uint32_t, std::uint32_t len) { sum += len; });
                 return sum;
             }
     };
@@ -292,7 +445,7 @@ namespace {
         const auto tail = cpu.m_memory.read<std::uint32_t>(heap + 0x44);
         h->free.clear();
         if (tail > head)
-            h->free[head] = tail - head;
+            h->free.insert(head, tail - head);
         std::erase_if(h->used, [&](const auto &block) { return block.first >= head && std::uint64_t(block.first) + block.second <= tail; });
     }
 
