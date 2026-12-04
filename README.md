@@ -164,6 +164,12 @@ GUI (an interactive viewer plus a full test sequence). See
 [tests/rpx-suite/README.md](tests/rpx-suite/README.md#quick-start) for every
 command.
 
+#### Quality reports
+
+The testing policy, coverage, regressions caught, resilience scenarios, static
+analysis, code review and technical debt are indexed in
+[docs/quality/README.md](docs/quality/README.md).
+
 ### Diagnostic tools
 
 `python3 scratchpad/rpxtool.py --rpx /path/to/game.rpx secs` lists RPX sections; its

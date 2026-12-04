@@ -8,28 +8,30 @@ This document catalogues existing technical debt, structural architectural compr
 
 Costs are estimated as **S** ($< 2$ days), **M** ($2\text{--}5$ days), or **L** ($> 1$ week).
 
+**Owners** (assigned 2026-12-04, spread evenly across the team; item 14 goes to the repository admin, the only one who can edit the rulesets). The owner keeps the item up to date and decides when it is worked on; they do not have to fix it alone.
+
 | Item / Subsystem | Impact & Risk | Why Deferred | Rough Cost | Owner |
 |---|---|---|---|---|
 | ~~**1. Unvalidated RPX/ELF Loader**~~ (resolved) | High: Malformed binaries cause out-of-bounds reads, memory exhaustion, or buffer overflows. | Initial focus was on booting known valid homebrew. | **S** | Resolved 2026-11-12 |
-| **2. Unimplemented HLE Syscalls Return 0** | High: Unimplemented OS routines log a warning and return 0 in `r3`, masking fatal missing functionality with silent state corruption. | Prioritized common boot APIs over complete OS coverage. | **M** | `TODO(team): Assign owner` |
-| **3. Interpreter Unimplemented Instructions** | High: An unrecognised opcode kills the guest thread that hit it and boot continues, so a title can hang without an obvious cause. | Implemented opcodes opportunistically as games required them. | **L** | `TODO(team): Assign owner` |
-| **4. GX2CopySurface Mip Uploads** | Medium: Textures using multiple mip levels display distorted or blurred level-0 data when scaled down. | Focus was initial basic surface blits. | **S** | `TODO(team): Assign owner` |
-| **5. HDR Render Target Clamping** | Medium: Saturated lighting, bloom, and tonemapping in complex shaders clamp at 1.0. | Requires pipeline format refactor in Vulkan backend. | **M** | `TODO(team): Assign owner` |
-| **6. GPU-to-CPU Readback Synchronization** | Medium: Guest code cannot read rendered surfaces; snapshots and dynamic render-to-texture fail. | Requires asynchronous GPU fences and host-to-guest transfer staging. | **M** | `TODO(team): Assign owner` |
-| **7. Missing Texture Decoders (RGB5A1, RGBA4, RGB10A2)** | Medium: Meshes and UI panes using packed 16-bit or 10-bit textures exhibit corrupted colors. | RGBA8 decoder was used as a universal catch-all during prototyping. | **S** | `TODO(team): Assign owner` |
-| **8. Shader Loops (`LOOP_START` / `LOOP_END`)** | Medium: Shaders with dynamic or counted loops skip iterations entirely, breaking procedural effects. | Native lowering compiler initially only supported linear and forward-branching control flow. | **L** | `TODO(team): Assign owner` |
-| **9. Shader Cache Keying on Address** | Medium: Reloaded or dynamically generated shaders at reused memory addresses reuse stale compiled bytecode. | Address lookup was simplest implementation for static homebrew binaries. | **S** | `TODO(team): Assign owner` |
-| **10. Core Resident Memory Leak** | Medium: Seen once as 187 MiB of growth over 3,600 frames; the latest bench measured +2 MiB, so it is unconfirmed. | Requires memory profiling and tracking lifetime of Vulkan command buffers and staging pools. | **M** | `TODO(team): Assign owner` |
-| **11. CI Linting & Formatting Excludes `gui/`** | Low: GUI code quality and formatting drift over time; potential bugprone patterns in Qt bridges. | Clang-tidy build setup was complex to integrate with Qt MOC headers. | **S** | `TODO(team): Assign owner` |
-| **12. Coverage Excludes GUI & Unpublished in CI** | Low: Team lacks automated PR visibility into coverage regressions; GUI coverage remains unmeasured. | Coverage toolchain slows down CI execution; local reporting was deemed sufficient initially. | **S** | `TODO(team): Assign owner` |
-| **13. RPX Suite Timing Noise on Laptops** | Low: Benchmarking results vary with thermal throttling and CPU power states; false regression warnings. | High-precision host performance counters require standardized server hardware. | **S** | `TODO(team): Assign owner` |
-| **14. CI Checks Not Listed as Required** (partly resolved) | Low: `dev` now requires the full build and tests; formatting, static analysis, the standalone unit-test matrix and macOS are still advisory. | Rulesets were set up for reviews first. | **S** | `TODO(team): Assign owner` |
+| **2. Unimplemented HLE Syscalls Return 0** | High: Unimplemented OS routines log a warning and return 0 in `r3`, masking fatal missing functionality with silent state corruption. | Prioritized common boot APIs over complete OS coverage. | **M** | `@Robouch0` |
+| **3. Interpreter Unimplemented Instructions** | High: An unrecognised opcode kills the guest thread that hit it and boot continues, so a title can hang without an obvious cause. | Implemented opcodes opportunistically as games required them. | **L** | `@NicolasMelet` |
+| **4. GX2CopySurface Mip Uploads** | Medium: Textures using multiple mip levels display distorted or blurred level-0 data when scaled down. | Focus was initial basic surface blits. | **S** | `@Robouch0` |
+| **5. HDR Render Target Clamping** | Medium: Saturated lighting, bloom, and tonemapping in complex shaders clamp at 1.0. | Requires pipeline format refactor in Vulkan backend. | **M** | `@Igoatyouu` |
+| **6. GPU-to-CPU Readback Synchronization** | Medium: Guest code cannot read rendered surfaces; snapshots and dynamic render-to-texture fail. | Requires asynchronous GPU fences and host-to-guest transfer staging. | **M** | `@Igoatyouu` |
+| **7. Missing Texture Decoders (RGB5A1, RGBA4, RGB10A2)** | Medium: Meshes and UI panes using packed 16-bit or 10-bit textures exhibit corrupted colors. | RGBA8 decoder was used as a universal catch-all during prototyping. | **S** | `@NicolasMelet` |
+| **8. Shader Loops (`LOOP_START` / `LOOP_END`)** | Medium: Shaders with dynamic or counted loops skip iterations entirely, breaking procedural effects. | Native lowering compiler initially only supported linear and forward-branching control flow. | **L** | `@Igoatyouu` |
+| **9. Shader Cache Keying on Address** | Medium: Reloaded or dynamically generated shaders at reused memory addresses reuse stale compiled bytecode. | Address lookup was simplest implementation for static homebrew binaries. | **S** | `@NicolasMelet` |
+| **10. Core Resident Memory Leak** | Medium: Seen once as 187 MiB of growth over 3,600 frames; the latest bench measured +2 MiB, so it is unconfirmed. | Requires memory profiling and tracking lifetime of Vulkan command buffers and staging pools. | **M** | `@Igoatyouu` |
+| **11. CI Linting & Formatting Excludes `gui/`** | Low: GUI code quality and formatting drift over time; potential bugprone patterns in Qt bridges. | Clang-tidy build setup was complex to integrate with Qt MOC headers. | **S** | `@Igoatyouu` |
+| **12. Coverage Excludes GUI, Not Run on Every PR** (partly resolved) | Low: coverage deltas are not shown on every pull request; GUI coverage remains unmeasured. | A Debug coverage build takes about half an hour, too slow for every pull request; it now runs on demand. | **S** | `@Igoatyouu` |
+| **13. RPX Suite Timing Noise on Laptops** | Low: Benchmarking results vary with thermal throttling and CPU power states; false regression warnings. | High-precision host performance counters require standardized server hardware. | **S** | `@NicolasMelet` |
+| **14. CI Checks Not Listed as Required** (partly resolved) | Low: `dev` now requires the full build and tests; formatting, static analysis, the standalone unit-test matrix and macOS are still advisory. | Rulesets were set up for reviews first. | **S** | `@Robouch0` |
 | ~~**15. Title-Specific Workarounds in Core Loops**~~ (resolved) | Medium: Mario Kart 8 code keyed to that game's addresses in the run loop, `gx2_swap`, `CoreinitExtra` and `Diagnostics`. | Added during MK8 bring-up. | **M** | Resolved 2026-11-12 |
-| **16. `OSTicksToCalendarTime` Is a Fixed Date** | Low: Every title sees the same date in 2026, whatever time it passes. | `OSGetTime` counts from boot, not from 2000-01-01, so a real conversion needs a wall-clock base first. | **S** | `TODO(team): Assign owner` |
-| **17. `GX2CalcTVSize`/`GX2CalcDRCSize` Ignore Mode, Format and Buffering** | Medium: Always the 720p (854x480 for the GamePad), 32-bit, double-buffered size. A 1080p or triple-buffered title gets an undersized scan buffer. | Scan-out was written for 720p first. | **M** | `TODO(team): Assign owner` |
-| **18. Remaining Stubs** | Low: `__os_snprintf` writes an empty string; `OSGetTitleID` returns 0; `nn::act` ID getters return constants. Not tested on purpose: a test would only freeze placeholder behaviour. | Implemented as needed to boot titles. | **S** | `TODO(team): Assign owner` |
-| **19. Compiler Runs With Default Warnings** | Low: `-Wall -Wextra` are not enabled, so unused variables, sign comparisons and missing overrides go unreported; the GCC warning count in [static-analysis.md](static-analysis.md) is a floor. | The project never set warning flags, and enabling them now would surface a backlog to triage first. | **M** | `TODO(team): Assign owner` |
-| **20. Log Levels Used as a Visibility Switch** | Low: the default level shows errors only, so status lines (`[X64JIT] enabled`, `[GX2] swap #0`) are logged as `[ERROR]`, and about 170 traces bypass `Utils::Log` (`printf`, `std::cout`) and carry no time. Real errors are harder to spot in a session log. | Levels were bent to keep bring-up output visible without changing `WEMU_LOG_LEVEL`. | **M** | `TODO(team): Assign owner` |
+| **16. `OSTicksToCalendarTime` Is a Fixed Date** | Low: Every title sees the same date in 2026, whatever time it passes. | `OSGetTime` counts from boot, not from 2000-01-01, so a real conversion needs a wall-clock base first. | **S** | `@Robouch0` |
+| **17. `GX2CalcTVSize`/`GX2CalcDRCSize` Ignore Mode, Format and Buffering** | Medium: Always the 720p (854x480 for the GamePad), 32-bit, double-buffered size. A 1080p or triple-buffered title gets an undersized scan buffer. | Scan-out was written for 720p first. | **M** | `@NicolasMelet` |
+| **18. Remaining Stubs** | Low: `__os_snprintf` writes an empty string; `OSGetTitleID` returns 0; `nn::act` ID getters return constants. Not tested on purpose: a test would only freeze placeholder behaviour. | Implemented as needed to boot titles. | **S** | `@Robouch0` |
+| **19. Compiler Runs With Default Warnings** | Low: `-Wall -Wextra` are not enabled, so unused variables, sign comparisons and missing overrides go unreported; the GCC warning count in [static-analysis.md](static-analysis.md) is a floor. | The project never set warning flags, and enabling them now would surface a backlog to triage first. | **M** | `@Robouch0` |
+| **20. Log Levels Used as a Visibility Switch** | Low: the default level shows errors only, so status lines (`[X64JIT] enabled`, `[GX2] swap #0`) are logged as `[ERROR]`, and about 170 traces bypass `Utils::Log` (`printf`, `std::cout`) and carry no time. Real errors are harder to spot in a session log. | Levels were bent to keep bring-up output visible without changing `WEMU_LOG_LEVEL`. | **M** | `@Robouch0` |
 
 ---
 
@@ -91,10 +93,10 @@ Costs are estimated as **S** ($< 2$ days), **M** ($2\text{--}5$ days), or **L** 
 - **Measured 2026-11-15** (core rules, clang-tidy 19): 7 findings in the 20 `gui/src` files (5 implicit widenings, 1 narrowing, 1 missed move); 44 of 60 GUI files do not follow the core format style. See [static-analysis.md](static-analysis.md#6-final-measurement).
 - **Remediation:** Configure `clang-tidy` to run against `gui/` with appropriate header exclusions for Qt-generated files (`moc_*`, `ui_*`, `qrc_*`).
 
-### Item 12: Test Coverage Excludes GUI & Unpublished in CI
-- **Detail:** Code coverage is collected solely for `core` unit tests in local environments. Coverage is not published to CI dashboards or pull requests, and `gui/tests/` coverage is not aggregated.
-- **Risk:** Developers cannot easily track coverage deltas during code reviews, allowing untested code to enter the repository unnoticed.
-- **Remediation:** Deferred on purpose: the team does not want a CI coverage job or artifact for now. Until then, coverage is measured locally (see [testing-policy.md](testing-policy.md#3-code-coverage)) and recorded in that file.
+### Item 12: Test Coverage Excludes GUI, Not Run on Every PR (partly resolved 2026-12-04)
+- **Now:** `.github/workflows/coverage.yml` measures `core` coverage on a hosted runner when a pull request gets the `coverage` label, or by hand from the Actions tab. The job summary shows the critical-path table and the HTML report is kept 90 days as an artifact (see [testing-policy.md](testing-policy.md#3-code-coverage)).
+- **Still open:** it does not run on every pull request (the team keeps CI time down), so a coverage drop is only seen when someone asks for it; `gui/tests/` coverage is not measured.
+- **Remediation:** label pull requests that touch the critical path; measure the GUI tests with the same `--coverage` flags on the `gui` targets.
 
 ### Item 13: Benchmark Timing Noise on Portable Hardware
 - **Detail:** The RPX test suite performance benchmarks fluctuate on laptops due to thermal throttling, battery vs. AC power states, and CPU frequency governors.
@@ -105,7 +107,8 @@ Costs are estimated as **S** ($< 2$ days), **M** ($2\text{--}5$ days), or **L** 
 ### Item 14: CI Checks Not Listed as Required Status Checks (partly resolved 2026-11-12)
 - **Now:** the `Dev protection` ruleset requires 1 approving review and the `Full Build (core + gui)` check, which builds everything and runs the core and GUI tests. A pull request with failing tests can no longer be merged into `dev`.
 - **Still advisory:** `clang-format`, `clang-tidy`, `Unit Tests` (Linux LLVM matrix) and `macOS arm64` on `dev`; `main` requires only `check-source-branch` (its changes come from `dev`).
-- **Remediation:** add `clang-format` and `clang-tidy` to the `dev` ruleset so style and static-analysis regressions are also blocked.
+- **Why it matters:** pull request #297 was red on `clang-format` and both `macOS arm64` jobs on 2026-12-04 and could still have been merged ([CI-04 and CI-05](regressions.md#3-regressions-caught-by-ci-before-merge)).
+- **Remediation:** add every job of `wemu-checks.yml` to the `Dev protection` ruleset. Only a repository admin can do it, in *Settings → Rules → Dev protection → Require status checks*, or with [`tools/require-dev-checks.sh`](../../tools/require-dev-checks.sh).
 
 ### Item 15: Title-Specific Workarounds in Core Loops (resolved 2026-11-12)
 - **What was removed:** the MK8 drive-menu trampoline and title-sequence deferral in `Interpreter::run()`; ten MK8/sead/FLVC tracers and skips in `utils/Diagnostics.cpp` (about 800 lines); the scene-state debugging in `gx2_swap`; `InstallTitleSeqPoolFix`, `InstallSceneConfigWorkaround`, `InstallSceneUpdateForce` and `InstallSubsysReadyForce`. No game address is left in `core/src`. Generic debugging tools (`WEMU_WATCH_*`, `WEMU_PC_COUNT`, `WEMU_HEARTBEAT`, `WEMU_PATCH`) stay.
@@ -120,8 +123,14 @@ Costs are estimated as **S** ($< 2$ days), **M** ($2\text{--}5$ days), or **L** 
 - **Detail:** `gx2_CalcTVSize` and `gx2_CalcDRCSize` in `core/src/hle/Gx2.cpp` ignore r3 (render mode), r4 (surface format) and r5 (buffering mode).
 - **Remediation:** Compute the size from the mode's resolution, the format's bytes per pixel and the buffer count. Test 480p/720p/1080p, 8- and 10-bit formats, and double/triple buffering.
 
+### Item 18: Remaining Stubs
+- **Detail:** `__os_snprintf` in `core/src/hle/Coreinit.cpp` writes an empty string, `OSGetTitleID` returns 0, and the `nn::act` account ID getters return constants.
+- **Risk:** a title that formats a message, reads its own title ID or keys save data on the account ID gets a wrong but plausible value, which fails later and far from the cause.
+- **Why not tested:** a test would only freeze the placeholder behaviour.
+- **Remediation:** implement `__os_snprintf` as a guest `printf` formatter (reading `%d`/`%s`/`%x`... arguments from r5 onwards and the stack), return the title ID from `meta.xml`, and give `nn::act` one stable account per profile; test each against values from a real console.
+
 ### Item 19: Compiler Runs With Default Warnings
-- **Detail:** `core/CMakeLists.txt` and `gui/CMakeLists.txt` set no warning flags. With GCC 14 defaults the build had 7 warnings on 2026-11-14, all fixed on 2026-11-15.
+- **Detail:** `core/CMakeLists.txt` and `gui/CMakeLists.txt` set no warning flags. With GCC 14 defaults the build had 7 warnings on 2026-11-14, all fixed on 2026-11-15. Apple clang's defaults found 3 more in WEMU code (an `int` overflow in `test_add.cpp`, an inexact `INT64_MAX` bound in `MovieDecoder.cpp`, an ignored `QFile::open` result in `GamePreviews.cpp`), fixed on 2026-12-04; the remaining clang warnings are in vendored code (addrlib, SoundTouch).
 - **Remediation:** Add `-Wall -Wextra` to the `core` target, count the result as a new baseline, fix or justify each warning, then make the CI build use `-Werror`.
 
 ### Item 20: Log Levels Used as a Visibility Switch

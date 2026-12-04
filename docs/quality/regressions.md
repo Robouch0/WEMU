@@ -76,6 +76,22 @@ GitHub Actions (`.github/workflows/wemu-checks.yml`) runs the unit tests, clang-
 - **Fix:** `81edf5f` "fix(ci): resolve formatting, audio lint, and Vulkan test failures". The test allows ±1 on BC2/BC3 colour channels only. Alpha and every other format stay byte-exact.
 - **Blocked, then passed:** red on 2026-10-24 21:05 (every job); the fix's run [`40134346461`](https://github.com/Robouch0/WEMU/actions/runs/40134346461) passed at 21:28, and PR #291 was merged into `dev` on 2026-10-25.
 
+### CI-04: Formatting accepted locally, rejected by CI's clang-format
+- **Date:** 2026-12-04
+- **Change:** `53a04b0`, head of [PR #297](https://github.com/Robouch0/WEMU/pull/297) (branch `tests/quality-objectives`)
+- **Caught by:** `clang-format` job, run [`47353949419`](https://github.com/Robouch0/WEMU/actions/runs/47353949419): `core/src/gfx/VulkanRasterBackend.cpp:4449:30: error: code should be clang-formatted [-Wclang-format-violations]` (8 lines).
+- **What it showed:** the file had been formatted with clang-format 19.1.7, which [static-analysis.md](static-analysis.md) used for its "0 differences" measurement. CI installs 19.1.1 from Ubuntu 24.04, and the two patch releases wrap an inline `std::any_of` lambda differently. The local measurement was wrong for the tool that actually gates the code.
+- **Fix:** `21e371f` "style(gfx): name the rendered-layer check so every clang-format 19 agrees". The lambda became a named local that 19.1.1 and 19.1.7 format the same way; static-analysis.md now names the CI version.
+- **Blocked, then passed:** red on 2026-12-04 14:26; run [`47362542737`](https://github.com/Robouch0/WEMU/actions/runs/47362542737) passed `clang-format` with the fix.
+
+### CI-05: A test that only links on Linux x86-64
+- **Date:** 2026-12-04
+- **Change:** `9c8ab5f`/`8297e66` (PR #297), which added `core/tests/jit/test_jit_callouts.cpp`
+- **Caught by:** both `macOS arm64` jobs of run [`47353949419`](https://github.com/Robouch0/WEMU/actions/runs/47353949419): `Undefined symbols for architecture arm64: "Core::Jit::callout(InstructionID)", "Core::Jit::takePendingException()"`.
+- **What it would have broken:** `Callouts.cpp` and `X64Jit.cpp` are compiled only for the x86-64 JIT, so `wemu_tests` no longer built on macOS: every macOS developer would have lost the whole unit-test suite. The Linux jobs, the only required check, were green.
+- **Fix:** `4e1c0f8` "fix(tests): build the JIT callout test only with the x86-64 JIT" (guarded by `WEMU_HAS_X64_JIT`, like the other x64 JIT tests).
+- **Blocked, then passed:** red on 2026-12-04 14:34 and 14:37; run [`47362542737`](https://github.com/Robouch0/WEMU/actions/runs/47362542737) passed both macOS jobs. This case is also why every CI job should be required on `dev` ([tech-debt.md](tech-debt.md) item 14).
+
 ---
 
 ## 4. Defects Found by the Loader Validation Tests (2026-11-12)
@@ -109,4 +125,16 @@ Each defect below was found by a new test, fixed, and checked by running the tes
 | **COV-07** | `SetFsContentRoot` kept the content layers added for the previous root. | A new title in the same process would read files from the previous title's update layers. | `FsScenarioTest.UpdateContentWinsAndTheBaseGameFillsInWhatTheUpdateLacks` | Clear the layers when the root changes (`core/src/hle/Fs.cpp`) |
 
 The RPX suite was run after these fixes (`results/20261112-052306`, then best of 3 for `cpu_jobs`, `textures`, `shadows`): same probe results as 2026-11-06 and no frame-rate regression.
+
+---
+
+## 6. Defects Found by the End-to-End Boot Test (2026-12-04)
+
+`core/tests/system/test_title_boot.cpp` boots the four homebrew titles in `games/` through the loader, the interpreter, the HLE layer and the host presenter, one after the other in the same process, and requires 30 frames without a fault and a drawn frame from each.
+
+| ID | Defect | Effect on a title | Test | Fix |
+|---|---|---|---|---|
+| **BOOT-01** | The MEM1, MEM2 and FG base heaps were created once per process and kept in globals, so a second guest memory reused the first title's allocator state. | A second title booted in the same process (or after a reset) got `[MEM] heap 0x28000000 exhausted` in `__preinit_user` and faulted on an unmapped write. Same class as COV-04. | `Homebrew/TitleBootTest.HomebrewTitleBootsAndPresentsDrawnFrames/tetris` (run after `/pong`) | `90cb6f8`: the heap registry records the memory it belongs to and checks the MEM2 header (`core/src/hle/MemHeap.cpp`) |
+
+Checked both ways on 2026-12-04: with the fix reverted, `/pong` passes and `/tetris`, `/pacman` and `/mario` then fail with the heap error and an unmapped write at `0x00384000`; with it, the four titles pass in one process.
 

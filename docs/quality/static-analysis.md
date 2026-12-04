@@ -11,7 +11,7 @@ The raw reports (every finding, file and line) are in [`analysis/`](analysis/).
 | Tool | Version | Scope | Where it runs | Failure policy |
 |---|---|---|---|---|
 | **clang-tidy** (linting + static analysis) | 19 | `core/src` (`.cpp` files and the `core/src` headers they include) | CI job `clang-tidy` on every push and pull request to `dev`/`main` | Any finding fails the job (`WarningsAsErrors: '*'`) |
-| **clang-format** (formatting) | 19 | `core/src`, `core/tests` | CI job `clang-format` | Any difference fails the job (`--dry-run --Werror`) |
+| **clang-format** (formatting) | 19.1.1 (Ubuntu 24.04 package) | `core/src`, `core/tests` | CI job `clang-format` | Any difference fails the job (`--dry-run --Werror`) |
 | **GCC 14** (type checking, compiler warnings) | 14 | Everything | CI jobs `Full Build (core + gui)` and `Unit Tests` | Errors fail the build; warnings are reported (no `-Werror`) |
 
 C++ is statically typed, so type checking is the compiler itself: a type error stops the build, and the build is a required check on `dev` (see [testing-policy.md](testing-policy.md#branch-protection--review-policies)).
@@ -50,7 +50,7 @@ LLVM base style, adapted to the existing code: 4-space indentation, 150 columns,
 
 ### Inline suppressions
 
-A finding may be suppressed on one line with `// NOLINT(check-name)`, never with a bare `NOLINT`, and the reason goes on the same line or the line above. There are 12 in `core/src`:
+A finding may be suppressed on one line with `// NOLINT(check-name)`, never with a bare `NOLINT`, and the reason goes on the same line or the line above. There are 11 in `core/src` (one is a `NOLINTNEXTLINE`):
 
 | Check | Count | Reason |
 |---|---|---|
@@ -65,7 +65,7 @@ A finding may be suppressed on one line with `// NOLINT(check-name)`, never with
 
 ## 4. Initial measurement (2026-05-03)
 
-clang-tidy and clang-format entered CI in commit `c6f2fad` on 2026-05-03. The initial measurement applies those rules to the code just before the clean-up commit (`50025a4`, 2026-04-29), with the same tool versions as CI (clang-tidy 19.1.0, clang-format 19.1.7).
+clang-tidy and clang-format entered CI in commit `c6f2fad` on 2026-05-03. The initial measurement applies those rules to the code just before the clean-up commit (`50025a4`, 2026-04-29), with clang-tidy 19.1.0 and clang-format 19.1.7. CI's clang-format is 19.1.1, which formats a few constructs differently (see §5b): the formatting counts below are what 19.1.7 reported.
 
 | Tool | Findings | Files | Report |
 |---|---|---|---|
@@ -107,6 +107,12 @@ ExcludeHeaderFilterRegex: '.*stb_image.*'
 
 The same round fixed two files that clang-format 19 would have rejected (`gfx/VulkanRasterBackend.cpp`, 8 differences; `cpu/memory/Memory.hpp`, 1) and the 7 GCC warnings in the build: `core/tests/system/test_memory.cpp` discarded `[[nodiscard]]` reads inside `EXPECT_THROW`, which now cast them to `void`.
 
+### 5b. A second blind spot: the clang-format version (2026-12-04)
+
+The 2026-11-15 measurement ran clang-format 19.1.7 locally and found 0 differences. The first CI run on the pull request that carried it failed `clang-format` on 8 lines of `gfx/VulkanRasterBackend.cpp` ([CI-04](regressions.md#ci-04-formatting-accepted-locally-rejected-by-cis-clang-format)): CI installs 19.1.1 from Ubuntu 24.04, and the two patch releases wrap an inline `std::any_of` lambda differently. The lambda became a named local, which both versions format identically, and every measurement since uses 19.1.1 (§7).
+
+The same run found a test that did not link on macOS ([CI-05](regressions.md#ci-05-a-test-that-only-links-on-linux-x86-64)). Building on macOS for that fix also showed 3 warnings from Apple clang's default flags in WEMU code, which GCC does not report: an `int` overflow in a test's expected value, an `INT64_MAX` bound that rounds to 2^63 on arm64 (so a seek of exactly 2^63 ticks reached an undefined cast), and an ignored `QFile::open` result. All three are fixed.
+
 ---
 
 ## 6. Final measurement
@@ -138,7 +144,9 @@ cmake --build core/build -j3
 find core/src -name '*.cpp' -print0 | xargs -0 -n 1 -P 4 clang-tidy-19 -p core/build
 
 # clang-format
-find core/src core/tests \( -name '*.cpp' -o -name '*.hpp' \) -print0 | xargs -0 clang-format-19 --dry-run --Werror
+# use CI's version: patch releases of clang-format 19 do not all format the same way
+python3 -m venv /tmp/cf && /tmp/cf/bin/pip install clang-format==19.1.1
+find core/src core/tests \( -name '*.cpp' -o -name '*.hpp' \) -print0 | xargs -0 /tmp/cf/bin/clang-format --dry-run --Werror
 ```
 
 To measure an older commit, check it out in a separate worktree (`git worktree add /tmp/wemu-old <commit>`) with its own build directory, and copy the `.clang-tidy` from the commit whose rules you want to apply.

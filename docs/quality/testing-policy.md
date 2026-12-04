@@ -11,7 +11,7 @@ The critical path encompasses the core emulator stages required to boot, execute
 | Stage | Subsystem / Files | Why Critical |
 |---|---|---|
 | **1. Game Loading** | `core/src/binary/Loader.cpp` | Parses ELF and RPX headers, unpacks zlib-compressed sections, and loads program segments into guest memory. If loading fails or corrupts segments, no title can launch. |
-| **2. PowerPC Execution** | `core/src/cpu/interpreter/`, `core/src/cpu/jit/`, `core/src/cpu/instructions/`, `core/src/cpu/memory/` | Executes 32-bit PowerPC 750CL / Espresso instructions via the interpreter or x64 JIT. Instruction encoding, flag setting (`CR`, `XER`), and register arithmetic must be exact for game logic and branching. |
+| **2. PowerPC Execution** | `core/src/cpu/interpreter/`, `core/src/cpu/jit/`, `core/src/cpu/instructions/`, `core/src/cpu/memory/` | Executes 32-bit PowerPC 750CL / Espresso instructions via the interpreter or the x64 JIT (built on Linux x86-64 only; macOS and ARM hosts use the interpreter). Instruction encoding, flag setting (`CR`, `XER`), and register arithmetic must be exact for game logic and branching. |
 | **3. OS Emulation (HLE)** | `core/src/hle/Coreinit.cpp`, `CoreinitExtra.cpp`, `Fs.cpp`, `MemHeap.cpp` | Implements Wii U operating system syscalls, including thread scheduling, synchronization primitives, memory allocation, and filesystem operations. Incomplete or incorrect syscall behavior leads to deadlocks or crashes. |
 | **4. GX2 Command Processing** | `core/src/hle/Gx2.cpp`, `core/src/gfx/Gx2Replayer.cpp` | Intercepts Wii U GX2 graphics API calls, validates surface formats, and queues draw calls and state updates into replayer structures. |
 | **5. Shader Translation** | `core/src/gfx/Latte*.cpp`, `SpirvCompiler.cpp`, `VulkanRasterBackend.cpp` | Translates AMD Latte (R700) GPU bytecode into SPIR-V shaders and manages Vulkan pipelines. Instruction translation bugs produce visual corruption or GPU device crashes. |
@@ -49,9 +49,16 @@ WEMU employs a layered testing strategy balancing fast local feedback, automated
 |---|---|---|---|---|
 | **Core Unit Tests** | CPU instructions, registers, memory maps, JIT blocks, math utilities | GoogleTest | Automated (CI + local `ctest`) | ~1,305 test cases across 12 areas (`arithmetic`, `binary`, `branch`, `float`, `interpreter`, `jit`, `load`, `logical`, `shift`, `spr`, `store`, `system`). Deterministic; the whole binary takes about 2 minutes in a Debug coverage build, most of it in `system`. |
 | **GUI Tests** | Remote protocol, launch environment, profile manager, title scanner, preferences, session lifecycle | Qt Test / Custom runners | Automated (CI + local `ctest`) | 12 test binaries verifying GUI configuration, state transitions, and background process management using headless Vulkan (lavapipe). |
+| **Integration (title boot)** | Full flow: RPX file $\rightarrow$ Loader $\rightarrow$ CPU $\rightarrow$ HLE $\rightarrow$ host presenter | GoogleTest, `core/tests/system/test_title_boot.cpp` | Automated (CI + local `ctest`) | Boots the four homebrew titles in `games/` one after the other in one process, as `core/src/main.cpp` does; each must run 30 frames without a fault and present a drawn frame. About 2.5 s, no GPU needed, so it runs on every pull request. See [below](#automated-integration-test). |
 | **Functional / Integration** | Full pipeline: Loader $\rightarrow$ CPU $\rightarrow$ HLE $\rightarrow$ GX2 $\rightarrow$ Vulkan $\rightarrow$ Framebuffer | Homebrew RPX suite (`tests/rpx-suite/`) | Automated locally (`run.py`), manual in CI | Exercises 13 scenes under retail-like workloads. Evaluates pixel color probes, multi-core determinism, frame pacing, and memory stability against baselines. |
 | **Manual Verification** | Interactive viewer, visual inspection, commercial compatibility | WEMU GUI (`WEMU_FRAME_PROFILE=1`) | Manual | Verifies interactive GamePad input, UI styling, and real-world audio/visual feel. Direct hardware comparison with a retail Wii U cannot be automated in CI; CPU-calculated probe math is used instead. |
 
+
+### Automated integration test
+
+`TitleBootTest` (`core/tests/system/test_title_boot.cpp`) covers a full flow rather than one function: it loads `games/{pong,tetris,pacman,mario}/code/*.rpx` with the real loader, hands the module to the interpreter with the same stack, small-data bases and `argv` as `main.cpp`, lets the HLE layer answer every OS call, and records the frames the title presents through a host presenter that closes the window after 30 frames. A title fails if it faults, stops presenting, or never shows a frame with more than one colour.
+
+The four titles run in the same process on purpose: that is how the test found BOOT-01 on its first run, a heap registry that survived from one guest memory to the next ([regressions.md](regressions.md#6-defects-found-by-the-end-to-end-boot-test-2026-12-04)). It is part of `wemu_tests`, so it runs in every CI job that runs the core tests, macOS included.
 
 ### Functional suite (RPX)
 
@@ -158,7 +165,9 @@ Only code that unit tests cannot reach is excluded, and every exclusion is liste
 
 Not excluded on purpose: `cpu/recompiler/` (compiled only with LLVM; measure it with `-DWEMU_ENABLE_LLVM=ON`) and log-call template instances in `utils/Logger.hpp`, which lcov 2.0 counts as separate functions. Per source function, 85% of functions are covered (2026-11-12).
 
-> **Note:** Coverage reports are not currently published by CI workflows by team consensus.
+### Coverage in CI
+
+`.github/workflows/coverage.yml` runs the commands above on a hosted Ubuntu 26.04 runner (GCC 14, lcov) and writes the critical-path table to the job summary with [`tests/coverage/critical_path.py`](../../tests/coverage/critical_path.py); the HTML report, the per-file list and the tracefile are kept 90 days as the `coverage-report` artifact. It runs when a pull request gets the `coverage` label (remove and re-add it to measure a later commit) or by hand from the Actions tab. It is not run on every pull request: the Debug coverage build takes about half an hour, which the team does not want on every change ([tech-debt.md](tech-debt.md) item 12).
 
 ---
 
@@ -272,8 +281,9 @@ The CI pipeline runs on every push and PR targeting `dev` or `main`:
 | **Full Build (core + gui)** | Ubuntu 26.04 (GCC 14) | Full release build; executes core and GUI tests using headless Vulkan (lavapipe). |
 | **Unit Tests** | Ubuntu 26.04 (LLVM OFF) & Ubuntu 24.04 (LLVM ON, LLVM 19) | Standalone core build and test execution across compiler/LLVM matrix. |
 | **macOS arm64** | macOS 15 (Ninja, LLVM ON/OFF) | Cross-platform build and unit tests with MoltenVK. |
-| **clang-format** | Ubuntu 24.04 (clang-format 19) | Validates code formatting across `core/src` and `core/tests` (`--dry-run --Werror`). |
+| **clang-format** | Ubuntu 24.04 (clang-format 19.1.1, from apt) | Validates code formatting across `core/src` and `core/tests` (`--dry-run --Werror`). |
 | **clang-tidy** | Ubuntu 24.04 (clang-tidy 19, GCC 14) | Static analysis on `core/src` with warnings as errors (`-warnings-as-errors='*'`). |
+| **Core coverage** (`coverage.yml`, on demand) | Ubuntu 26.04 (GCC 14, lcov) | Debug `--coverage` build, every core test, critical-path summary and HTML report as an artifact. Started by the `coverage` label or by hand. |
 
 #### Static analysis rules
 The clang-tidy and clang-format rules, the checks disabled with their reasons, and the initial and final measurements are in [static-analysis.md](static-analysis.md).
