@@ -100,7 +100,7 @@ TEST_F(InstructionTest, ADDO_WithOE_And_Rc)
 
     Core::Instruction::ADD(*cpu, inst);
 
-    EXPECT_EQ(cpu->m_gprSigned[9], 0x7FFFFFFF + 0x7FFFFFFF);
+    EXPECT_EQ(cpu->m_gprSigned[9], -2); // 0x7FFFFFFF + 0x7FFFFFFF wraps to 0xFFFFFFFE
     EXPECT_EQ(cpu->m_xer.ov, 1);
     EXPECT_EQ(cpu->m_xer.so, 1);
 

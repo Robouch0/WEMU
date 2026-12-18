@@ -5042,6 +5042,23 @@ void main() {{
             bool retainTextures = true;
             bool lazyReadback = false;
             bool directDraws = true;
+
+            // The device is opened on the first draw that needs it. Without one the session stops:
+            // the software renderer cannot draw lit or shaded scenes, so carrying on would only show
+            // a black screen at a few frames per second (see docs/quality/testing-policy.md §4).
+            void ensureContext()
+            {
+                if (context)
+                    return;
+                try {
+                    auto created = std::make_shared<Context>();
+                    created->initialize();
+                    context = std::move(created);
+                } catch (const std::exception &failure) {
+                    Utils::Log::error("[NATIVE_VULKAN] no usable Vulkan device ({}): WEMU needs a GPU with a Vulkan driver", failure.what());
+                    throw;
+                }
+            }
             ~Impl()
             {
                 // Queued recordings use the renderer, context and caches below: record what is
@@ -5236,11 +5253,7 @@ void main() {{
         const auto module = m_impl->compiler.compile(ShaderStage::Compute, draw.shader.source);
         if (!*module)
             return reject(module->error);
-        if (!m_impl->context) {
-            auto context = std::make_shared<Context>();
-            context->initialize();
-            m_impl->context = std::move(context);
-        }
+        m_impl->ensureContext();
         if (!m_impl->context->computeQueue)
             return reject("Graphics queue does not support compute");
         VkPhysicalDeviceProperties properties{};
@@ -5377,18 +5390,21 @@ void main() {{
             // Several levels (2D, array or cube) must stay resident; one level may also be packed
             // from CPU versions, which needs every layer's row pitch.
             const auto renderedLevels = texture.renderedLevels;
+            const auto badRenderedLayer = [&](const auto &layer) {
+                if (!layer)
+                    return true;
+                if (renderedLevels != 1)
+                    return false;
+                const std::uint64_t texelBytes = texture.renderedDepth ? 4u : colorElementBytes(texture.renderedFormat);
+                return std::uint64_t(texture.unorm8Pitch) * texture.height * texelBytes != layer->size();
+            };
             if (!texture.renderedLayers.empty() &&
                 (texture.rendered || !texture.mips.empty() || !renderedLevels || renderedLevels > 14 ||
                  (1u << (renderedLevels - 1)) > std::max(texture.width, texture.height) ||
                  texture.renderedLayers.size() != std::size_t(texture.layers) * renderedLevels || texture.unorm8Pitch < texture.width ||
                  (renderedLevels == 1 ? binding.type != Latte::TextureType::TwoDArray && binding.type != Latte::TextureType::Cube
                                       : binding.type == Latte::TextureType::ThreeD) ||
-                 std::any_of(texture.renderedLayers.begin(), texture.renderedLayers.end(), [&](const auto &layer) {
-                     return !layer ||
-                            (renderedLevels == 1 && std::uint64_t(texture.unorm8Pitch) * texture.height *
-                                                                    (texture.renderedDepth ? 4u : colorElementBytes(texture.renderedFormat)) !=
-                                                            layer->size());
-                 })))
+                 std::any_of(texture.renderedLayers.begin(), texture.renderedLayers.end(), badRenderedLayer)))
                 return reject("Invalid rendered array layers");
             if (texture.rendered &&
                 (texture.unorm8Pitch < texture.width ||
@@ -5673,11 +5689,7 @@ void main() {
             return std::nullopt;
         }
         const auto t1 = std::chrono::steady_clock::now();
-        if (!m_impl->context) {
-            auto context = std::make_shared<Context>();
-            context->initialize();
-            m_impl->context = std::move(context);
-        }
+        m_impl->ensureContext();
         const auto t2 = std::chrono::steady_clock::now();
         if (draw.depthBias.enabled &&
             (!std::isfinite(draw.depthBias.constant) || !std::isfinite(draw.depthBias.slope) || !std::isfinite(draw.depthBias.clamp) ||

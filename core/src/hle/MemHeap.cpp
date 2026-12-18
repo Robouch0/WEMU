@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <unordered_map>
@@ -338,10 +339,19 @@ namespace {
         return base;
     }
 
+    // The heaps belong to one guest memory. A new one (another title in the same process, or a
+    // reset) starts empty, so the registry is rebuilt. It can reuse the old memory's host
+    // address, so the MEM2 header is checked as well.
+    const Core::Memory *g_heapMemory = nullptr;
+
     void ensureBaseHeaps(Core::Interpreter &cpu)
     {
-        if (g_baseHeap[1])
+        if (g_baseHeap[1] && g_heapMemory == &cpu.m_memory && cpu.m_memory.hostPtr(g_baseHeap[1] + OFF_TAG, 4) &&
+            cpu.m_memory.read<std::uint32_t>(g_baseHeap[1] + OFF_TAG) == TAG_EXPH)
             return;
+        g_heaps.clear();
+        std::fill(std::begin(g_baseHeap), std::end(g_baseHeap), 0u);
+        g_heapMemory = &cpu.m_memory;
         g_baseHeap[0] = createHeap(cpu, MEM1_BASE, MEM1_SIZE, TAG_EXPH);
         g_baseHeap[1] = createHeap(cpu, MEM2_BASE, mem2Size(), TAG_EXPH);
         g_baseHeap[8] = createHeap(cpu, FG_BASE, FG_SIZE, TAG_EXPH);

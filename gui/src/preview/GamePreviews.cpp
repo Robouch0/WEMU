@@ -174,8 +174,10 @@ void GamePreviews::recorded(const QString &rpxPath, int result)
             m_queue.prepend(rpxPath);
     } else if (result == PreviewRecorder::Failed && game != m_games.end()) {
         // The game keeps its cover art from now on.
+        // Best effort: without the marker, the preview is only tried again at the next scan.
         QFile marker(failedPath(*game));
-        marker.open(QIODevice::WriteOnly);
+        if (!marker.open(QIODevice::WriteOnly))
+            qWarning("[PREVIEW] cannot write %s: %s", qPrintable(marker.fileName()), qPrintable(marker.errorString()));
     }
     touch();
     schedule(500);
