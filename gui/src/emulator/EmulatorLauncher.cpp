@@ -167,7 +167,7 @@ void EmulatorLauncher::launch(const QString &rpxPath, const QString &title, cons
     }
 #ifdef Q_OS_WIN
     // A deployed copy must never start a core from the developer's build tree.
-    QString binary = QDir(QCoreApplication::applicationDirPath()).filePath("wemu.exe");
+    QString binary = QDir(QCoreApplication::applicationDirPath()).filePath("wemu-core.exe");
 #else
     QString binary = QString::fromUtf8(WEMU_CORE_BINARY);
 #endif
@@ -183,7 +183,7 @@ void EmulatorLauncher::launch(const QString &rpxPath, const QString &title, cons
     }
 #ifdef Q_OS_WIN
     if (!QFileInfo(binary).isExecutable())
-        binary = QDir(QCoreApplication::applicationDirPath()).filePath("../core/wemu.exe");
+        binary = QDir(QCoreApplication::applicationDirPath()).filePath("../core/wemu-core.exe");
 #else
     if (!QFileInfo(binary).isExecutable())
         binary = QDir(QCoreApplication::applicationDirPath()).filePath("../wemu");

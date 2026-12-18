@@ -4,12 +4,12 @@ $ErrorActionPreference = 'Stop'
 $bin = Split-Path (Get-Command windeployqt.exe).Source
 $prefix = Split-Path $bin
 $dest = (New-Item -ItemType Directory -Path "$Build/WEMU-Windows").FullName
-Copy-Item "$Build/core/wemu.exe", "$Build/core/wemu_shader_lower.exe", "$Build/gui/appgui.exe",
+Copy-Item "$Build/core/wemu-core.exe", "$Build/core/wemu_shader_lower.exe", "$Build/gui/WEMU.exe",
           "$PSScriptRoot/LICENSE", "$PSScriptRoot/THIRD_PARTY_LICENSES.md", "$bin/ffmpeg.exe" $dest
 # SDL2-compat loads SDL3 by name, so it is absent from the PE imports.
 if (Test-Path "$bin/SDL3.dll") { Copy-Item "$bin/SDL3.dll" $dest }
 
-windeployqt.exe --release --no-translations --no-opengl-sw --qmldir "$PSScriptRoot/gui/qml" "$dest/appgui.exe"
+windeployqt.exe --release --no-translations --no-opengl-sw --qmldir "$PSScriptRoot/gui/qml" "$dest/WEMU.exe"
 if ($LASTEXITCODE) { throw 'Qt deployment failed' }
 @"
 [Paths]
@@ -40,4 +40,4 @@ while ($todo.Count) {
 }
 Copy-Item "$prefix/share/licenses" "$dest/licenses" -Recurse
 Copy-Item "$Build/_deps/wemu_soundtouch-src/COPYING*" "$dest/licenses"
-Write-Output "Launch $dest/appgui.exe"
+Write-Output "Launch $dest/WEMU.exe"

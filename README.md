@@ -48,7 +48,7 @@ Install [MSYS2](https://www.msys2.org/), open **MSYS2 UCRT64**, update it with
 
 ```bash
 bash setup-windows.sh --test
-./build/windows/gui/appgui.exe
+./build/windows/gui/WEMU.exe
 ```
 
 The script installs UCRT64 dependencies and builds Release with Ninja. Omit
@@ -63,7 +63,7 @@ uses embedded glslang and stores shader and pipeline caches in
 experimental LLVM backend are unsupported on Windows.
 
 The GUI enables the x86-64 JIT on supported CPUs. For a CLI launch use
-`WEMU_X64_JIT=1 ./build/windows/core/wemu.exe path/to/title.rpx`.
+`WEMU_X64_JIT=1 ./build/windows/core/wemu-core.exe path/to/title.rpx`.
 Windows changes code pages from writable to executable when publishing
 blocks. The lookup table stays writable. To compare performance, run the
 same desktop session probe on both systems with identical input, display

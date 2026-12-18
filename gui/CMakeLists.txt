@@ -116,6 +116,12 @@ qt_add_translations(appgui
 qt_add_resources(APPGUI_QRC resources.qrc)
 target_sources(appgui PRIVATE ${APPGUI_QRC})
 
+if(WIN32)
+    # The GUI and core share a case-insensitive directory in portable builds.
+    set_target_properties(appgui PROPERTIES OUTPUT_NAME WEMU)
+    set_target_properties(wemu PROPERTIES OUTPUT_NAME wemu-core)
+endif()
+
 set_target_properties(appgui PROPERTIES
     WIN32_EXECUTABLE TRUE
 )
