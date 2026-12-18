@@ -248,6 +248,8 @@ Feature branches are developed off `dev`. Only `dev` can be merged into `main`.
 1. Fork the repository and create a branch from `dev`
 2. Open a pull request targeting `dev`
 
+What we welcome, the conventions and the checks a pull request must pass are in [CONTRIBUTING.md](CONTRIBUTING.md). How the project is run and what is planned: [governance and roadmap](docs/open-source/governance.md). Thanks to everyone who has contributed from outside the team: [contributors](docs/open-source/contributions.md#thank-you).
+
 ---
 
 ## Legal Notice
