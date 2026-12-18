@@ -54,7 +54,9 @@ namespace {
                 });
 #else
                 m_thread = std::thread([this] { loop(); });
+#ifdef __linux__
                 pthread_setname_np(m_thread.native_handle(), "wemu-replay");
+#endif
 #endif
             }
             ~ReplayWorker()

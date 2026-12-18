@@ -432,4 +432,8 @@ TEST_F(FsTest, ReadFileWithPos)
     EXPECT_EQ(static_cast<std::int32_t>(cpu->m_gpr[3]), 4);
     EXPECT_EQ(cpu->m_memory.read<std::uint8_t>(BUF + 0), 'D');
     EXPECT_EQ(cpu->m_memory.read<std::uint8_t>(BUF + 3), 'A');
+
+    cpu->m_gpr[5] = handle;
+    call("FSCloseFile");
+    EXPECT_EQ(cpu->m_gpr[3], 0u);
 }

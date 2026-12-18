@@ -42,6 +42,9 @@ namespace Core::Gfx {
         private:
             // Deletes the least recently used blobs down to three quarters of the capacity.
             void evict() const;
+#ifdef _WIN32
+            std::string m_cachePath;
+#endif
             int m_directory{-1};
             std::uint64_t m_capacity;
             mutable std::mutex m_mutex;

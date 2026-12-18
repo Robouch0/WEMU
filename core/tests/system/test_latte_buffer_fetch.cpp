@@ -1,3 +1,4 @@
+#include "TestEnvironment.hpp"
 #include <bit>
 #include <cstdlib>
 #include <filesystem>
@@ -556,7 +557,7 @@ TEST(VulkanRasterTest, LaterBackendsReuseStoredPipelineBinaries)
     ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
     const std::filesystem::path directory = pattern;
     const std::string previous = std::getenv("WEMU_PIPELINE_CACHE_DIR") ? std::getenv("WEMU_PIPELINE_CACHE_DIR") : "";
-    ASSERT_EQ(setenv("WEMU_PIPELINE_CACHE_DIR", directory.c_str(), 1), 0);
+    ASSERT_EQ(setenv("WEMU_PIPELINE_CACHE_DIR", directory.string().c_str(), 1), 0);
     const auto shader = Latte::lowerFragmentShader(*Latte::decodeProgram({0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
     ASSERT_TRUE(shader);
     std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {4, 0, {}}, {0, 4, {}}}};

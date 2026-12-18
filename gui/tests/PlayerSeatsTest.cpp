@@ -1,5 +1,6 @@
 #include <QCoreApplication>
 #include <QSettings>
+#include <QTemporaryDir>
 #include <gtest/gtest.h>
 
 #include "PlayerSeats.hpp"
@@ -12,10 +13,14 @@ namespace {
 
     class PlayerSeatsTest : public ::testing::Test {
         protected:
+            QTemporaryDir directory;
             void SetUp() override
             {
                 QCoreApplication::setOrganizationName("wemu-tests");
                 QCoreApplication::setApplicationName("player-seats");
+                ASSERT_TRUE(directory.isValid());
+                QSettings::setDefaultFormat(QSettings::IniFormat);
+                QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
                 QSettings().clear();
             }
     };

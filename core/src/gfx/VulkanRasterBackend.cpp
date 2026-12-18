@@ -284,18 +284,24 @@ namespace Core::Gfx {
                 bool ready{};
                 std::shared_ptr<TextureMemoryUsage> usage;
                 std::uint64_t bytes{};
+                void releaseUpload()
+                {
+                    if (staging)
+                        vkDestroyBuffer(device, staging, nullptr);
+                    if (stagingMemory)
+                        vkFreeMemory(device, stagingMemory, nullptr);
+                    staging = {};
+                    stagingMemory = {};
+                }
                 ~CachedTexture()
                 {
                     if (view)
                         vkDestroyImageView(device, view, nullptr);
                     if (image)
                         vkDestroyImage(device, image, nullptr);
-                    if (staging)
-                        vkDestroyBuffer(device, staging, nullptr);
+                    releaseUpload();
                     if (imageMemory)
                         vkFreeMemory(device, imageMemory, nullptr);
-                    if (stagingMemory)
-                        vkFreeMemory(device, stagingMemory, nullptr);
                     if (usage)
                         usage->bytes.fetch_sub(bytes, std::memory_order_relaxed);
                 }
@@ -1545,6 +1551,7 @@ void main() {
                     } catch (...) {
                         context.drainNoThrow();
                     }
+                    releaseCompletedUploads();
                     batch.reset();
                     if (gpuQueries)
                         vkDestroyQueryPool(device, gpuQueries, nullptr);
@@ -2414,9 +2421,22 @@ void main() {
                 }
 
             private:
+                // Immutable snapshots are never uploaded twice. Keeping their staging
+                // allocations for the entire LRU lifetime can exhaust the driver's
+                // maxMemoryAllocationCount before the cache reaches its byte budget.
+                void releaseCompletedUploads()
+                {
+                    if (!batch)
+                        return;
+                    for (const auto &texture : cachedTextures)
+                        if (texture && texture->staging && texture->producer.lock().get() == this)
+                            texture->releaseUpload();
+                }
+
                 void wait()
                 {
                     context.wait(batch);
+                    releaseCompletedUploads();
                     batch.reset();
                     if (gpuTimingPending) {
                         std::array<std::uint64_t, 2> stamps{};

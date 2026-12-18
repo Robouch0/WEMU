@@ -10,23 +10,34 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
+#include "WindowsCache.hpp"
+#else
 #include <spawn.h>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#endif
 #include <thread>
 #include <unistd.h>
 
 #ifdef WEMU_EMBEDDED_GLSLANG
-    #include <SPIRV/GlslangToSpv.h>
+    #ifdef _WIN32
+        #include <glslang/SPIRV/GlslangToSpv.h>
+    #else
+        #include <SPIRV/GlslangToSpv.h>
+    #endif
     #include <glslang/Public/ResourceLimits.h>
     #include <glslang/Public/ShaderLang.h>
     #include <mutex>
 #endif
 
+#ifndef _WIN32
 extern char **environ;
+#endif
 
 namespace Core::Gfx {
+#ifndef _WIN32
     namespace {
         struct TemporaryDirectory {
                 std::filesystem::path path;
@@ -107,6 +118,7 @@ namespace Core::Gfx {
         }
     } // namespace
 
+#endif
 #ifdef WEMU_EMBEDDED_GLSLANG
     namespace {
         // What `glslangValidator -V --target-env vulkan1.0` produces, without launching it (and
@@ -149,6 +161,9 @@ namespace Core::Gfx {
 
         std::atomic<std::uint64_t> g_nextModuleId{1};
 
+#ifdef _WIN32
+        using namespace WindowsCache;
+#else
         struct Descriptor {
                 int fd;
                 ~Descriptor()
@@ -159,6 +174,7 @@ namespace Core::Gfx {
         };
         bool privateOwner(const struct stat &info) { return info.st_uid == ::geteuid() && !(info.st_mode & 0077); }
 
+#endif
         std::string cacheFilename(ShaderStage stage, std::string_view source)
         {
             std::uint64_t hash = 0xCBF29CE484222325ull ^ std::uint64_t(stage); // FNV-1a
@@ -170,6 +186,7 @@ namespace Core::Gfx {
                 name += hex[hash & 15];
             return name + ".spv";
         }
+#ifndef _WIN32
         bool readAll(int fd, void *data, std::size_t bytes)
         {
             auto *out = static_cast<char *>(data);
@@ -198,12 +215,19 @@ namespace Core::Gfx {
             }
             return true;
         }
+#endif
     } // namespace
 
     SpirvCompiler::SpirvCompiler(const std::string &cacheDirectory)
     {
         if (cacheDirectory.empty())
             return;
+#ifdef _WIN32
+        if (!WindowsCache::prepare(cacheDirectory))
+            return;
+        m_cachePath = cacheDirectory;
+        m_directory = 0;
+#else
         // Create missing parents (e.g. ~/.cache/wemu); only the leaf must be private.
         for (auto slash = cacheDirectory.find('/', 1); slash != std::string::npos; slash = cacheDirectory.find('/', slash + 1))
             ::mkdir(cacheDirectory.substr(0, slash).c_str(), 0700);
@@ -215,18 +239,25 @@ namespace Core::Gfx {
             return;
         m_directory = dir.fd;
         dir.fd = -1;
+#endif
     }
 
     SpirvCompiler::~SpirvCompiler()
     {
+#ifndef _WIN32
         if (m_directory >= 0)
             ::close(m_directory);
+#endif
     }
 
     std::string SpirvCompiler::defaultCacheDirectory()
     {
         if (const char *configured = std::getenv("WEMU_SHADER_CACHE_DIR"))
             return configured;
+#ifdef _WIN32
+        if (const char *local = std::getenv("LOCALAPPDATA"); local && *local)
+            return std::string(local) + "/WEMU/spirv";
+#endif
         if (const char *cache = std::getenv("XDG_CACHE_HOME"); cache && *cache == '/')
             return std::string(cache) + "/wemu/spirv";
         if (const char *home = std::getenv("HOME"); home && *home == '/')
@@ -238,10 +269,18 @@ namespace Core::Gfx {
     {
         if (m_directory < 0)
             return nullptr;
+#ifdef _WIN32
+        Descriptor file(fs::path(m_cachePath) / cacheFilename(stage, source), false);
+        std::uint64_t fileBytes{};
+        if (!file.size(fileBytes))
+            return nullptr;
+#else
         Descriptor file{::openat(m_directory, cacheFilename(stage, source).c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
         struct stat info{};
         if (file.fd < 0 || ::fstat(file.fd, &info) || !S_ISREG(info.st_mode) || !privateOwner(info) || info.st_nlink != 1)
             return nullptr;
+        const auto fileBytes = std::uint64_t(info.st_size);
+#endif
         char magic[sizeof(kCacheMagic)]{};
         std::uint32_t storedStage{};
         std::uint64_t sourceBytes{}, wordCount{};
@@ -249,7 +288,7 @@ namespace Core::Gfx {
             !readAll(file.fd, &storedStage, sizeof(storedStage)) || storedStage != std::uint32_t(stage) ||
             !readAll(file.fd, &sourceBytes, sizeof(sourceBytes)) || sourceBytes != source.size() ||
             !readAll(file.fd, &wordCount, sizeof(wordCount)) || wordCount < 5 || wordCount > kMaxCachedWords ||
-            std::uint64_t(info.st_size) !=
+            fileBytes !=
                     sizeof(magic) + sizeof(storedStage) + sizeof(sourceBytes) + sizeof(wordCount) + sourceBytes + wordCount * 4)
             return nullptr;
         std::string stored(sourceBytes, '\0');
@@ -268,17 +307,29 @@ namespace Core::Gfx {
         if (m_directory < 0)
             return;
         static std::atomic<std::uint64_t> sequence{};
+#ifdef _WIN32
+        const auto temporary = fs::path(m_cachePath) / (".tmp-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(sequence++));
+        Descriptor file(temporary, true);
+        if (file.fd == INVALID_HANDLE_VALUE)
+            return;
+#else
         const auto temporary = ".tmp-" + std::to_string(::getpid()) + "-" + std::to_string(sequence++);
         Descriptor file{::openat(m_directory, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
         if (file.fd < 0)
             return;
+#endif
         const std::uint32_t storedStage = std::uint32_t(stage);
         const std::uint64_t sourceBytes = source.size(), wordCount = module.words.size();
         const bool written = writeAll(file.fd, kCacheMagic, sizeof(kCacheMagic)) && writeAll(file.fd, &storedStage, sizeof(storedStage)) &&
                              writeAll(file.fd, &sourceBytes, sizeof(sourceBytes)) && writeAll(file.fd, &wordCount, sizeof(wordCount)) &&
                              writeAll(file.fd, source.data(), source.size()) && writeAll(file.fd, module.words.data(), module.words.size() * 4);
+#ifdef _WIN32
+        if (!file.publish(written, temporary, fs::path(m_cachePath) / cacheFilename(stage, source)))
+            return;
+#else
         if (!written || ::renameat(m_directory, temporary.c_str(), m_directory, cacheFilename(stage, source).c_str()))
             ::unlinkat(m_directory, temporary.c_str(), 0);
+#endif
     }
 
     bool SpirvCompiler::available() noexcept

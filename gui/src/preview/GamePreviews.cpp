@@ -1,5 +1,6 @@
 #include "GamePreviews.hpp"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
@@ -64,7 +65,11 @@ GamePreviews::GamePreviews(TitleScanner &library, EmulatorLauncher &game, AppPre
             schedule(3000);
     });
 
-    m_ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+#ifdef Q_OS_WIN
+    m_ffmpeg = QStandardPaths::findExecutable("ffmpeg.exe", {QCoreApplication::applicationDirPath()});
+#endif
+    if (m_ffmpeg.isEmpty())
+        m_ffmpeg = QStandardPaths::findExecutable("ffmpeg");
     if (m_ffmpeg.isEmpty() || !m_cache.mkpath(".")) {
         qInfo("[PREVIEW] FFmpeg not found: no game previews are recorded");
     } else {

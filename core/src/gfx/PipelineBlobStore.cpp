@@ -5,17 +5,25 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#include "WindowsCache.hpp"
+#else
 #include <dirent.h>
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#endif
 namespace Core::Gfx {
     namespace {
         constexpr char kMagic[8]{'W', 'E', 'M', 'U', 'P', 'P', 'L', '1'};
         // Larger than any single pipeline binary; guards against reading a corrupt size.
         constexpr std::uint64_t kMaxBlobBytes = std::uint64_t{64} * 1024 * 1024;
+        constexpr std::uint64_t kHeaderBytes = sizeof(kMagic) + 2 * sizeof(std::uint64_t);
+#ifdef _WIN32
+        using namespace WindowsCache;
+#else
         struct Descriptor {
                 int fd;
                 ~Descriptor()
@@ -24,8 +32,8 @@ namespace Core::Gfx {
                         ::close(fd);
                 }
         };
-        constexpr std::uint64_t kHeaderBytes = sizeof(kMagic) + 2 * sizeof(std::uint64_t);
         bool privateOwner(const struct stat &info) { return info.st_uid == ::geteuid() && !(info.st_mode & 0077); }
+#endif
         std::string filename(std::uint64_t key)
         {
             constexpr char hex[] = "0123456789abcdef";
@@ -34,6 +42,7 @@ namespace Core::Gfx {
                 name += hex[key & 15];
             return name + ".bin";
         }
+#ifndef _WIN32
         bool readAll(int fd, void *data, std::size_t bytes)
         {
             auto *out = static_cast<char *>(data);
@@ -62,6 +71,7 @@ namespace Core::Gfx {
             }
             return true;
         }
+#endif
     } // namespace
 
     std::uint64_t hashBytes(const void *data, std::size_t size, std::uint64_t seed) noexcept
@@ -76,6 +86,12 @@ namespace Core::Gfx {
     {
         if (directory.empty())
             return;
+#ifdef _WIN32
+        if (!WindowsCache::prepare(directory))
+            return;
+        m_cachePath = directory;
+        m_directory = 0;
+#else
         // Create missing parents (e.g. ~/.cache/wemu); only the leaf must be private.
         for (auto slash = directory.find('/', 1); slash != std::string::npos; slash = directory.find('/', slash + 1))
             ::mkdir(directory.substr(0, slash).c_str(), 0700);
@@ -87,20 +103,27 @@ namespace Core::Gfx {
             return;
         m_directory = dir.fd;
         dir.fd = -1;
+#endif
         m_bytes = ~std::uint64_t{}; // counted by the first eviction pass
         evict();
     }
 
     PipelineBlobStore::~PipelineBlobStore()
     {
+#ifndef _WIN32
         if (m_directory >= 0)
             ::close(m_directory);
+#endif
     }
 
     std::string PipelineBlobStore::defaultDirectory()
     {
         if (const char *configured = std::getenv("WEMU_PIPELINE_CACHE_DIR"))
             return configured;
+#ifdef _WIN32
+        if (const char *local = std::getenv("LOCALAPPDATA"); local && *local)
+            return std::string(local) + "/WEMU/pipelines";
+#endif
         if (const char *cache = std::getenv("XDG_CACHE_HOME"); cache && *cache == '/')
             return std::string(cache) + "/wemu/pipelines";
         if (const char *home = std::getenv("HOME"); home && *home == '/')
@@ -156,6 +179,9 @@ namespace Core::Gfx {
         std::lock_guard lock(m_mutex);
         if (m_directory < 0 || m_bytes <= m_capacity)
             return;
+#ifdef _WIN32
+        m_bytes = WindowsCache::evict(m_cachePath, m_capacity);
+#else
         // A private duplicate: closedir closes the descriptor it reads.
         const int listing = ::openat(m_directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         DIR *entries = listing >= 0 ? ::fdopendir(listing) : nullptr;
@@ -194,26 +220,41 @@ namespace Core::Gfx {
             }
         }
         m_bytes = total;
+#endif
     }
 
     std::vector<std::byte> PipelineBlobStore::load(std::uint64_t key) const
     {
         if (m_directory < 0)
             return {};
+#ifdef _WIN32
+        Descriptor file(fs::path(m_cachePath) / filename(key), false);
+        std::uint64_t fileBytes{};
+        if (!file.size(fileBytes))
+            return {};
+#else
         Descriptor file{::openat(m_directory, filename(key).c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
         struct stat info{};
         if (file.fd < 0 || ::fstat(file.fd, &info) || !S_ISREG(info.st_mode) || !privateOwner(info) || info.st_nlink != 1)
             return {};
+        const auto fileBytes = std::uint64_t(info.st_size);
+#endif
         char magic[sizeof(kMagic)]{};
         std::uint64_t storedKey{}, size{};
         if (!readAll(file.fd, magic, sizeof(magic)) || std::memcmp(magic, kMagic, sizeof(magic)) != 0 ||
             !readAll(file.fd, &storedKey, sizeof(storedKey)) || storedKey != key || !readAll(file.fd, &size, sizeof(size)) || size == 0 ||
-            size > kMaxBlobBytes || std::uint64_t(info.st_size) != kHeaderBytes + size)
+            size > kMaxBlobBytes || fileBytes != kHeaderBytes + size)
             return {};
         std::vector<std::byte> data(size);
         if (!readAll(file.fd, data.data(), data.size()))
             return {};
+#ifdef _WIN32
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        SetFileTime(file.fd, nullptr, nullptr, &now);
+#else
         ::futimens(file.fd, nullptr); // recently used: evicted last
+#endif
         return data;
     }
 
@@ -222,17 +263,29 @@ namespace Core::Gfx {
         if (m_directory < 0 || data.empty() || data.size() > kMaxBlobBytes)
             return;
         static std::atomic<std::uint64_t> sequence{};
+#ifdef _WIN32
+        const auto temporary = fs::path(m_cachePath) / (".tmp-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(sequence++));
+        Descriptor file(temporary, true);
+        if (file.fd == INVALID_HANDLE_VALUE)
+            return;
+#else
         const auto temporary = ".tmp-" + std::to_string(::getpid()) + "-" + std::to_string(sequence++);
         Descriptor file{::openat(m_directory, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
         if (file.fd < 0)
             return;
+#endif
         const std::uint64_t size = data.size();
         const bool written = writeAll(file.fd, kMagic, sizeof(kMagic)) && writeAll(file.fd, &key, sizeof(key)) &&
                              writeAll(file.fd, &size, sizeof(size)) && writeAll(file.fd, data.data(), data.size());
+#ifdef _WIN32
+        if (!file.publish(written, temporary, fs::path(m_cachePath) / filename(key)))
+            return;
+#else
         if (!written || ::renameat(m_directory, temporary.c_str(), m_directory, filename(key).c_str())) {
             ::unlinkat(m_directory, temporary.c_str(), 0);
             return;
         }
+#endif
         {
             std::lock_guard lock(m_mutex);
             m_bytes += kHeaderBytes + size; // a replaced blob is counted twice until the next count

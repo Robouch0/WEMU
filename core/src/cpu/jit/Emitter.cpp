@@ -103,6 +103,23 @@ namespace Core::Jit {
 
     void Emitter::callHost(const void *fn)
     {
+#ifdef _WIN32
+        // Blocks stage integer arguments in SysV order. Win64 returns the
+        // two-word load result through a hidden first argument.
+        const bool load = fn == reinterpret_cast<const void *>(&loadSlow);
+        if (load) {
+            mov(r9d, edx);
+            mov(r8d, esi);
+            mov(rdx, rdi);
+            lea(rcx, ptr[rsp + 32]);
+        } else {
+            if (fn == reinterpret_cast<const void *>(&storeSlow))
+                mov(r9d, ecx);
+            mov(r8, rdx);
+            mov(edx, esi);
+            mov(rcx, rdi);
+        }
+#endif
         const auto next = reinterpret_cast<std::intptr_t>(getCurr()) + 5;
         const auto delta = reinterpret_cast<std::intptr_t>(fn) - next;
         if (delta == static_cast<std::int32_t>(delta)) {
@@ -111,12 +128,18 @@ namespace Core::Jit {
             mov(rax, reinterpret_cast<std::uintptr_t>(fn));
             call(rax);
         }
+#ifdef _WIN32
+        if (load) {
+            mov(rax, qword[rsp + 32]);
+            mov(rdx, qword[rsp + 40]);
+        }
+#endif
     }
 
     void Emitter::emitStubs(Stubs &stubs, const TableEntry *table)
     {
         Xbyak::Label lookup, miss, exit;
-        // void enter(Context *context, std::uint32_t pc): System V entry from the interpreter.
+        // void enter(Context *context, std::uint32_t pc): native entry from the interpreter.
         stubs.enter = getCurr<void (*)(Context *, std::uint32_t)>();
         push(rbp);
         mov(rbp, rsp);
@@ -125,7 +148,17 @@ namespace Core::Jit {
         push(r13);
         push(r14);
         push(r15);
+#ifdef _WIN32
+        // Preserve the extra Win64 nonvolatile GPRs. The emitter uses only
+        // volatile XMM0-5. Reserve shadow space, LoadResult and alignment once.
+        push(rdi);
+        push(rsi);
+        sub(rsp, 56);
+        mov(rdi, rcx);
+        mov(esi, edx);
+#else
         sub(rsp, 8); // calls from blocks see a 16-byte aligned stack
+#endif
         mov(r15, rdi);
         mov(rbx, qword[r15 + CTX(gprBase)]);
         mov(r12, qword[r15 + CTX(ramBias)]);
@@ -151,7 +184,13 @@ namespace Core::Jit {
         L(exit);
         stubs.exit = getCurr();
         mov(qword[r15 + CTX(retired)], r13);
+#ifdef _WIN32
+        add(rsp, 56);
+        pop(rsi);
+        pop(rdi);
+#else
         add(rsp, 8);
+#endif
         pop(r15);
         pop(r14);
         pop(r13);

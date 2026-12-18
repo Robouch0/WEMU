@@ -30,7 +30,7 @@ option(ENABLE_COVERAGE "Enable coverage reporting" OFF)
 option(WEMU_BUILD_GUI "Build the desktop game library" OFF)
 option(WEMU_EMBED_GLSLANG "Compile shaders in-process with glslang instead of launching glslangValidator" ON)
 option(WEMU_ENABLE_LLVM "Build experimental PPC native block compiler (LLVM 19)" OFF)
-option(WEMU_ENABLE_X64_JIT "Build the PPC x86-64 block recompiler (Linux x86-64)" ON)
+option(WEMU_ENABLE_X64_JIT "Build the PPC x86-64 block recompiler (Linux and Windows x86-64)" ON)
 if(WEMU_BUILD_GUI AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_subdirectory(../gui gui)
 endif()
@@ -173,7 +173,7 @@ target_link_libraries(core PRIVATE
         SoundTouch
         ${ZLIB_LIBRARIES}
         Vulkan::Vulkan
-        ${SDL2_LIBRARIES}
+        SDL2::SDL2
 )
 
 target_compile_features(core PUBLIC cxx_std_23)
@@ -225,22 +225,30 @@ if(WEMU_ENABLE_LLVM)
     target_compile_definitions(core PUBLIC WEMU_HAS_LLVM=1)
     target_link_libraries(core PRIVATE LLVM)
 endif()
-# PowerPC -> x86-64 block recompiler (WEMU_X64_JIT=1). Linux x86-64 only: System V ABI, mmap/mprotect.
-if(WEMU_ENABLE_X64_JIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+# PowerPC -> x86-64 block recompiler (WEMU_X64_JIT=1). Linux and Windows x86-64.
+if(WEMU_ENABLE_X64_JIT AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32) AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     target_sources(core PRIVATE src/cpu/jit/CodeBuffer.cpp src/cpu/jit/Callouts.cpp src/cpu/jit/X64Jit.cpp src/cpu/jit/Emitter.cpp
             src/cpu/jit/EmitInteger.cpp src/cpu/jit/EmitSystem.cpp src/cpu/jit/EmitMemory.cpp src/cpu/jit/EmitBranch.cpp src/cpu/jit/EmitFloat.cpp)
     target_include_directories(core SYSTEM PRIVATE third_party/xbyak)
     target_compile_definitions(core PUBLIC WEMU_HAS_X64_JIT=1)
 endif()
 if(WEMU_EMBED_GLSLANG)
-    include(cmake/Glslang.cmake)
-    target_link_libraries(core PRIVATE glslang SPIRV glslang-default-resource-limits)
+    if(WIN32)
+        find_package(glslang CONFIG REQUIRED)
+        target_link_libraries(core PRIVATE glslang::glslang glslang::SPIRV glslang::glslang-default-resource-limits)
+    else()
+        include(cmake/Glslang.cmake)
+        target_link_libraries(core PRIVATE glslang SPIRV glslang-default-resource-limits)
+    endif()
     target_compile_definitions(core PRIVATE WEMU_EMBEDDED_GLSLANG=1)
 endif()
-if(WEMU_RUNTIME_SPIRV_VAL)
+if(WIN32 AND NOT WEMU_EMBED_GLSLANG)
+    message(FATAL_ERROR "Windows requires embedded glslang")
+endif()
+if(NOT WIN32 AND WEMU_RUNTIME_SPIRV_VAL)
     target_compile_definitions(core PRIVATE WEMU_RUNTIME_SPIRV_VAL="${WEMU_RUNTIME_SPIRV_VAL}")
 endif()
-if(WEMU_RUNTIME_GLSLANG AND WEMU_RUNTIME_SPIRV_VAL)
+if(NOT WIN32 AND WEMU_RUNTIME_GLSLANG AND WEMU_RUNTIME_SPIRV_VAL)
     target_compile_definitions(core PRIVATE
         WEMU_RUNTIME_GLSLANG="${WEMU_RUNTIME_GLSLANG}")
 endif()
@@ -253,12 +261,14 @@ endif()
 # ------------------------------------------------------------
 # 4. GOOGLE TEST
 # ------------------------------------------------------------
-include(FetchContent)
-FetchContent_Declare(
-        googletest
-        URL https://github.com/google/googletest/archive/refs/heads/main.zip
-)
-FetchContent_MakeAvailable(googletest)
+if(NOT WIN32)
+    include(FetchContent)
+    FetchContent_Declare(
+            googletest
+            URL https://github.com/google/googletest/archive/refs/heads/main.zip
+    )
+    FetchContent_MakeAvailable(googletest)
+endif()
 
 enable_testing()
 

@@ -4,12 +4,12 @@
 ![Last Commit](https://img.shields.io/github/last-commit/Robouch0/WEMU/dev)
 ![Language](https://img.shields.io/github/languages/top/Robouch0/WEMU)
 ![C++23](https://img.shields.io/badge/C%2B%2B-23-blue?logo=cplusplus)
-![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey?logo=linux)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey?logo=linux)
 ![GitHub Actions Status](https://img.shields.io/github/actions/workflow/status/Robouch0/WEMU/wemu-checks.yml?branch=dev&label=Build)
 
 # WEMU — Wii U Emulator
 
-WEMU is an open-source Wii U emulator for Linux and macOS, written in C++23. The project is in early development: homebrew demos run, while commercial-title booting and rendering remain experimental.
+WEMU is an open-source Wii U emulator for Linux, macOS and Windows, written in C++23. The project is in early development: homebrew demos run, while commercial-title booting and rendering remain experimental.
 
 Our goal is to accurately emulate the Wii U's PowerPC CPU and GPU in order to run Wii U software. What sets WEMU apart from existing solutions like Cemu is a companion feature: **use your phone as the Wii U GamePad**. The WEMU GamePad app (Android and iOS, in [`mobile/`](mobile/)) streams the GamePad screen from the emulator to your phone over Wi-Fi and sends buttons, sticks, touch and motion back, replacing the physical GamePad entirely. See [docs/features/mobile-gamepad.md](docs/features/mobile-gamepad.md).
 
@@ -37,11 +37,40 @@ Commercial games are not yet fully playable. Current components include:
 
 ## Building from Source
 
-**Platforms:** Linux (Ubuntu/Debian, Fedora, Arch) and macOS on Apple Silicon (Homebrew,
-Vulkan through MoltenVK). The x86-64 JIT is Linux x86-64 only; on macOS the CPU runs on the
+**Platforms:** Linux (Ubuntu/Debian, Fedora, Arch), Windows x86-64 (MSYS2 UCRT64) and macOS on Apple Silicon (Homebrew,
+Vulkan through MoltenVK). The x86-64 JIT supports Linux and Windows x86-64; on macOS the CPU runs on the
 interpreter or the optional LLVM compiler.
 
-### Quick start (recommended)
+### Windows x86-64
+
+Install [MSYS2](https://www.msys2.org/), open **MSYS2 UCRT64**, update it with
+`pacman -Syu` (reopen UCRT64 and repeat if prompted), then run from the repository root
+
+```bash
+bash setup-windows.sh --test
+./build/windows/gui/appgui.exe
+```
+
+The script installs UCRT64 dependencies and builds Release with Ninja. Omit
+`--test` for just the GUI, core and shader tool. Use `JOBS=4` on low-memory
+machines. Run from UCRT64 so Windows can find Qt, SDL and FFmpeg DLLs.
+To stage a portable folder, run
+`powershell.exe -NoProfile -File ./package-windows.ps1` from the same
+shell with a fresh `build/windows/WEMU-Windows` destination.
+Install a Vulkan-capable graphics driver for rendering. The Windows build
+uses embedded glslang and stores shader and pipeline caches in
+`%LOCALAPPDATA%/WEMU`. The external POSIX shader tool runner and the
+experimental LLVM backend are unsupported on Windows.
+
+The GUI enables the x86-64 JIT on supported CPUs. For a CLI launch use
+`WEMU_X64_JIT=1 ./build/windows/core/wemu.exe path/to/title.rpx`.
+Windows changes code pages from writable to executable when publishing
+blocks. The lookup table stays writable. To compare performance, run the
+same desktop session probe on both systems with identical input, display
+settings and warm caches. Compare the same range in `frames.csv` and
+report cold-start timing separately.
+
+### Linux and macOS quick start
 
 ```bash
 git clone https://github.com/Robouch0/WEMU.git

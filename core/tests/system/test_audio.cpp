@@ -1,3 +1,4 @@
+#include "TestEnvironment.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>

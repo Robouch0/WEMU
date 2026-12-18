@@ -13,6 +13,10 @@
 
 #include <bitset>
 #include <cstdlib>
+#include <cstdio>
+#ifdef _WIN32
+#include <SDL2/SDL.h>
+#endif
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -48,24 +52,24 @@
 
 void print_elf32_ehdr(const Elf32_Ehdr &ehdr)
 {
-    dprintf(1, "ELF header:\n");
-    dprintf(1, "e_ident\t\t%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n", ehdr.e_ident[0], ehdr.e_ident[1], ehdr.e_ident[2],
+    std::printf("ELF header:\n");
+    std::printf("e_ident\t\t%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n", ehdr.e_ident[0], ehdr.e_ident[1], ehdr.e_ident[2],
             ehdr.e_ident[3], ehdr.e_ident[4], ehdr.e_ident[5], ehdr.e_ident[6], ehdr.e_ident[7], ehdr.e_ident[8], ehdr.e_ident[9], ehdr.e_ident[10],
             ehdr.e_ident[11], ehdr.e_ident[12], ehdr.e_ident[13], ehdr.e_ident[14], ehdr.e_ident[15]);
-    dprintf(1, "e_type\t\t0x%04x [%s]\n", ehdr.e_type, (ehdr.e_type == 0xFE01) ? "RPL" : "UNKNOWN");
-    dprintf(1, "e_machine\t0x%04x [%s]\n", ehdr.e_machine, (ehdr.e_machine == 0x0014) ? "PowerPC" : "UNKNOWN");
-    dprintf(1, "e_version\t0x%08x\n", ehdr.e_version);
-    dprintf(1, "e_entry\t\t0x%08x\n", ehdr.e_entry);
-    dprintf(1, "e_phoff\t\t0x%08x\n", ehdr.e_phoff);
-    dprintf(1, "e_shoff\t\t0x%08x\n", ehdr.e_shoff);
-    dprintf(1, "e_flags\t\t0x%08x\n", ehdr.e_flags);
-    dprintf(1, "e_ehsize\t0x%04x\n", ehdr.e_ehsize);
-    dprintf(1, "e_phentsize\t0x%04x\n", ehdr.e_phentsize);
-    dprintf(1, "e_phnum\t\t0x%04x\n", ehdr.e_phnum);
-    dprintf(1, "e_shentsize\t0x%04x\n", ehdr.e_shentsize);
-    dprintf(1, "e_shnum\t\t0x%04x\n", ehdr.e_shnum);
-    dprintf(1, "e_shstrndx\t0x%04x\n", ehdr.e_shstrndx);
-    dprintf(1, "\n");
+    std::printf("e_type\t\t0x%04x [%s]\n", ehdr.e_type, (ehdr.e_type == 0xFE01) ? "RPL" : "UNKNOWN");
+    std::printf("e_machine\t0x%04x [%s]\n", ehdr.e_machine, (ehdr.e_machine == 0x0014) ? "PowerPC" : "UNKNOWN");
+    std::printf("e_version\t0x%08x\n", ehdr.e_version);
+    std::printf("e_entry\t\t0x%08x\n", ehdr.e_entry);
+    std::printf("e_phoff\t\t0x%08x\n", ehdr.e_phoff);
+    std::printf("e_shoff\t\t0x%08x\n", ehdr.e_shoff);
+    std::printf("e_flags\t\t0x%08x\n", ehdr.e_flags);
+    std::printf("e_ehsize\t0x%04x\n", ehdr.e_ehsize);
+    std::printf("e_phentsize\t0x%04x\n", ehdr.e_phentsize);
+    std::printf("e_phnum\t\t0x%04x\n", ehdr.e_phnum);
+    std::printf("e_shentsize\t0x%04x\n", ehdr.e_shentsize);
+    std::printf("e_shnum\t\t0x%04x\n", ehdr.e_shnum);
+    std::printf("e_shstrndx\t0x%04x\n", ehdr.e_shstrndx);
+    std::printf("\n");
 }
 
 void print_symbols(Core::Binary &binary)
@@ -100,6 +104,9 @@ void print_section(const Core::Section &section)
 
 int main(const int ac, char const *const *av)
 {
+#ifdef _WIN32
+    SDL_SetMainReady();
+#endif
     // Before any thread or Vulkan instance exists: the driver reads it once, and setenv is not
     // safe while other threads read the environment.
     Core::Gfx::PipelineBlobStore::configureDriverCache();

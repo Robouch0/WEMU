@@ -1,4 +1,4 @@
-#include <QDir>
+#include <QCoreApplication>
 #include <QFile>
 #include <QStandardPaths>
 #include <gtest/gtest.h>
@@ -10,9 +10,11 @@ class InputProfileManagerTest : public testing::Test {
 protected:
     void SetUp() override
     {
+        QCoreApplication::setOrganizationName("wemu-tests");
+        QCoreApplication::setApplicationName("input-profiles");
         QStandardPaths::setTestModeEnabled(true);
         const auto directory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-        for (const auto &name : QDir(directory).entryList(QDir::Files)) QFile::remove(directory + "/" + name);
+        QFile::remove(directory + "/bindings.json");
     }
 };
 }

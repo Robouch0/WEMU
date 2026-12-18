@@ -115,7 +115,7 @@ namespace {
         return 0;
     }
 
-    std::uint32_t open(Core::Interpreter &cpu)
+    std::uint32_t openDecoder(Core::Interpreter &cpu)
     {
         auto *s = session(cpu);
         if (!s || s->decoder)
@@ -402,7 +402,7 @@ void RegisterH264Functions()
     Core::syscallHandler.registerSyscall("H264DECMemoryRequirement", memoryRequirement);
     Core::syscallHandler.registerSyscall("H264DECCheckMemSegmentation", guarded<checkMemory>);
     Core::syscallHandler.registerSyscall("H264DECInitParam", guarded<init>);
-    Core::syscallHandler.registerSyscall("H264DECOpen", guarded<open>);
+    Core::syscallHandler.registerSyscall("H264DECOpen", guarded<openDecoder>);
     Core::syscallHandler.registerSyscall("H264DECBegin", guarded<begin>);
     Core::syscallHandler.registerSyscall("H264DECClose", guarded<closeDecoder>);
     Core::syscallHandler.registerSyscall("H264DECSetParam_FPTR_OUTPUT", guarded<setParameter<1>>);

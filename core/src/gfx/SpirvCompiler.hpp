@@ -55,6 +55,9 @@ namespace Core::Gfx {
             using StageCache = std::unordered_map<std::string, std::shared_ptr<const SpirvModule>, SourceHash, std::equal_to<>>;
             std::array<StageCache, 3> m_cache;
             std::size_t m_cacheBytes{};
+#ifdef _WIN32
+            std::string m_cachePath;
+#endif
             int m_directory{-1};
             std::uint64_t m_diskHits{};
             std::shared_ptr<SpirvModule> loadCached(ShaderStage stage, std::string_view source) const;

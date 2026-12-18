@@ -52,13 +52,16 @@ namespace {
 int main(int argc, char *argv[])
 {
     configureGpuPreference();
+#ifdef _WIN32
+    SDL_SetMainReady();
+#endif
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (SDL_Init(SDL_INIT_GAMECONTROLLER) != 0) qFatal("SDL_Init failed: %s", SDL_GetError());
     QGuiApplication app(argc, argv);
     app.setOrganizationName("WEMU");
     app.setApplicationName("WEMU");
-#ifdef Q_OS_MACOS
-    // The native macOS style ignores the custom backgrounds the QML controls draw; use the Linux default.
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    // The native style ignores the custom backgrounds the QML controls draw; use the Linux default.
     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) QQuickStyle::setStyle("Fusion");
 #endif
     QCommandLineParser parser;
@@ -132,9 +135,10 @@ int main(int argc, char *argv[])
     auto *gameView = engine.rootObjects().first()->findChild<GameView *>("gameView");
     if (!gameView)
         qFatal("The game presentation item was not created");
+    // Record receipt before setFrame can acknowledge a hidden window synchronously.
+    installSessionProbe(app, launcher, *gameView);
     QObject::connect(&launcher, &EmulatorLauncher::frameReady, gameView, &GameView::setFrame);
     QObject::connect(gameView, &GameView::framePresented, &launcher, &EmulatorLauncher::acknowledgeFrame);
-    installSessionProbe(app, launcher, *gameView);
     const int result = app.exec();
     input.stopPolling();
     return result;

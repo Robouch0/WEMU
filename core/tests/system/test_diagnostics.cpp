@@ -1,3 +1,4 @@
+#include "TestEnvironment.hpp"
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <unistd.h>

@@ -58,7 +58,8 @@ TEST(LoaderTest, NobitsNeedsNoFileBytesAndDataImportsFollowItsMemoryExtent)
     section(3, 19, SHT_STRTAB, 0, 0, payload + sizeof(names) + 16, 1, 0);
     section(4, 27, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0x10000000, 0, 0x4000, 0);
     section(5, 32, SHT_RPL_IMPORTS, SHF_ALLOC, 0xC0000000, bytes.size() - 4, 4, 0);
-    char path[] = "/tmp/wemu-loader-test-XXXXXX";
+    auto pattern = (std::filesystem::temp_directory_path() / "wemu-loader-test-XXXXXX").string();
+    auto *path = pattern.data();
     const auto fd = mkstemp(path);
     ASSERT_GE(fd, 0);
     close(fd);
@@ -124,7 +125,8 @@ TEST(LoaderTest, CafeRelativeHalfwordRelocationsUseGreenHillsNumbering)
         word(relas + i * 12 + 4, 251 + i);
         word(relas + i * 12 + 8, target + 0x18004);
     }
-    char path[] = "/tmp/wemu-relocation-test-XXXXXX";
+    auto pattern = (std::filesystem::temp_directory_path() / "wemu-relocation-test-XXXXXX").string();
+    auto *path = pattern.data();
     const auto fd = mkstemp(path);
     ASSERT_GE(fd, 0);
     close(fd);
