@@ -3,10 +3,31 @@
 #include <QByteArray>
 #include <QImage>
 #include <memory>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
 namespace WemuSession {
+#ifdef Q_OS_WIN
+    // Copy before acknowledging the slot. Normalize the unused alpha byte
+    // during the copy so that we only write each destination pixel once.
+    inline QImage sharedFrameImage(const char *pixels, quint32 width, quint32 height)
+    {
+        if (!pixels || !width || !height || width > 4096 || height > 4096)
+            throw std::runtime_error("Invalid shared framebuffer dimensions");
+        QImage image(int(width), int(height), QImage::Format_RGBX8888);
+        if (image.isNull())
+            throw std::runtime_error("Cannot allocate the game display image");
+        auto *dest = image.bits();
+        for (qsizetype i = 0, bytes = qsizetype(width) * height * 4; i < bytes; i += 4) {
+            quint32 value;
+            std::memcpy(&value, pixels + i, 4);
+            value |= 0xff000000u; // Windows is little-endian.
+            std::memcpy(dest + i, &value, 4);
+        }
+        return image;
+    }
+#endif
     // Immutable packet storage follows every QImage copy, including the render
     // thread's last reference. Writable QImage access detaches in the usual way.
     inline QImage frameImage(QByteArray body, qsizetype offset, quint32 width, quint32 height)

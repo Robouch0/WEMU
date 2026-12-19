@@ -50,7 +50,13 @@ EmulatorLauncher::EmulatorLauncher(QObject *parent, Mode mode) : QObject(parent)
     m_gamepadTimer.setInterval(8);
     connect(&m_gamepadTimer, &QTimer::timeout, this, &EmulatorLauncher::sendGamepad);
     m_stopTimer.setSingleShot(true);
+#ifdef Q_OS_WIN
+    // Releasing a large Vulkan scene can exceed two seconds under memory
+    // pressure. Leave time for the core to finish teardown before killing it.
+    m_stopTimer.setInterval(8000);
+#else
     m_stopTimer.setInterval(2000);
+#endif
     connect(&m_stopTimer, &QTimer::timeout, &m_process, &QProcess::kill);
     connect(&m_process, &QProcess::stateChanged, this, [this]() {
         if (!running())
@@ -78,7 +84,7 @@ EmulatorLauncher::~EmulatorLauncher()
 {
     if (running()) {
         stop();
-        if (!m_process.waitForFinished(2000)) {
+        if (!m_process.waitForFinished(m_stopTimer.interval())) {
             m_process.terminate();
             if (m_process.waitForFinished(500))
                 return;
@@ -216,6 +222,8 @@ void EmulatorLauncher::launch(const QString &rpxPath, const QString &title, cons
     const auto region = systemRegion() ? unsigned(systemRegion()) : titleRegion;
     auto environment = desktopLaunchEnvironment(QProcessEnvironment::systemEnvironment(), contentPath, font,
                                                      nativeCpu, nativeCache, unsigned(systemLanguage()), region, titleRegion, x64Cpu);
+    if (qEnvironmentVariableIsSet("QT_WEMU_SESSION_PROBE") && qEnvironmentVariableIntValue("QT_WEMU_FRAME_PROFILE") == 1)
+        environment.insert("WEMU_FRAME_PROFILE", "1");
     environment.insert("WEMU_AUDIO_VOLUME", QString::number(sessionVolume()));
     if (m_mode == Mode::Background)
         environment.insert("SDL_AUDIODRIVER", "dummy");
@@ -229,6 +237,13 @@ void EmulatorLauncher::launch(const QString &rpxPath, const QString &title, cons
     }
     m_logPath = logs + (m_mode == Mode::Background ? "/preview-" : "/session-") + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz") + ".log";
     emit logPathChanged();
+#ifdef Q_OS_WIN
+    if (qEnvironmentVariableIntValue("QT_WEMU_SOCKET_FRAMES") != 1) {
+        m_scanout.setKey(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        if (m_scanout.create(WemuSession::mappingBytes))
+            environment.insert("WEMU_SCANOUT_KEY", m_scanout.key());
+    }
+#endif
     m_process.setProcessEnvironment(environment);
     m_process.setWorkingDirectory(QFileInfo(rpxPath).absolutePath());
     m_process.setProcessChannelMode(QProcess::MergedChannels);
@@ -265,6 +280,10 @@ void EmulatorLauncher::openLog()
 void EmulatorLauncher::clearChannel()
 {
     m_server.close();
+#ifdef Q_OS_WIN
+    if (m_scanout.isAttached())
+        m_scanout.detach();
+#endif
     if (m_socket) {
         m_socket->disconnect(this);
         m_socket->abort();
@@ -363,16 +382,29 @@ void EmulatorLauncher::readChannel()
                 m_sentPlayers = {};
                 sendPlayers();
                 emit sessionChanged();
-            } else if (type == quint32(WemuSession::Type::Frame) && m_connected) {
+            } else if ((type == quint32(WemuSession::Type::Frame) || type == quint32(WemuSession::Type::SharedFrame)) && m_connected) {
                 quint64 sequence{}, presents{}, movies{};
                 quint32 width{}, height{}, swapInterval{};
                 double presentFps{}, movieFps{};
                 stream >> sequence >> width >> height >> presentFps >> movieFps >> presents >> movies >> swapInterval;
                 const auto offset = stream.device()->pos();
                 if (stream.status() != QDataStream::Ok || m_frames.size() + unsigned(m_awaitingFrame != 0) >= 2 || sequence != m_lastFrame + 1 ||
-                    !width || !height || width > 4096 || height > 4096 || std::uint64_t(width) * height * 4 != std::uint64_t(body.size() - offset))
+                    !width || !height || width > 4096 || height > 4096)
                     throw std::runtime_error("Invalid game framebuffer");
-                const auto image = WemuSession::frameImage(std::move(body), offset, width, height);
+                QImage image;
+                if (type == quint32(WemuSession::Type::SharedFrame)) {
+#ifdef Q_OS_WIN
+                    const qsizetype bytes = qsizetype(width) * height * 4;
+                    if (!stream.atEnd() || !m_scanout.isAttached() || bytes > WemuSession::slotBytes)
+                        throw std::runtime_error("Invalid shared framebuffer");
+                    const auto *pixels = static_cast<const char *>(m_scanout.constData()) + WemuSession::frameOffset(sequence);
+                    image = WemuSession::sharedFrameImage(pixels, width, height);
+#else
+                    throw std::runtime_error("Shared framebuffer unavailable");
+#endif
+                } else {
+                    image = WemuSession::frameImage(std::move(body), offset, width, height);
+                }
                 if (qEnvironmentVariableIntValue("QT_WEMU_INPUT_TRACE") == 1 &&
                     (!m_hasFrame || sequence % 300 == 0 || (movieFps < 0 && m_movieFps >= 0)))
                     qInfo("[SESSION_FRAME] presents=%llu movies=%llu present_fps=%.2f movie_fps=%.2f",

@@ -3,12 +3,21 @@
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <utility>
+#include <cstring>
 
 #include "frontend/QtSessionProtocol.hpp"
 
 namespace Core::Frontend {
     QtHostPresenter::QtHostPresenter(const QString &serverName)
     {
+#ifdef Q_OS_WIN
+        const auto key = qEnvironmentVariable("WEMU_SCANOUT_KEY");
+        if (!key.isEmpty()) {
+            m_scanout.setKey(key);
+            if (m_scanout.attach() && m_scanout.size() < WemuSession::mappingBytes)
+                m_scanout.detach();
+        }
+#endif
         m_socket.connectToServer(serverName);
         if (!m_socket.waitForConnected(5000))
             throw std::runtime_error("Unable to connect to the WEMU window");
@@ -124,7 +133,19 @@ namespace Core::Frontend {
         QByteArray body;
         QDataStream stream(&body, QIODevice::WriteOnly);
         WemuSession::configure(stream);
-        stream << quint32(WemuSession::Type::Frame) << ++m_sequence << quint32(width) << quint32(height) << statistics.presentFps
+        auto type = WemuSession::Type::Frame;
+        ++m_sequence;
+#ifdef Q_OS_WIN
+        // The socket publishes completed writes. FrameAck prevents reuse until
+        // the GUI has copied the slot, even if the render thread retains its QImage.
+        if (m_scanout.isAttached() && rgba.size() <= WemuSession::slotBytes) {
+            auto *slot = static_cast<char *>(m_scanout.data()) + WemuSession::frameOffset(m_sequence);
+            std::memcpy(slot, rgba.data(), rgba.size());
+            rgba = {};
+            type = WemuSession::Type::SharedFrame;
+        }
+#endif
+        stream << quint32(type) << m_sequence << quint32(width) << quint32(height) << statistics.presentFps
                << statistics.movieFps << quint64(statistics.presents) << quint64(statistics.movies) << quint32(statistics.swapInterval);
         if (!send(body, rgba))
             return false;

@@ -16,7 +16,13 @@ namespace WemuSession {
     // Frame/DrcFrame: core -> window. Gamepad: window -> core, the analog GamePad state
     // (sticks, touch, motion) of a remote GamePad; its buttons use Command/Buttons.
     // Controllers: window -> core, every extra controller (local multiplayer), see writeControllers.
-    enum class Type : quint32 { Hello = 1, Frame, PauseState, Command, FrameAck, DrcFrame, Gamepad, Controllers };
+    enum class Type : quint32 { Hello = 1, Frame, PauseState, Command, FrameAck, DrcFrame, Gamepad, Controllers, SharedFrame };
+#ifdef Q_OS_WIN
+    // Two acknowledged TV frames at up to 1080p. Larger frames use the socket.
+    constexpr qsizetype slotBytes = 1920 * 1080 * 4;
+    constexpr qsizetype mappingBytes = 2 * slotBytes;
+    inline qsizetype frameOffset(quint64 sequence) { return ((sequence - 1) & 1) * slotBytes; }
+#endif
     constexpr quint32 drcWidth = 854, drcHeight = 480;
     inline void configure(QDataStream &stream)
     {

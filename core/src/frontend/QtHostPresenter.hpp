@@ -1,6 +1,9 @@
 #pragma once
 
 #include <QLocalSocket>
+#ifdef Q_OS_WIN
+#include <QSharedMemory>
+#endif
 #include <QString>
 #include <array>
 #include <deque>
@@ -29,6 +32,9 @@ namespace Core::Frontend {
             void receive(std::chrono::milliseconds wait);
             QLocalSocket m_socket;
             QByteArray m_incoming;
+#ifdef Q_OS_WIN
+            QSharedMemory m_scanout;
+#endif
             std::vector<Command> m_commands;
             Gfx::GamepadState m_gamepad;
             std::array<Gfx::ControllerState, Gfx::maxControllers> m_controllers;

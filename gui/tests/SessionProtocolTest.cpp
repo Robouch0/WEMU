@@ -152,3 +152,25 @@ TEST(SessionProtocolTest, ControllersRoundTripAndDisconnectedChannelsCarryNoInpu
     EXPECT_EQ(read[3].buttons, 0u);
     EXPECT_FLOAT_EQ(read[3].leftStick[0], 0.0f);
 }
+
+#ifdef Q_OS_WIN
+TEST(SessionProtocolTest, SharedScanoutAlternatesTwoNonOverlappingSlots)
+{
+    EXPECT_EQ(WemuSession::frameOffset(1), 0);
+    EXPECT_EQ(WemuSession::frameOffset(2), WemuSession::slotBytes);
+    EXPECT_EQ(WemuSession::frameOffset(3), 0);
+    EXPECT_EQ(WemuSession::frameOffset(2) + WemuSession::slotBytes, WemuSession::mappingBytes);
+}
+#endif
+
+#ifdef Q_OS_WIN
+TEST(SessionProtocolTest, SharedImageSurvivesSlotReuseAndMatchesSocket)
+{
+    auto bytes = QByteArray::fromHex("12345600778899ab001122ff");
+    const auto shared = WemuSession::sharedFrameImage(bytes.constData(), 3, 1);
+    const auto socket = WemuSession::frameImage(bytes, 0, 3, 1);
+    bytes.fill(0);
+    EXPECT_EQ(shared, socket);
+    EXPECT_EQ(shared.pixel(0, 0), qRgb(0x12, 0x34, 0x56));
+}
+#endif
