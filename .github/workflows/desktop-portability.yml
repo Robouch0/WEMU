@@ -1,0 +1,36 @@
+name: Desktop portability
+
+on:
+  push:
+    branches: [Windows]
+    paths:
+      - 'core/**'
+      - 'gui/**'
+      - 'CMakeLists.txt'
+      - 'setup.sh'
+      - '.github/workflows/desktop-portability.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-portability-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash setup.sh --no-build
+      - name: Configure and build the native desktop targets
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 3 --target wemu appgui
+          test -x build/core/wemu
+          test -x build/gui/appgui || test -x build/gui/appgui.app/Contents/MacOS/appgui
