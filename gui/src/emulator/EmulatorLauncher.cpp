@@ -222,8 +222,14 @@ void EmulatorLauncher::launch(const QString &rpxPath, const QString &title, cons
     const auto region = systemRegion() ? unsigned(systemRegion()) : titleRegion;
     auto environment = desktopLaunchEnvironment(QProcessEnvironment::systemEnvironment(), contentPath, font,
                                                      nativeCpu, nativeCache, unsigned(systemLanguage()), region, titleRegion, x64Cpu);
-    if (qEnvironmentVariableIsSet("QT_WEMU_SESSION_PROBE") && qEnvironmentVariableIntValue("QT_WEMU_FRAME_PROFILE") == 1)
-        environment.insert("WEMU_FRAME_PROFILE", "1");
+    if (qEnvironmentVariableIsSet("QT_WEMU_SESSION_PROBE")) {
+        for (const auto *name : {"WEMU_FRAME_PROFILE", "WEMU_MVP_TRACE", "WEMU_RASTER_PROFILE", "WEMU_RASTER_PROFILE_FROM",
+                                 "WEMU_HLE_PROFILE", "WEMU_JIT_PROFILE"}) {
+            const auto key = QByteArray("QT_") + name;
+            if (qEnvironmentVariableIsSet(key.constData()))
+                environment.insert(name, qEnvironmentVariable(key.constData()));
+        }
+    }
     environment.insert("WEMU_AUDIO_VOLUME", QString::number(sessionVolume()));
     if (m_mode == Mode::Background)
         environment.insert("SDL_AUDIODRIVER", "dummy");

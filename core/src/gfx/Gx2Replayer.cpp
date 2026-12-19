@@ -401,6 +401,14 @@ namespace Core::Gfx {
 
         std::uint8_t clampByte(const int v) { return static_cast<std::uint8_t>(std::clamp(v, 0, 255)); }
 
+        // A Windows CRT environment lookup scans the process environment under
+        // a lock. Trace switches are fixed at launch, even for long sessions.
+        bool scanTraceEnabled()
+        {
+            static const bool enabled = std::getenv("WEMU_SCAN_TRACE") != nullptr;
+            return enabled;
+        }
+
         bool shouldDumpAfterDraw(const std::uint32_t draw)
         {
             const char *spec = std::getenv("WEMU_GX2_DUMP_AFTER_DRAWS");
@@ -5509,7 +5517,8 @@ namespace Core::Gfx {
         bool nativeCommitted = false;
         if (collectBackend && (!preparedTriangles.empty() || !preparedPoints.empty() || !directIndexView.empty())) {
             const auto prepareStart = (profile || nativeAudit) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            std::vector<Latte::TextureType> resourceTypes(m_pixelTextures.size(), Latte::TextureType::TwoD);
+            std::array<Latte::TextureType, std::tuple_size_v<decltype(m_pixelTextures)>> resourceTypes;
+            resourceTypes.fill(Latte::TextureType::TwoD);
             for (unsigned i = 0; i < m_pixelTextures.size(); ++i)
                 if (m_pixelTextures[i].dimension == 5)
                     resourceTypes[i] = Latte::TextureType::TwoDArray;
@@ -5528,24 +5537,19 @@ namespace Core::Gfx {
             std::vector<RasterDraw::Texture> textures;
             std::vector<std::vector<std::uint8_t>> ownedTextures;
             std::vector<std::vector<float>> ownedFloatTextures;
-            std::vector<std::shared_ptr<ArraySnapshot>> arrays;
-            std::vector<std::shared_ptr<DecodedTexture>> decodedTextures;
-            std::vector<std::shared_ptr<MipSnapshot>> mipTextures;
-            ownedTextures.reserve(shader.textures.size());
-            ownedFloatTextures.reserve(shader.textures.size());
-            auto allBindings = shader.textures;
-            if (nativeVertexShader)
-                for (auto binding: nativeVertexShader->textures) {
-                    binding.binding += 17;
-                    allBindings.push_back(binding);
-                }
-            ownedTextures.reserve(allBindings.size());
-            ownedFloatTextures.reserve(allBindings.size());
+            const auto pixelCount = shader.textures.size();
+            const auto bindingCount = pixelCount + (nativeVertexShader ? nativeVertexShader->textures.size() : 0);
+            textures.reserve(bindingCount);
+            // These nested vectors own texel storage only on conversion paths.
+            // Moving them during growth preserves the spans into their data.
             static const bool deferredRender = [] {
                 const auto *value = std::getenv("WEMU_NATIVE_DEFER_READBACK");
                 return value && std::string_view(value) == "1";
             }();
-            for (const auto &binding: allBindings) {
+            for (std::size_t i = 0; i < bindingCount; ++i) {
+                auto binding = i < pixelCount ? shader.textures[i] : nativeVertexShader->textures[i - pixelCount];
+                if (i >= pixelCount)
+                    binding.binding += 17;
                 const bool vertexBinding = binding.binding > 17;
                 const auto &boundSurfaces = vertexBinding ? m_vertexTextures : m_pixelTextures;
                 const auto &boundSamplers = vertexBinding ? m_vertexSamplers : m_pixelSamplers;
@@ -5554,7 +5558,9 @@ namespace Core::Gfx {
                     unsupportedReason = "replayer#1";
                     break;
                 }
-                const auto surface = boundSurfaces[binding.resource];
+                // The bound surfaces live on the replayer through execute().
+                // Asynchronous backends retain snapshots, not the sampling callback.
+                const auto &surface = boundSurfaces[binding.resource];
                 if (!vertexBinding && surface.dimension == 5 && (!binding.explicitLod || surface.mipCount <= 1)) {
                     // Arrays whose layers were rendered as separate surfaces (MK8's cascaded shadow
                     // maps, HDR and volume slices): pass each layer's current version, so resident
@@ -5563,7 +5569,7 @@ namespace Core::Gfx {
                     if (auto layers = renderedArrayLayers(surface); !layers.empty()) {
                         const bool depthLayers = surface.format == 0x80E || surface.format == 5 || surface.format == 0x11;
                         textures.push_back(
-                                {binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
+                                {binding, surface.width, surface.height, boundSamplers[binding.sampler], [this, &surface](unsigned x, unsigned y) {
                                      return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
                                                           (float(y) + 0.5f) / float(surface.height), 0, nullptr);
                                  }});
@@ -5579,7 +5585,7 @@ namespace Core::Gfx {
                     }
                     if (const auto layers = layerSnapshot(surface)) {
                         textures.push_back(
-                                {binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
+                                {binding, surface.width, surface.height, boundSamplers[binding.sampler], [this, &surface](unsigned x, unsigned y) {
                                      return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
                                                           (float(y) + 0.5f) / float(surface.height), 0, nullptr);
                                  }});
@@ -5624,7 +5630,7 @@ namespace Core::Gfx {
                                                                                   : renderedSubresources(surface, levels);
                         !subresources.empty()) {
                         textures.push_back(
-                                {binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
+                                {binding, surface.width, surface.height, boundSamplers[binding.sampler], [this, &surface](unsigned x, unsigned y) {
                                      return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
                                                           (float(y) + 0.5f) / float(surface.height), 0, nullptr);
                                  }});
@@ -5652,7 +5658,6 @@ namespace Core::Gfx {
                         textures.back().mips = snapshot->mips;
                         textures.back().sourceMipCount = snapshot->levelCount;
                         textures.back().snapshotOwner = snapshot;
-                        mipTextures.push_back(std::move(snapshot));
                         continue;
                     }
                 }
@@ -5674,7 +5679,6 @@ namespace Core::Gfx {
                     textures.back().layers = surface.sliceCount;
                     textures.back().sourceMipCount = snapshot->levelCount;
                     textures.back().snapshotOwner = snapshot;
-                    mipTextures.push_back(std::move(snapshot));
                     continue;
                 }
                 auto depthKey = makeSurfaceKey(surface);
@@ -5730,7 +5734,7 @@ namespace Core::Gfx {
                                             surface.firstMip, surface.mipCount, surface.firstSlice, surface.sliceCount, surface.format, surface.aa);
                         break;
                     }
-                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
+                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [this, &surface](unsigned x, unsigned y) {
                                             return sampleTexture(surface, TextureSampler{}, (float(x) + .5f) / float(surface.width),
                                                                  (float(y) + .5f) / float(surface.height));
                                         }});
@@ -5778,7 +5782,7 @@ namespace Core::Gfx {
                                                                  key.format, bool(backing.pending));
                         break;
                     }
-                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
+                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [this, &surface](unsigned x, unsigned y) {
                                             return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
                                                                  (float(y) + 0.5f) / float(surface.height), 0, nullptr);
                                         }});
@@ -5789,7 +5793,6 @@ namespace Core::Gfx {
                     // Snapshots are immutable (changed sources get a new one), so backends may
                     // share one upload across draws instead of comparing the texels every draw.
                     textures.back().snapshotOwner = snapshot;
-                    arrays.push_back(std::move(snapshot));
                     continue;
                 }
                 if (surface.dimension == 2) {
@@ -5800,7 +5803,7 @@ namespace Core::Gfx {
                                                         surface.height, surface.depth, surface.format, surface.tileMode);
                         break;
                     }
-                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
+                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [this, &surface](unsigned x, unsigned y) {
                                             return sampleTexture(surface, TextureSampler{}, (float(x) + .5f) / float(surface.width),
                                                                  (float(y) + .5f) / float(surface.height));
                                         }});
@@ -5812,7 +5815,7 @@ namespace Core::Gfx {
                     // Unbound slot: sampleTexture() returns zero texels through the
                     // component selectors, so a 1x1 zero texture matches the reference.
                     textures.push_back({binding, 1, 1, boundSamplers[binding.sampler],
-                                        [&, surface](unsigned, unsigned) { return sampleTexture(surface, TextureSampler{}, .5f, .5f); }});
+                                        [this, &surface](unsigned, unsigned) { return sampleTexture(surface, TextureSampler{}, .5f, .5f); }});
                     textures.back().unorm8 = ownedTextures.emplace_back(4, std::uint8_t{0});
                     textures.back().unorm8Pitch = 1;
                     textures.back().unorm8Map = surface.compMap;
@@ -5827,7 +5830,7 @@ namespace Core::Gfx {
                     if (!m_zeroTexels || m_zeroTexels->size() < bytes)
                         m_zeroTexels = std::make_shared<const std::vector<std::uint8_t>>(bytes, std::uint8_t{0});
                     textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler],
-                                        [&, surface](unsigned, unsigned) { return sampleTexture(surface, TextureSampler{}, .5f, .5f); }});
+                                        [this, &surface](unsigned, unsigned) { return sampleTexture(surface, TextureSampler{}, .5f, .5f); }});
                     textures.back().unorm8 = std::span(*m_zeroTexels).first(bytes);
                     textures.back().unorm8Pitch = surface.width;
                     textures.back().unorm8Map = surface.compMap;
@@ -5849,7 +5852,7 @@ namespace Core::Gfx {
                 const bool rawBytes = format != 2 && format != 8 && (format < 0x31 || format > 0x35);
                 const unsigned texelBytes = format == 1 ? 1 : format == 7 ? 2 : 4;
                 textures.push_back(
-                        {binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface, backing](unsigned x, unsigned y) {
+                        {binding, surface.width, surface.height, boundSamplers[binding.sampler], [this, &surface, backing](unsigned x, unsigned y) {
                              if (x >= surface.width || y >= surface.height)
                                  throw std::out_of_range("Raster backend texel coordinate");
                              return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
@@ -5975,7 +5978,6 @@ namespace Core::Gfx {
                             textures.back().unorm8Channels = 4;
                         }
                         textures.back().snapshotOwner = decoded;
-                        decodedTextures.push_back(std::move(decoded));
                         continue;
                     }
                 }
@@ -6113,7 +6115,7 @@ namespace Core::Gfx {
                             vertex.inputs[i] = rv.params[pixelInputParams[i]];
                 vertices.push_back(vertex);
             }
-            if (std::getenv("WEMU_SCAN_TRACE") && m_depthTest && !vertices.empty()) { // TEMP-SCANTRACE
+            if (scanTraceEnabled() && m_depthTest && !vertices.empty()) {
                 float stored = -1.f;
                 if (auto *resolvedDepth = depthBacking(m_depth, true)) {
                     const auto px = std::clamp<long>(long(vertices[0].x), 0, long(m_depth.width) - 1);
@@ -6746,7 +6748,7 @@ namespace Core::Gfx {
     {
         // State written while a context was active belongs to it; a context seen for the first
         // time starts from the current registers (GX2SetupContextStateEx captures live state).
-        if (std::getenv("WEMU_SCAN_TRACE")) // TEMP-SCANTRACE
+        if (scanTraceEnabled())
             Utils::Log::error("[CTX] frame={} after_draw={} {:08X} -> {:08X} known={} depthTest={}", m_presentCount, m_stats.draws, m_activeContext,
                               context, m_contextStates.contains(context), m_depthTest);
         if (m_activeContext)
@@ -7174,7 +7176,7 @@ namespace Core::Gfx {
                         m_stencilMasks.reset();
                     break;
                 case Gx2Cmd::SetDepthStencilControl:
-                    if (std::getenv("WEMU_SCAN_TRACE")) // TEMP-SCANTRACE
+                    if (scanTraceEnabled())
                         Utils::Log::error("[DEPTHCTL] frame={} after_draw={} test={} write={} cmp={} lr={:08X}", m_presentCount, m_stats.draws,
                                           cmd.gpr[0], cmd.gpr[1], cmd.gpr[2], cmd.callerLr);
                     m_depthTest = cmd.gpr[0] != 0;
@@ -7184,7 +7186,7 @@ namespace Core::Gfx {
                     m_stencilControl = cmd.payload.size() == 1 ? std::optional{cmd.payload[0]} : std::nullopt;
                     break;
                 case Gx2Cmd::ClearDepthStencilEx:
-                    if (std::getenv("WEMU_SCAN_TRACE")) // TEMP-SCANTRACE
+                    if (scanTraceEnabled())
                         Utils::Log::error("[DEPTHCLR] frame={} after_draw={} surface={:08X} depth={} flags={}", m_presentCount, m_stats.draws,
                                           parseSurface(cmd).imagePtr, cmd.fpr[0], cmd.gpr[2]);
                     clearDepthSurface(parseSurface(cmd), float(cmd.fpr[0]), cmd.gpr[2], cmd.gpr[1]);
@@ -7195,7 +7197,7 @@ namespace Core::Gfx {
                     for (int i = 0; i < 4; i++)
                         m_clear[i] = static_cast<float>(cmd.fpr[i]);
                     const Surface cs = attachmentSurface(parseSurface(cmd));
-                    if (std::getenv("WEMU_SCAN_TRACE")) // TEMP-SCANTRACE
+                    if (scanTraceEnabled())
                         Utils::Log::error("[SCAN] frame={} clear surface={:08X} after_draw={} rgba=({},{},{},{})", m_presentCount, cs.imagePtr,
                                           m_stats.draws, m_clear[0], m_clear[1], m_clear[2], m_clear[3]);
                     if (m_gpuGraph && m_gpuRenderer)
@@ -7532,7 +7534,7 @@ namespace Core::Gfx {
                             // For the suspicious all-zero projection upload, show the guest memory
                             // AROUND the pointer: if the real matrix lives adjacent, the captured
                             // base address (not the contents) is what is wrong.
-                            if (off == 32 && getenv("WEMU_VSREG_PEEK")) {
+                            if (static const bool peek = std::getenv("WEMU_VSREG_PEEK") != nullptr; off == 32 && peek) {
                                 std::string around;
                                 for (int i = -8; i < 24; i++) {
                                     float f = 0;
@@ -7630,7 +7632,7 @@ namespace Core::Gfx {
                     // the DRC copy would otherwise wipe the framebuffer with the gamepad surface.
                     // In GPU mode the scan-out is produced at SwapScanBuffers below, not this CPU copy;
                     // graph mode records which colour buffer is the TV source to read back at present.
-                    if (std::getenv("WEMU_SCAN_TRACE")) // TEMP-SCANTRACE
+                    if (scanTraceEnabled())
                         Utils::Log::error("[SCAN] frame={} copy target={} surface={:08X}", m_presentCount, cmd.gpr[1], parseSurface(cmd).imagePtr);
                     // The DRC copy is captured where it is issued: titles commonly reuse one colour
                     // buffer for both screens, so reading it back at the swap would show the TV image.
@@ -7705,7 +7707,7 @@ namespace Core::Gfx {
                     }
                     if (m_drcCapture && !drcPresented && m_lastDrcScan.imagePtr && !m_gpuRenderer)
                         copyToDrcBuffer(m_lastDrcScan);
-                    if (std::getenv("WEMU_SCAN_TRACE")) // TEMP-SCANTRACE
+                    if (scanTraceEnabled())
                         Utils::Log::error("[SCAN] frame={} presented={} lastScan={:08X} {}x{} fmt={:X} color={:08X} lastDraw={:08X} pending={}",
                                           m_presentCount, presented, m_lastScan.imagePtr, m_lastScan.width, m_lastScan.height, m_lastScan.format,
                                           m_color.imagePtr, m_lastDrawColor.imagePtr, m_pendingReadbacks.contains(makeSurfaceKey(m_lastScan)));
