@@ -272,7 +272,34 @@ namespace Core::Gfx {
         struct TextureMemoryUsage {
                 std::atomic<std::uint64_t> bytes{};
         };
+        // Small optimal-tiled images can share an allocation. Drivers
+        // limit the number of VkDeviceMemory objects independently of free VRAM.
+        // Slots stay alive through the last in-flight reference to the image.
+        struct TextureBlock {
+                VkDevice device{};
+                VkDeviceMemory memory{};
+                std::atomic<std::uint64_t> freeSlots{};
+                ~TextureBlock()
+                {
+                    if (memory)
+                        vkFreeMemory(device, memory, nullptr);
+                }
+        };
+        struct TextureSlot {
+                std::shared_ptr<TextureBlock> block;
+                std::uint64_t slotBit{};
+                TextureSlot() = default;
+                TextureSlot(const TextureSlot &) = delete;
+                TextureSlot &operator=(const TextureSlot &) = delete;
+                ~TextureSlot()
+                {
+                    if (block)
+                        block->freeSlots.fetch_or(slotBit, std::memory_order_release);
+                }
+        };
+
         struct CachedTexture {
+                TextureSlot slot;
                 VkDevice device{};
                 VkImage image{};
                 VkImageView view{};
@@ -539,6 +566,64 @@ namespace Core::Gfx {
                 std::unordered_map<std::vector<std::uint64_t>, std::weak_ptr<CachedTexture>, KeyWordsHash, KeyWordsEqual> retainedTextures;
                 std::uint64_t textureBytes{}, textureClock{}, textureUploads{}, textureHits{};
                 std::shared_ptr<TextureMemoryUsage> textureMemory = std::make_shared<TextureMemoryUsage>();
+                std::map<std::pair<unsigned, VkDeviceSize>, std::vector<std::weak_ptr<TextureBlock>>> textureBlocks;
+
+                std::mutex textureBlockMutex;
+                std::size_t bundleLimit{384};
+                bool bindPooledTexture(auto &texture, const VkMemoryRequirements &req)
+                {
+                    if (!req.size || req.size > 1024 * 1024 || req.alignment > 1024 * 1024)
+                        return false;
+                    VkPhysicalDeviceMemoryProperties props{};
+                    vkGetPhysicalDeviceMemoryProperties(physical, &props);
+                    unsigned type = 0;
+                    while (type < props.memoryTypeCount && (!(req.memoryTypeBits & (1u << type)) ||
+                           !(props.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)))
+                        ++type;
+                    if (type == props.memoryTypeCount)
+                        return false;
+                    // Block selection is serialized across recording threads. A slot
+                    // can be returned from a different thread after destroying its image.
+                    const auto stride = std::bit_ceil(std::max(req.size, req.alignment));
+                    std::lock_guard lock(textureBlockMutex);
+                    auto &blocks = textureBlocks[{type, stride}];
+                    const auto bind = [&](const std::shared_ptr<TextureBlock> &block) {
+                        auto available = block->freeSlots.load(std::memory_order_acquire);
+                        while (available) {
+                            const unsigned index = std::countr_zero(available);
+                            const auto bit = std::uint64_t{1} << index;
+                            if (!block->freeSlots.compare_exchange_weak(available, available ^ bit))
+                                continue;
+                            texture.slot.block = block;
+                            texture.slot.slotBit = bit;
+                            check(vkBindImageMemory(device, texture.image, block->memory, stride * index), "bind pooled texture");
+                            return true;
+                        }
+                        return false;
+                    };
+                    for (auto it = blocks.begin(); it != blocks.end();) {
+                        if (auto block = it->lock()) {
+                            if (bind(block))
+                                return true;
+                            ++it;
+                        } else {
+                            it = blocks.erase(it);
+                        }
+                    }
+                    const unsigned count = unsigned(std::min<VkDeviceSize>(64, (8 * 1024 * 1024) / stride));
+                    auto block = std::make_shared<TextureBlock>();
+                    block->device = device;
+                    VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                    info.allocationSize = stride * count;
+                    info.memoryTypeIndex = type;
+                    if (vkAllocateMemory(device, &info, nullptr, &block->memory) != VK_SUCCESS) {
+                        block->memory = {};
+                        return false;
+                    }
+                    block->freeSlots = ~std::uint64_t{} >> (64 - count);
+                    blocks.emplace_back(block);
+                    return bind(block);
+                }
                 // Shared texture LRU. A race frame samples hundreds of distinct textures; evicting them
                 // every frame re-uploads each one. In-flight users retain their own references.
                 static constexpr std::uint64_t textureBudget = 1536ull * 1024 * 1024;
@@ -971,6 +1056,10 @@ namespace Core::Gfx {
                     VkPhysicalDeviceProperties props{};
                     vkGetPhysicalDeviceProperties(physical, &props);
                     deviceName = props.deviceName;
+                    // Bundles own multiple buffers and may coexist with resident images.
+                    const auto *limit = std::getenv("WEMU_NATIVE_CACHE_ENTRIES");
+                    bundleLimit = limit ? std::max<std::size_t>(16, std::strtoull(limit, nullptr, 10))
+                                        : std::clamp<std::size_t>(props.limits.maxMemoryAllocationCount / 32, 16, 384);
                     discrete = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
                     timestampPeriod = props.limits.timestampPeriod;
                     maxSamplerLodBias = props.limits.maxSamplerLodBias;
@@ -1378,6 +1467,7 @@ void main() {
 
         struct ColorImage {
                 std::shared_ptr<Context> context;
+                TextureSlot slot;
                 VkImage image{};
                 VkDeviceMemory memory{};
                 VkImageView attachmentView{}; // color attachment view shared by every bundle rendering into this image
@@ -2556,8 +2646,10 @@ void main() {
                     // Immutable sampled images never need host mapping or CPU
                     // readback. Prefer VRAM instead of the first compatible heap,
                     // which can be system memory on a discrete GPU.
-                    result->imageMemory = allocate(req, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
-                    check(vkBindImageMemory(device, result->image, result->imageMemory, 0), "bind shared texture");
+                    if (!context.bindPooledTexture(*result, req)) {
+                        result->imageMemory = allocate(req, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+                        check(vkBindImageMemory(device, result->image, result->imageMemory, 0), "bind shared texture");
+                    }
                     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
                     vi.image = result->image;
                     vi.viewType = texture.cube     ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
@@ -4017,21 +4109,7 @@ void main() {
                         unsigned draws{};
                         bool recording{};
                 };
-                struct ScratchTexture {
-                        VkDevice device{};
-                        VkImage image{};
-                        VkImageView view{};
-                        VkDeviceMemory memory{};
-                        ~ScratchTexture()
-                        {
-                            if (view)
-                                vkDestroyImageView(device, view, nullptr);
-                            if (image)
-                                vkDestroyImage(device, image, nullptr);
-                            if (memory)
-                                vkFreeMemory(device, memory, nullptr);
-                        }
-                };
+                using ScratchTexture = CachedTexture;
                 struct FramebufferEntry {
                         std::weak_ptr<ColorImage> color, depth;
                         VkFramebuffer framebuffer{};
@@ -4202,8 +4280,10 @@ void main() {
                     check(vkCreateImage(device, &info, nullptr, &image->image), "create direct image");
                     VkMemoryRequirements requirements{};
                     vkGetImageMemoryRequirements(device, image->image, &requirements);
-                    image->memory = allocate(requirements, 0, imagePlacement());
-                    check(vkBindImageMemory(device, image->image, image->memory, 0), "bind direct image");
+                    if (!context.bindPooledTexture(*image, requirements)) {
+                        image->memory = allocate(requirements, 0, imagePlacement());
+                        check(vkBindImageMemory(device, image->image, image->memory, 0), "bind direct image");
+                    }
                     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
                     view.image = image->image;
                     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -4422,8 +4502,10 @@ void main() {
                     check(vkCreateImage(device, &info, nullptr, &result->image), "create shared texture");
                     VkMemoryRequirements requirements{};
                     vkGetImageMemoryRequirements(device, result->image, &requirements);
-                    result->imageMemory = allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                    check(vkBindImageMemory(device, result->image, result->imageMemory, 0), "bind shared texture");
+                    if (!context.bindPooledTexture(*result, requirements)) {
+                        result->imageMemory = allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                        check(vkBindImageMemory(device, result->image, result->imageMemory, 0), "bind shared texture");
+                    }
                     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
                     view.image = result->image;
                     view.viewType = texture.cube     ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
@@ -4506,8 +4588,10 @@ void main() {
                     check(vkCreateImage(device, &info, nullptr, &result->image), "create scratch texture");
                     VkMemoryRequirements requirements{};
                     vkGetImageMemoryRequirements(device, result->image, &requirements);
-                    result->memory = allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                    check(vkBindImageMemory(device, result->image, result->memory, 0), "bind scratch texture");
+                    if (!context.bindPooledTexture(*result, requirements)) {
+                        result->imageMemory = allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                        check(vkBindImageMemory(device, result->image, result->imageMemory, 0), "bind scratch texture");
+                    }
                     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
                     view.image = result->image;
                     view.viewType = texture.cube     ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
@@ -6253,10 +6337,7 @@ void main() {
             if (it == m_impl->resources.end() && matching >= maxLiveVersions && recyclable != m_impl->resources.end())
                 it = recyclable; // refresh() saves outstanding versions before overwriting.
             key.chainSlot = freeSlot;
-            static const std::size_t maxEntries = [] {
-                const auto *value = std::getenv("WEMU_NATIVE_CACHE_ENTRIES");
-                return value ? std::max<std::size_t>(16, std::strtoull(value, nullptr, 10)) : std::size_t{384};
-            }();
+            const auto maxEntries = m_impl->context->bundleLimit;
             static const std::uint64_t budget = [] {
                 const auto *value = std::getenv("WEMU_NATIVE_CACHE_MB");
                 return (value ? std::max<std::uint64_t>(128, std::strtoull(value, nullptr, 10)) : 2560ull) * 1024 * 1024;

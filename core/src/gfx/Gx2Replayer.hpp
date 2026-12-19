@@ -253,6 +253,11 @@ namespace Core::Gfx {
             };
             // DirectVertices reused across draws and frames while the indices, fetch state and
             // guest vertex bytes they were converted from are unchanged.
+            // Temporary inputs stay on the replay thread. Cache entries and
+            // queued GPU draws own their copies after each draw.
+            std::vector<std::uint32_t> m_drawIndices, m_drawLayout;
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> m_drawSources;
+            std::vector<std::uint64_t> m_drawVersions;
             struct DirectVertexEntry {
                     std::vector<std::uint32_t> fetchLayout, sourceIndices;
                     std::vector<std::uint32_t> layout; // direct draws: each read element's binding state, source and offset

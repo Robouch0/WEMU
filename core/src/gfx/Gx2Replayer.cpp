@@ -3576,7 +3576,8 @@ namespace Core::Gfx {
         }
 
         // Gather indices.
-        std::vector<std::uint32_t> idx;
+        auto &idx = m_drawIndices;
+        idx.clear();
         idx.reserve(count);
         if (indexed) {
             const std::uint32_t type = cmd.gpr[2] & 0xF;
@@ -5265,10 +5266,11 @@ namespace Core::Gfx {
         // Geometry is converted once per version: a draw whose indices, fetch state and guest vertex
         // bytes match a previous conversion reuses its arrays (and the backend its upload).
         std::uint64_t directKey = 0;
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> directSources;
-        std::vector<std::uint64_t> directVersions; // each source's snapshot version (0: read from guest memory)
+        auto &directSources = m_drawSources;
+        auto &directVersions = m_drawVersions; // each source's snapshot version (0: read from guest memory)
         std::uint64_t indexVersion = 0;
-        std::vector<std::uint32_t> directLayout; // per read element: its binding's state, source and offset in it
+        directVersions.clear();
+        auto &directLayout = m_drawLayout; // per read element: its binding's state, source and offset in it
         bool cacheDirect = false;
         if (directVertices && idx.size() >= 64) {
             const auto [low, high] = indexBounds();
@@ -5280,6 +5282,7 @@ namespace Core::Gfx {
                 // Only what the read elements see of their bindings: the others' state changes
                 // between frames without affecting this draw.
                 directLayout.clear();
+                directLayout.reserve(attributeFetch.elements.size() * 5);
                 for (const auto &e: attributeFetch.elements) {
                     if (e.out >= attributeStride)
                         continue;
@@ -5458,7 +5461,7 @@ namespace Core::Gfx {
                 entry.attribs = m_attribs;
                 entry.attributeStride = attributeStride;
                 entry.mode = mode;
-                entry.layout = std::move(directLayout);
+                entry.layout = directLayout;
                 for (const auto &[address, size]: directSources) {
                     const auto *bytes = bufferBytes(address, size);
                     entry.sources.emplace_back(address, std::vector<std::uint8_t>(bytes, bytes + size));
