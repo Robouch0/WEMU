@@ -97,7 +97,9 @@ jobs:
           if-no-files-found: error
 
   windows:
-    if: github.ref_type == 'tag' && !github.event.deleted
+    if: >-
+      !github.event.deleted && (github.ref_type == 'tag' ||
+      github.ref == 'refs/heads/Windows' || github.event_name == 'workflow_dispatch')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -109,7 +111,11 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          JOBS=3 bash setup-windows.sh
+          if ! JOBS=3 bash setup-windows.sh 2>&1 | tee build.log; then
+            grep -Ei 'error:|failed:|CMake Error|not found|undefined reference' build.log |
+              awk 'NR <= 10 {print "::error::" substr($0,1,700)}'
+            exit 1
+          fi
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./package-windows.ps1
       - name: Package Windows x64
         shell: pwsh
@@ -122,8 +128,29 @@ jobs:
           path: WEMU-Windows-x64.zip
           if-no-files-found: error
 
-  release:
+  verify:
     needs: [windows, android, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          skip-decompress: true
+          merge-multiple: true
+          path: assets
+      - name: Check release archives before publishing
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          for file in WEMU-Windows-x64.zip wemu-gamepad.apk wemu-gamepad.ipa; do
+            unzip -tq "$file"
+          done
+          unzip -Z1 WEMU-Windows-x64.zip > files.txt
+          for file in WEMU.exe wemu-core.exe qt.conf platforms/qwindows.dll; do
+            grep -Fx "WEMU-Windows/$file" files.txt
+          done
+
+  release:
+    needs: verify
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     runs-on: ubuntu-latest
     permissions:
