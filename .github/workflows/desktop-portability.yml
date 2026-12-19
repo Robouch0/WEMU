@@ -26,11 +26,18 @@ jobs:
         os: [ubuntu-26.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: bash setup.sh --no-build
-      - name: Configure and build the native desktop targets
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build the native desktop targets
+        shell: bash
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --parallel 3 --target wemu appgui
+          if ! cmake --build build --parallel 3 --target wemu appgui 2>&1 | tee build.log; then
+            grep -Ei 'error:|failed:|undefined symbols|referenced from|^ld:|not found' build.log |
+              awk 'NR <= 10 {print "::error::" substr($0,1,700)}'
+            exit 1
+          fi
+      - name: Verify the GUI and core executables
+        run: |
           test -x build/core/wemu
           test -x build/gui/appgui || test -x build/gui/appgui.app/Contents/MacOS/appgui
