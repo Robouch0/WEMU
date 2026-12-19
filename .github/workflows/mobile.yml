@@ -1,13 +1,18 @@
-name: Mobile GamePad app
+name: Mobile GamePad and tagged Windows releases
 
 # Builds the phone GamePad app: an APK on Linux and an unsigned IPA on macOS (re-signed at install
 # time with Sideloadly/AltStore). Artifacts are attached to each run.
 on:
   push:
+    branches: ['**']
+    tags: ['**']
     paths: ['mobile/**', '.github/workflows/mobile.yml']
   pull_request:
     paths: ['mobile/**', '.github/workflows/mobile.yml']
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   FLUTTER_VERSION: '3.47.7'
@@ -90,3 +95,56 @@ jobs:
           path: mobile/build/wemu-gamepad.ipa
           archive: false
           if-no-files-found: error
+
+  windows:
+    if: github.ref_type == 'tag' && !github.event.deleted
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+      - name: Build and stage the portable app
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          JOBS=3 bash setup-windows.sh
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./package-windows.ps1
+      - name: Package Windows x64
+        shell: pwsh
+        run: |
+          tar.exe -a -cf WEMU-Windows-x64.zip -C build/windows WEMU-Windows
+          if ($LASTEXITCODE) { throw 'Packaging failed' }
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: WEMU-Windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    needs: [windows, android, ios]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          skip-decompress: true
+          merge-multiple: true
+          path: assets
+      - name: Publish all three assets on the same release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          files=(assets/WEMU-Windows-x64.zip assets/wemu-gamepad.apk assets/wemu-gamepad.ipa)
+          for file in "${files[@]}"; do test -s "$file"; done
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" --verify-tag --generate-notes "${files[@]}"
+          fi

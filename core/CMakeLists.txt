@@ -173,8 +173,12 @@ target_link_libraries(core PRIVATE
         SoundTouch
         ${ZLIB_LIBRARIES}
         Vulkan::Vulkan
-        SDL2::SDL2
 )
+if(WIN32)
+    target_link_libraries(core PRIVATE SDL2::SDL2)
+else()
+    target_link_libraries(core PRIVATE ${SDL2_LIBRARIES})
+endif()
 
 target_compile_features(core PUBLIC cxx_std_23)
 

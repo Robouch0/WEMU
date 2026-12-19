@@ -86,6 +86,13 @@ The benchmark uses displayed frame timestamps and includes stalls. Use
 `--socket` to compare against the fallback transport. Check the scene
 separately before comparing rates across runs.
 
+Pushing a tag on a commit containing the release workflow builds Windows
+x64, Android and iOS from that tag. After all three jobs succeed, GitHub
+Actions publishes `WEMU-Windows-x64.zip`, `wemu-gamepad.apk` and
+`wemu-gamepad.ipa` on one release. Extract the complete Windows folder
+before starting `WEMU.exe`. Re-running the tag workflow updates those
+three files and keeps any other release assets.
+
 ### Linux and macOS quick start
 
 ```bash
