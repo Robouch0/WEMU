@@ -27,9 +27,11 @@ void installSessionProbe(QCoreApplication &application, EmulatorLauncher &launch
         qFatal("Cannot open desktop session probe configuration");
     const auto config = QJsonDocument::fromJson(configFile.readAll()).object();
     const auto rpx = config["rpx"].toString();
+    const auto content = config["content"].toString(QFileInfo(rpx).absoluteDir().absoluteFilePath("../content"));
     const auto output = config["output"].toString();
     const auto limit = config["frames"].toInt(4200), measureFrom = config["measureFrom"].toInt(3200);
     const auto captureEvery = config["captureEvery"].toInt(0);
+    const bool checkpoints = config["checkpoints"].toBool(true);
     QFile script(config["script"].toString());
     if (!QFileInfo(rpx).isFile() || output.isEmpty() || limit <= measureFrom || measureFrom < 1 || !script.open(QIODevice::ReadOnly) ||
         !QDir().mkpath(output))
@@ -71,7 +73,7 @@ void installSessionProbe(QCoreApplication &application, EmulatorLauncher &launch
         probe->next = probe->events.size();
     }
     QObject::connect(&launcher, &EmulatorLauncher::frameReady, &application,
-                     [probe, &launcher, output, measureFrom, limit, captureEvery](const QImage &image, quint64 sequence) {
+                     [probe, &launcher, output, measureFrom, limit, captureEvery, checkpoints](const QImage &image, quint64 sequence) {
                          if (!sequence)
                              return;
                          const auto now = double(probe->clock.nsecsElapsed()) / 1e9;
@@ -84,7 +86,8 @@ void installSessionProbe(QCoreApplication &application, EmulatorLauncher &launch
                              pad.rightStick = {float(right[0].toDouble()), float(right[1].toDouble())};
                              launcher.setScriptedInput(event["buttons"].toInt(), pad);
                          }
-                         if ((captureEvery > 0 && sequence % captureEvery == 0) || sequence == 2600 || sequence == 2700 || sequence == 2800 || (sequence >= 3000 && sequence % 300 == 0))
+                         if ((captureEvery > 0 && sequence % captureEvery == 0)
+                             || (checkpoints && (sequence == 2600 || sequence == 2700 || sequence == 2800 || (sequence >= 3000 && sequence % 300 == 0))))
                              image.save(output + QString("/frame_%1.ppm").arg(sequence, 5, 10, QChar('0')), "PPM");
                          if (sequence >= quint64(measureFrom) && sequence <= quint64(limit)) {
                              if (!probe->measured)
@@ -136,8 +139,8 @@ void installSessionProbe(QCoreApplication &application, EmulatorLauncher &launch
         launcher.stop();
         application.exit(2);
     });
-    QTimer::singleShot(300, &application, [&launcher, rpx] {
-        launcher.launch(rpx, "Smash desktop probe", QFileInfo(rpx).absoluteDir().absoluteFilePath("../content"));
+    QTimer::singleShot(300, &application, [&launcher, rpx, content] {
+        launcher.launch(rpx, QFileInfo(rpx).completeBaseName(), content);
         launcher.toggleFps();
     });
 }

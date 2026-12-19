@@ -70,6 +70,22 @@ same desktop session probe on both systems with identical input, display
 settings and warm caches. Compare the same range in `frames.csv` and
 report cold-start timing separately.
 
+For a repeatable desktop benchmark, use Python 3 and a separate copy of
+the game and save data. Create `input.json` containing
+`[{"frame":1,"buttons":0}]` for a hands-off run, or supply a sequence
+of controller events. Choose a new output directory for each run.
+
+```sh
+python gui/tools/benchmark.py build/windows/WEMU-Windows/WEMU.exe path/to/title.rpx input.json run1 --start 61 --end 360
+```
+
+For an update RPX, add `--content path/to/base/content`. Keep the base
+title and any installed add-on title in sibling directories with their
+original `code/app.xml` files. The launcher matches add-on data by title ID.
+The benchmark uses displayed frame timestamps and includes stalls. Use
+`--socket` to compare against the fallback transport. Check the scene
+separately before comparing rates across runs.
+
 ### Linux and macOS quick start
 
 ```bash
