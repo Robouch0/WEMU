@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -62,11 +63,15 @@ namespace Core {
             explicit Memory(const std::size_t &size = ApplicationMemoryEnd - ApplicationCode) :
                 m_memory(), m_virtAddress(ApplicationCode), m_memSize(size)
             {
+#ifdef _WIN32
+                m_memory.allocate(size);
+#else
                 // Guest code walks pointers across hundreds of MB: back RAM with transparent huge
                 // pages (requested before the zero fill touches it) to spare TLB misses.
                 m_memory.reserve(size);
                 adviseHugePages(m_memory.data(), size);
                 m_memory.resize(size);
+#endif
                 m_stack.resize(STACK_SIZE);
                 m_dimport.resize(DIMPORT_SIZE);
                 m_lockedCache.resize(LOCKED_CACHE_SIZE * LOCKED_CACHE_BASES.size());
@@ -325,8 +330,13 @@ namespace Core {
                 return replacement;
             }
 
+#ifdef _WIN32
+            [[nodiscard]] std::span<char> getMemory() noexcept { return {m_memory.data(), m_memory.size()}; }
+            [[nodiscard]] std::span<const char> getMemory() const noexcept { return {m_memory.data(), m_memory.size()}; }
+#else
             [[nodiscard]] std::vector<char> &getMemory() noexcept { return m_memory; }
             [[nodiscard]] const std::vector<char> &getMemory() const noexcept { return m_memory; }
+#endif
 
             [[nodiscard]] std::size_t translate(const std::size_t &address) const { return allocate(address, 1); }
 
@@ -399,7 +409,23 @@ namespace Core {
                 return std::pair{offset >> kCodePageShift, (offset + bytes - 1) >> kCodePageShift};
             }
 
+#ifdef _WIN32
+            // VirtualAlloc supplies zeroed pages on first access, avoiding an
+            // eager write to the entire guest address space on every launch.
+            struct WindowsRam {
+                    struct Release {
+                            void operator()(char *address) const noexcept;
+                    };
+                    std::unique_ptr<char, Release> base;
+                    std::size_t length{};
+                    void allocate(std::size_t bytes);
+                    char *data() noexcept { return base.get(); }
+                    const char *data() const noexcept { return base.get(); }
+                    std::size_t size() const noexcept { return base ? length : 0; }
+            } m_memory;
+#else
             std::vector<char> m_memory;
+#endif
             std::vector<char> m_stack;
             std::vector<char> m_dimport;
             std::vector<char> m_lockedCache;

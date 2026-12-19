@@ -14,6 +14,25 @@ static_assert(!std::is_copy_constructible_v<Core::Binary>);
 static_assert(std::is_nothrow_move_constructible_v<Core::Binary>);
 static_assert(std::is_same_v<decltype(std::declval<const Core::Loader &>().getBinary()), const Core::Binary &>);
 
+TEST(MemoryOwnershipTest, RamIsZeroFilledAndKeepsItsAddressAcrossMoves)
+{
+    Core::Memory first(8193);
+    std::span<char> bytes(first.getMemory());
+    ASSERT_EQ(bytes.size(), 8193u);
+    EXPECT_EQ(bytes.front(), 0);
+    EXPECT_EQ(bytes[4096], 0);
+    EXPECT_EQ(bytes.back(), 0);
+    bytes.back() = 42;
+    Core::Memory second(std::move(first));
+    EXPECT_EQ(second.getMemory().data(), bytes.data());
+    EXPECT_EQ(second.getMemory().back(), 42);
+    Core::Memory third(0);
+    EXPECT_TRUE(third.getMemory().empty());
+    third = std::move(second);
+    EXPECT_EQ(third.getMemory().data(), bytes.data());
+    EXPECT_EQ(third.getMemory().back(), 42);
+}
+
 TEST(LoaderTest, NobitsNeedsNoFileBytesAndDataImportsFollowItsMemoryExtent)
 {
     // Minimal RPX: a BSS larger than the file, followed by a data import.
