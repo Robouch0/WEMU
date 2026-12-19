@@ -27,6 +27,7 @@ namespace Core::MvPlayer {
                 double position{};
                 std::uint64_t started{};
                 bool playing{};
+                bool extendedViews{};
                 unsigned draws{};
                 std::uint64_t lastDisplayed{};
                 std::array<unsigned, slotCount> calls{};
@@ -58,7 +59,7 @@ namespace Core::MvPlayer {
                 cpu.m_mvPlayer = std::make_shared<State>();
             return *cpu.m_mvPlayer;
         }
-        void method(Interpreter &cpu, unsigned slot)
+        void method(Interpreter &cpu, unsigned slot, bool extended)
         {
             const unsigned object = cpu.m_gpr[3];
             auto &players = state(cpu).players;
@@ -67,6 +68,12 @@ namespace Core::MvPlayer {
             if (it == players.end())
                 return;
             auto &player = it->second;
+            if (extended && !player.extendedViews) {
+                // In the later ABI each embedded view occupies four extra bytes.
+                // Select the layout once, before the guest configures its matrices.
+                initView(cpu, object + 0xD4, object, 1);
+                player.extendedViews = true;
+            }
             const unsigned count = ++player.calls[slot];
             if (std::getenv("WEMU_MVP_TRACE") && count <= 3)
                 Utils::Log::error("[MVP] object={:08X} slot={} call={} f1={}", object, slot, count, cpu.m_fpr[1]);
@@ -228,15 +235,15 @@ namespace Core::MvPlayer {
     void create(Interpreter &cpu)
     {
         const auto object = cpu.m_memory.heapAllocate(0x1BC, 8);
-        const auto table = cpu.m_memory.heapAllocate(slotCount * 4, 8);
+        const auto table = cpu.m_memory.heapAllocate(2 * slotCount * 4, 8);
         for (unsigned off = 0; off < 0x1BC; off += 4)
             cpu.m_memory.write<unsigned>(object + off, 0);
-        for (unsigned slot = 0; slot < slotCount; ++slot)
+        for (unsigned slot = 0; slot < 2 * slotCount; ++slot)
             cpu.m_memory.write<unsigned>(table + slot * 4, slot % 2 ? slotBase + slot * 4 : 0);
         // MVPlayer clients use two SDK layouts. Both dispatch through the
         // same slot numbers, but the newer layout places the table 8 bytes later.
         cpu.m_memory.write<unsigned>(object + 0x17C, table);
-        cpu.m_memory.write<unsigned>(object + 0x184, table);
+        cpu.m_memory.write<unsigned>(object + 0x184, table + slotCount * 4);
         initView(cpu, object + 0x28, object, 4);
         initView(cpu, object + 0xD0, object, 1);
         state(cpu).players.try_emplace(object);
@@ -301,7 +308,7 @@ namespace Core::MvPlayer {
     }
     void installHooks(Interpreter &cpu)
     {
-        for (unsigned slot = 0; slot < slotCount; ++slot)
-            cpu.m_hooks[slotBase + slot * 4] = [slot](Interpreter &interpreter) { method(interpreter, slot); };
+        for (unsigned slot = 0; slot < 2 * slotCount; ++slot)
+            cpu.m_hooks[slotBase + slot * 4] = [slot](Interpreter &interpreter) { method(interpreter, slot % slotCount, slot >= slotCount); };
     }
 } // namespace Core::MvPlayer

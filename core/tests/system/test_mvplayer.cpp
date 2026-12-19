@@ -78,10 +78,38 @@ TEST_F(MvPlayerTest, BothPlayerLayoutsExposeTheOpenMethod)
         ASSERT_NE(table, 0u);
         const auto open = cpu->m_memory.read<unsigned>(table + 12);
         EXPECT_TRUE(cpu->m_hooks.contains(open));
-        EXPECT_EQ(open, 0x0FFD0000u + 12);
+        EXPECT_EQ(open, 0x0FFD0000u + 12 + (offset == 0x184 ? 512 : 0));
     }
     cpu->m_gpr[3] = object;
     call("Destroy__8MVPlayerSFP8MVPlayer");
+}
+
+TEST_F(MvPlayerTest, ExtendedViewUsesItsOwnParentAndPreservesConfiguredTransforms)
+{
+    const auto object = create();
+    const auto table = cpu->m_memory.read<unsigned>(object + 0x184);
+    const auto invoke = [&](unsigned slot) {
+        cpu->m_gpr[3] = object;
+        cpu->m_hooks.at(cpu->m_memory.read<unsigned>(table + slot * 4))(*cpu);
+    };
+    constexpr unsigned path = 0x28000000;
+    const char uri[] = "file:///vol/content/menu-video.bin";
+    for (unsigned i = 0; i < sizeof(uri); ++i)
+        cpu->m_memory.write<std::uint8_t>(path + i, uri[i]);
+    cpu->m_gpr[4] = path;
+    invoke(3);
+    ASSERT_EQ(cpu->m_gpr[3], 0u);
+    const auto view = object + 0xD4;
+    EXPECT_EQ(cpu->m_memory.read<unsigned>(view + 0xA4), object);
+    cpu->m_memory.write<unsigned>(view + 0xC, 0x3F000000);
+    invoke(5);
+    cpu->m_gpr[3] = view;
+    call("Draw__6MVViewFv");
+    const auto &commands = Core::Gfx::gx2Stream().commands();
+    ASSERT_EQ(commands.size(), 1u);
+    EXPECT_EQ(commands[0].payload[0], 0x3F000000u);
+    EXPECT_EQ(commands[0].payload[15], 0x3F800000u);
+    EXPECT_EQ(commands[0].payload[16], 0x3F800000u);
 }
 
 TEST_F(MvPlayerTest, IndependentPlayersUseGuestClockSeekAndPreserveQueuedPixelsAfterDestroy)
