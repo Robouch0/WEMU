@@ -203,7 +203,12 @@ namespace Core::Gfx {
             if (name.size() != 20 || !name.ends_with(".bin") || ::fstatat(m_directory, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) ||
                 !S_ISREG(info.st_mode))
                 continue;
-            blobs.push_back({info.st_mtim, std::uint64_t(info.st_size), entry->d_name});
+#ifdef __APPLE__
+            const auto used = info.st_mtimespec;
+#else
+            const auto used = info.st_mtim;
+#endif
+            blobs.push_back({used, std::uint64_t(info.st_size), entry->d_name});
             total += std::uint64_t(info.st_size);
         }
         ::closedir(entries);

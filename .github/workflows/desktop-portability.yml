@@ -32,7 +32,7 @@ jobs:
       - name: Build the native desktop targets
         shell: bash
         run: |
-          if ! cmake --build build --parallel 3 --target wemu appgui 2>&1 | tee build.log; then
+          if ! cmake --build build --parallel 3 --target wemu appgui -- -k 0 2>&1 | tee build.log; then
             grep -Ei 'error:|failed:|undefined symbols|referenced from|^ld:|not found' build.log |
               awk 'NR <= 10 {print "::error::" substr($0,1,700)}'
             exit 1
