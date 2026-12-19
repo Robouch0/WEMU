@@ -7,6 +7,18 @@ int main()
     QTemporaryDir title;
     if (!title.isValid() || !QDir(title.path()).mkpath("content") || !QDir(title.path()).mkpath("sdcard")) return 1;
     if (desktopLaunchEnvironment({}, title.path() + "/content", {}).value("WEMU_SD_ROOT") != title.path() + "/sdcard") return 1;
+    const auto writeTitle = [&](const QString &name, const QByteArray &id) {
+        QDir root(title.path() + "/" + name);
+        if (!root.mkpath("code") || !root.mkpath("content")) return false;
+        QFile file(root.filePath("code/app.xml"));
+        const auto xml = "<app><title_id>" + id + "</title_id></app>";
+        return file.open(QIODevice::WriteOnly) && file.write(xml) == xml.size();
+    };
+    if (!writeTitle("base", "000500001234ABCD") || !writeTitle("other", "0005000c00000001")) return 1;
+    const auto base = title.path() + "/base/content";
+    if (desktopLaunchEnvironment({}, base, {}).contains("WEMU_ADDON_CONTENT")) return 1;
+    if (!writeTitle("extra", "0005000c1234abcd")) return 1;
+    if (desktopLaunchEnvironment({}, base, {}).value("WEMU_ADDON_CONTENT") != title.path() + "/extra/content") return 1;
     QProcessEnvironment inherited;
     inherited.insert("DISPLAY", ":17");
     inherited.insert("PATH", "/usr/bin");

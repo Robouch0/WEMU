@@ -4,6 +4,47 @@
 #include <QString>
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
+#include <QXmlStreamReader>
+
+namespace WemuLibrary {
+    inline quint64 titleId(const QDir &root)
+    {
+        QFile app(root.filePath("code/app.xml"));
+        if (!app.open(QIODevice::ReadOnly) || app.size() > 1024 * 1024)
+            return 0;
+        QXmlStreamReader xml(&app);
+        quint64 result{};
+        while (!xml.atEnd()) {
+            xml.readNext();
+            if (xml.isStartElement() && xml.name() == QLatin1String("title_id")) {
+                const auto value = xml.readElementText().trimmed();
+                if (value.size() != 16 || result)
+                    return 0;
+                result = value.toULongLong(nullptr, 16);
+            }
+        }
+        return xml.hasError() ? 0 : result;
+    }
+
+    // Match installed add-on data by title ID, independently of folder names.
+    inline QString addOnContent(const QString &content)
+    {
+        QDir root(content);
+        if (!root.exists() || !root.cdUp())
+            return {};
+        const auto id = titleId(root);
+        if (id >> 32 != 0x00050000 || !root.cdUp())
+            return {};
+        const auto expected = (quint64{0x0005000c} << 32) | quint32(id);
+        for (const auto &name : root.entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
+            const QDir candidate(root.filePath(name));
+            if (titleId(candidate) == expected && QFileInfo(candidate.filePath("content")).isDir())
+                return candidate.filePath("content");
+        }
+        return {};
+    }
+} // namespace WemuLibrary
 
 inline QProcessEnvironment desktopLaunchEnvironment(QProcessEnvironment environment, const QString &contentPath,
                                                     const QString &sharedFont, bool nativeCpu = false,
@@ -18,6 +59,8 @@ inline QProcessEnvironment desktopLaunchEnvironment(QProcessEnvironment environm
     // every frame and let the GPU caches reuse verified resources instead.
     environment.insert("WEMU_NO_FRAMESKIP", "1");
     environment.insert("WEMU_CONTENT_LAYER", contentPath);
+    if (const auto addOn = WemuLibrary::addOnContent(contentPath); !addOn.isEmpty())
+        environment.insert("WEMU_ADDON_CONTENT", addOn);
     const auto sdRoot = QDir(contentPath).absoluteFilePath("../sdcard");
     if (QFileInfo(sdRoot).isDir())
         environment.insert("WEMU_SD_ROOT", QDir::cleanPath(sdRoot));

@@ -437,3 +437,22 @@ TEST_F(FsTest, ReadFileWithPos)
     call("FSCloseFile");
     EXPECT_EQ(cpu->m_gpr[3], 0u);
 }
+
+TEST_F(FsTest, AddOnContentIsReadOnlyAndScopedToTheTitle)
+{
+    const auto extra = root / "extra";
+    std::filesystem::create_directories(extra / "0010");
+    std::ofstream(extra / "0010/data.bin", std::ios::binary) << "data";
+    SetFsAddOnRoot(extra.string());
+    const char *path = "/vol/content/aoc/content/0010/data.bin";
+    EXPECT_TRUE(std::filesystem::equivalent(ResolveFsContentPath(path), extra / "0010/data.bin"));
+    constexpr unsigned name = 0x02100000, mode = 0x02100100;
+    putStr(name, path);
+    putStr(mode, "w");
+    cpu->m_gpr[5] = name;
+    cpu->m_gpr[6] = mode;
+    call("FSOpenFile");
+    EXPECT_NE(cpu->m_gpr[3], 0u);
+    SetFsContentRoot(root.string());
+    EXPECT_FALSE(std::filesystem::exists(ResolveFsContentPath(path)));
+}

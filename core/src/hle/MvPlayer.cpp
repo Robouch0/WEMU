@@ -233,7 +233,10 @@ namespace Core::MvPlayer {
             cpu.m_memory.write<unsigned>(object + off, 0);
         for (unsigned slot = 0; slot < slotCount; ++slot)
             cpu.m_memory.write<unsigned>(table + slot * 4, slot % 2 ? slotBase + slot * 4 : 0);
+        // MVPlayer clients use two SDK layouts. Both dispatch through the
+        // same slot numbers, but the newer layout places the table 8 bytes later.
         cpu.m_memory.write<unsigned>(object + 0x17C, table);
+        cpu.m_memory.write<unsigned>(object + 0x184, table);
         initView(cpu, object + 0x28, object, 4);
         initView(cpu, object + 0xD0, object, 1);
         state(cpu).players.try_emplace(object);

@@ -70,6 +70,20 @@ class MvPlayerTest : public InstructionTest {
             cpu->m_hooks.at(0x0FFD0000 + slot * 4)(*cpu);
         }
 };
+TEST_F(MvPlayerTest, BothPlayerLayoutsExposeTheOpenMethod)
+{
+    const auto object = create();
+    for (const unsigned offset : {0x17Cu, 0x184u}) {
+        const auto table = cpu->m_memory.read<unsigned>(object + offset);
+        ASSERT_NE(table, 0u);
+        const auto open = cpu->m_memory.read<unsigned>(table + 12);
+        EXPECT_TRUE(cpu->m_hooks.contains(open));
+        EXPECT_EQ(open, 0x0FFD0000u + 12);
+    }
+    cpu->m_gpr[3] = object;
+    call("Destroy__8MVPlayerSFP8MVPlayer");
+}
+
 TEST_F(MvPlayerTest, IndependentPlayersUseGuestClockSeekAndPreserveQueuedPixelsAfterDestroy)
 {
     const unsigned object = create(), second = create();

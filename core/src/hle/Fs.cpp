@@ -34,6 +34,8 @@ namespace {
     constexpr std::int32_t FS_STATUS_FATAL_ERROR = -0x400;
 
     std::string g_contentRoot; // host dir backing "/vol/content"
+    std::string g_addOnRoot;
+    const std::string kAddOnMount = "/vol/content/aoc/content";
     std::string g_sdRoot;
     bool g_sdMounted = false;
     std::vector<std::string> g_contentLayers; // fallback roots (e.g. base game under an update)
@@ -91,6 +93,8 @@ namespace {
         static const std::string kSave = "/vol/save";
         static const std::string kSharedSave = "/vol/shared_save";
         static const std::string kSd = "/vol/external01";
+        if (!g_addOnRoot.empty() && isWithinMount(guestPath, kAddOnMount))
+            return g_addOnRoot + guestPath.substr(kAddOnMount.size());
         if (g_sdMounted && isWithinMount(guestPath, kSd))
             return g_sdRoot + guestPath.substr(kSd.size());
         if (isWithinMount(guestPath, kContent)) {
@@ -126,6 +130,8 @@ namespace {
     {
         static const std::string kContent = "/vol/content";
         std::vector<std::filesystem::path> out;
+        if (!g_addOnRoot.empty() && isWithinMount(guestPath, kAddOnMount))
+            return {translatePath(guestPath)};
         if (isWithinMount(guestPath, kContent)) {
             const std::string rel = guestPath.substr(kContent.size());
             out.emplace_back(g_contentRoot + rel);
@@ -237,6 +243,10 @@ namespace {
         const std::string host = translatePath(guestPath);
 
         const bool writing = mode.find('w') != std::string::npos || mode.find('a') != std::string::npos;
+        if (writing && !g_addOnRoot.empty() && isWithinMount(guestPath, kAddOnMount)) {
+            cpu.m_gpr[3] = FS_STATUS_FATAL_ERROR;
+            return;
+        }
         std::FILE *fp = std::fopen(host.c_str(), writing ? "r+b" : "rb");
         if (!fp && writing) { // create missing save files (and their parent directories)
             std::error_code ec;
@@ -283,6 +293,10 @@ namespace {
             return;
         }
         std::error_code ec;
+        if (!g_addOnRoot.empty() && isWithinMount(guestPath, kAddOnMount)) {
+            cpu.m_gpr[3] = FS_STATUS_FATAL_ERROR;
+            return;
+        }
         const bool created = std::filesystem::create_directory(host, ec);
         cpu.m_gpr[3] = ec ? FS_STATUS_NOT_FOUND : (created ? FS_STATUS_OK : -5); // ALREADY_EXISTS
     }
@@ -760,7 +774,12 @@ namespace {
 
 } // namespace
 
-void SetFsContentRoot(const std::string &hostPath) { g_contentRoot = hostPath; }
+void SetFsContentRoot(const std::string &hostPath)
+{
+    g_contentRoot = hostPath;
+    g_addOnRoot.clear();
+}
+void SetFsAddOnRoot(const std::string &hostPath) { g_addOnRoot = hostPath; }
 void SetFsSdRoot(const std::string &hostPath)
 {
     g_sdRoot = hostPath;

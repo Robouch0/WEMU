@@ -452,6 +452,12 @@ namespace {
             std::vector<std::string> candidates;
             if (const char *path = std::getenv("WEMU_SHARED_FONT"))
                 candidates.emplace_back(path);
+#ifdef _WIN32
+            if (const char *windows = std::getenv("SystemRoot")) {
+                candidates.emplace_back(std::string(windows) + "/Fonts/arial.ttf");
+                candidates.emplace_back(std::string(windows) + "/Fonts/segoeui.ttf");
+            }
+#endif
             for (const char *path:
                  {"/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                   "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",

@@ -154,6 +154,10 @@ int main(const int ac, char const *const *av)
         const std::filesystem::path rpxPath(executable);
         const std::filesystem::path contentRoot = rpxPath.parent_path().parent_path() / "content";
         SetFsContentRoot(contentRoot.string());
+        if (const char *addOn = std::getenv("WEMU_ADDON_CONTENT")) {
+            SetFsAddOnRoot(addOn);
+            std::cout << "FS add-on content: " << addOn << std::endl;
+        }
         if (const char *sdRoot = std::getenv("WEMU_SD_ROOT"))
             SetFsSdRoot(sdRoot);
         std::cout << "FS content root: " << contentRoot.string() << std::endl;
@@ -162,7 +166,11 @@ int main(const int ac, char const *const *av)
         if (const char *layers = std::getenv("WEMU_CONTENT_LAYER")) {
             std::string s(layers);
             for (std::size_t pos = 0; pos != std::string::npos;) {
+#ifdef _WIN32
+                const std::size_t next = s.find(';', pos); // Preserve drive letters.
+#else
                 const std::size_t next = s.find(':', pos);
+#endif
                 const std::string layer = s.substr(pos, next == std::string::npos ? next : next - pos);
                 if (!layer.empty()) {
                     AddFsContentLayer(layer);
