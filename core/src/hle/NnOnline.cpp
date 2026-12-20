@@ -11,6 +11,9 @@
 
 #include "NnOnline.hpp"
 
+#include <algorithm>
+#include <cstring>
+#include "hle/Fs.hpp"
 #include <cstdint>
 
 #include "cpu/interpreter/Interpreter.hpp"
@@ -142,10 +145,51 @@ void RegisterNnOnlineFunctions()
     sh.registerSyscall("AOC_Initialize", ok);
     sh.registerSyscall("AOC_Finalize", ok);
     sh.registerSyscall("AOC_DebugRealDeviceAccess", ok);
-    // CalculateWorkBufferSize(count): return a modest work-buffer size the title then allocates.
-    sh.registerSyscall("AOC_CalculateWorkBufferSize", [](Core::Interpreter &cpu) { cpu.m_gpr[3] = 0x1000u; });
-    sh.registerSyscall("AOC_ListTitle", retFalse); // 0 DLC titles owned
-    sh.registerSyscall("AOC_OpenTitle", ok);
+    sh.registerSyscall("AOC_CalculateWorkBufferSize", [](Core::Interpreter &cpu) {
+        cpu.m_gpr[3] = 0x80u + std::min(cpu.m_gpr[3], 256u) * 0x61u;
+    });
+    sh.registerSyscall("AOC_ListTitle", [](Core::Interpreter &cpu) {
+        const auto count = cpu.m_gpr[3], list = cpu.m_gpr[4];
+        const bool available = FsAddOnId() && cpu.m_gpr[5];
+        cpu.m_gpr[3] = -1u;
+        if (!count || !cpu.m_memory.hostPtr(count, 4))
+            return;
+        cpu.m_memory.write<std::uint32_t>(count, 0);
+        if (available) {
+            auto *entry = cpu.m_memory.hostPtr(list, 0x68);
+            if (!list || !entry)
+                return;
+            std::memset(entry, 0, 0x68);
+            cpu.m_memory.write<std::uint64_t>(list, FsAddOnId());
+            std::memcpy(entry + 14, FsAddOnMount().c_str(), FsAddOnMount().size() + 1);
+            cpu.m_memory.write<std::uint32_t>(count, 1);
+        }
+        ok(cpu);
+    });
+    sh.registerSyscall("AOC_OpenTitle", [](Core::Interpreter &cpu) {
+        const auto out = cpu.m_gpr[3], info = cpu.m_gpr[4];
+        cpu.m_gpr[3] = -1u;
+        const auto size = FsAddOnMount().size() + 1;
+        auto *path = cpu.m_memory.hostPtr(out, size);
+        if (!out || !info || !path || !FsAddOnId() || !cpu.m_memory.hostPtr(info, 8)
+            || cpu.m_memory.read<std::uint64_t>(info) != FsAddOnId())
+            return;
+        std::memcpy(path, FsAddOnMount().c_str(), size);
+        ok(cpu);
+    });
+    sh.registerSyscall("AOC_GetPurchaseInfo", [](Core::Interpreter &cpu) {
+        const auto out = cpu.m_gpr[3], ids = cpu.m_gpr[7], count = cpu.m_gpr[8];
+        const auto id = (std::uint64_t(cpu.m_gpr[5]) << 32) | cpu.m_gpr[6];
+        cpu.m_gpr[3] = -1u;
+        if (count > 65536 || !out || !ids || !cpu.m_memory.hostPtr(out, count * 4)
+            || !cpu.m_memory.hostPtr(ids, count * 2))
+            return;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto entry = cpu.m_memory.read<std::uint16_t>(ids + 2 * i);
+            cpu.m_memory.write<std::uint32_t>(out + 4 * i, id == FsAddOnId() && FsHasAddOnEntry(entry));
+        }
+        ok(cpu);
+    });
     sh.registerSyscall("AOC_CloseTitle", ok);
 
     // ---- network plumbing the title pokes during online init (offline: succeed as no-ops) ----

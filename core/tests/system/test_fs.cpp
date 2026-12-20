@@ -8,6 +8,7 @@
 #include "hle/AsyncCallbacks.hpp"
 #include "hle/Coreinit.hpp"
 #include "hle/Fs.hpp"
+#include "hle/NnOnline.hpp"
 
 // Host-backed Cafe filesystem HLE: open/stat/read/close against a temp content root.
 class FsTest : public InstructionTest {
@@ -455,4 +456,70 @@ TEST_F(FsTest, AddOnContentIsReadOnlyAndScopedToTheTitle)
     EXPECT_NE(cpu->m_gpr[3], 0u);
     SetFsContentRoot(root.string());
     EXPECT_FALSE(std::filesystem::exists(ResolveFsContentPath(path)));
+}
+
+TEST_F(FsTest, InstalledAddOnUsesOnlyMatchingContentIndex)
+{
+    RegisterNnOnlineFunctions();
+    constexpr std::uint64_t id = 0x0005000c1234abcdULL;
+    constexpr std::uint32_t count = 0x02100000, info = count + 32, out = info + 128;
+    const auto content = root / "content";
+    std::filesystem::create_directories(content);
+    auto list = [&](unsigned capacity) {
+        cpu->m_gpr[3] = count;
+        cpu->m_gpr[4] = info;
+        cpu->m_gpr[5] = capacity;
+        call("AOC_ListTitle");
+        return cpu->m_memory.read<std::uint32_t>(count);
+    };
+    EXPECT_EQ(list(1), 0u);
+    SetFsAddOnRoot(content.string(), id);
+    EXPECT_FALSE(FsHasAddOnEntry(17));
+    EXPECT_EQ(list(0), 0u);
+    ASSERT_EQ(list(1), 1u);
+    EXPECT_EQ(cpu->m_memory.read<std::uint64_t>(info), id);
+    cpu->m_gpr[3] = out;
+    cpu->m_gpr[4] = info;
+    call("AOC_OpenTitle");
+    ASSERT_EQ(cpu->m_gpr[3], 0u);
+    EXPECT_EQ(FsAddOnMount(), reinterpret_cast<const char *>(cpu->m_memory.hostPtr(out)));
+
+    std::string data(0x350, 0);
+    auto word = [&](unsigned offset, std::uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i)
+            data[offset + i] = static_cast<char>(value >> (24 - 8 * i));
+    };
+    word(0, 0x10004);
+    word(0x1dc, id >> 32);
+    word(0x1e0, std::uint32_t(id));
+    word(0x2a4, 0x10014);
+    word(0x2a8, 0xac);
+    word(0x2ac, 0x14);
+    word(0x2b0, 0x10014);
+    word(0x2b8, 0x28);
+    word(0x2bc, 1);
+    word(0x2c0, 0x84);
+    word(0x2c4, 0x84);
+    word(0x2c8, 0x30000);
+    data[0x2d2] = 2;
+    std::ofstream(root / "title.tik", std::ios::binary) << data.substr(0, 0x300);
+    SetFsAddOnRoot(content.string(), id);
+    EXPECT_FALSE(FsHasAddOnEntry(17));
+    std::ofstream(root / "title.tik", std::ios::binary) << data;
+    SetFsAddOnRoot(content.string(), id + 1);
+    EXPECT_FALSE(FsHasAddOnEntry(17));
+    SetFsAddOnRoot(content.string(), id);
+    cpu->m_memory.write<std::uint16_t>(info, 17);
+    cpu->m_memory.write<std::uint16_t>(info + 2, 18);
+    cpu->m_gpr[3] = out;
+    cpu->m_gpr[5] = id >> 32;
+    cpu->m_gpr[6] = std::uint32_t(id);
+    cpu->m_gpr[7] = info;
+    cpu->m_gpr[8] = 2;
+    call("AOC_GetPurchaseInfo");
+    EXPECT_EQ(cpu->m_memory.read<std::uint32_t>(out), 1u);
+    EXPECT_EQ(cpu->m_memory.read<std::uint32_t>(out + 4), 0u);
+    SetFsContentRoot(root.string());
+    EXPECT_EQ(list(1), 0u);
+    EXPECT_FALSE(FsHasAddOnEntry(17));
 }

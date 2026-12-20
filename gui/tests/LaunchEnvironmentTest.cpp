@@ -19,6 +19,7 @@ int main()
     if (desktopLaunchEnvironment({}, base, {}).contains("WEMU_ADDON_CONTENT")) return 1;
     if (!writeTitle("extra", "0005000c1234abcd")) return 1;
     if (desktopLaunchEnvironment({}, base, {}).value("WEMU_ADDON_CONTENT") != title.path() + "/extra/content") return 1;
+    if (desktopLaunchEnvironment({}, base, {}).value("WEMU_ADDON_ID") != "5000c1234abcd") return 1;
     QProcessEnvironment inherited;
     inherited.insert("DISPLAY", ":17");
     inherited.insert("PATH", "/usr/bin");

@@ -59,8 +59,10 @@ inline QProcessEnvironment desktopLaunchEnvironment(QProcessEnvironment environm
     // every frame and let the GPU caches reuse verified resources instead.
     environment.insert("WEMU_NO_FRAMESKIP", "1");
     environment.insert("WEMU_CONTENT_LAYER", contentPath);
-    if (const auto addOn = WemuLibrary::addOnContent(contentPath); !addOn.isEmpty())
+    if (const auto addOn = WemuLibrary::addOnContent(contentPath); !addOn.isEmpty()) {
         environment.insert("WEMU_ADDON_CONTENT", addOn);
+        environment.insert("WEMU_ADDON_ID", QString::number(WemuLibrary::titleId(QDir(addOn + "/..")), 16));
+    }
     const auto sdRoot = QDir(contentPath).absoluteFilePath("../sdcard");
     if (QFileInfo(sdRoot).isDir())
         environment.insert("WEMU_SD_ROOT", QDir::cleanPath(sdRoot));

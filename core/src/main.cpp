@@ -155,7 +155,8 @@ int main(const int ac, char const *const *av)
         const std::filesystem::path contentRoot = rpxPath.parent_path().parent_path() / "content";
         SetFsContentRoot(contentRoot.string());
         if (const char *addOn = std::getenv("WEMU_ADDON_CONTENT")) {
-            SetFsAddOnRoot(addOn);
+            const auto *id = std::getenv("WEMU_ADDON_ID");
+            SetFsAddOnRoot(addOn, id ? std::strtoull(id, nullptr, 16) : 0);
             std::cout << "FS add-on content: " << addOn << std::endl;
         }
         if (const char *sdRoot = std::getenv("WEMU_SD_ROOT"))

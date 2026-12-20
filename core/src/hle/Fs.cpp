@@ -1,5 +1,7 @@
 #include "Fs.hpp"
 
+#include <array>
+#include <fstream>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -35,6 +37,8 @@ namespace {
 
     std::string g_contentRoot; // host dir backing "/vol/content"
     std::string g_addOnRoot;
+    std::uint64_t g_addOnId{};
+    std::array<unsigned char, 128> g_entries{};
     const std::string kAddOnMount = "/vol/content/aoc/content";
     std::string g_sdRoot;
     bool g_sdMounted = false;
@@ -777,9 +781,53 @@ namespace {
 void SetFsContentRoot(const std::string &hostPath)
 {
     g_contentRoot = hostPath;
-    g_addOnRoot.clear();
+    SetFsAddOnRoot("");
 }
-void SetFsAddOnRoot(const std::string &hostPath) { g_addOnRoot = hostPath; }
+std::uint64_t FsAddOnId() { return g_addOnId; }
+const std::string &FsAddOnMount() { return kAddOnMount; }
+bool FsHasAddOnEntry(std::uint16_t entry)
+{
+    return entry / 8u < g_entries.size() && (g_entries[entry / 8] & (1u << (entry % 8)));
+}
+
+void SetFsAddOnRoot(const std::string &hostPath, std::uint64_t id)
+{
+    g_addOnRoot = hostPath;
+    g_addOnId = 0;
+    g_entries.fill(0);
+    if (hostPath.empty() || (id >> 32) != 0x0005000c)
+        return;
+    const auto root = std::filesystem::path(hostPath).parent_path();
+    std::error_code ec;
+    if (!std::filesystem::is_directory(hostPath, ec))
+        return;
+    g_addOnId = id;
+
+    // Offline metadata only. Accept the single-section v1 content index with
+    // one 1024-bit range starting at zero. Unknown layouts grant no entries.
+    std::ifstream ticket(root / "title.tik", std::ios::binary);
+    if (!ticket)
+        ticket.open(root / "code" / "title.tik", std::ios::binary);
+    if (!ticket)
+        return;
+    auto word = [&](unsigned offset) {
+        unsigned char bytes[4]{};
+        ticket.seekg(offset);
+        ticket.read(reinterpret_cast<char *>(bytes), 4);
+        std::uint32_t value{};
+        for (auto byte : bytes)
+            value = (value << 8) | byte;
+        return value;
+    };
+    if (word(0) != 0x10004 || word(0x1dc) != id >> 32 || word(0x1e0) != std::uint32_t(id)
+        || word(0x2a4) != 0x10014 || word(0x2a8) != 0xac || word(0x2ac) != 0x14
+        || word(0x2b0) != 0x10014 || word(0x2b8) != 0x28 || word(0x2bc) != 1
+        || word(0x2c0) != 0x84 || word(0x2c4) != 0x84 || word(0x2c8) != 0x30000
+        || word(0x2cc) != 0)
+        return;
+    if (!ticket.read(reinterpret_cast<char *>(g_entries.data()), g_entries.size()))
+        g_entries.fill(0);
+}
 void SetFsSdRoot(const std::string &hostPath)
 {
     g_sdRoot = hostPath;
