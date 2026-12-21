@@ -8,6 +8,7 @@
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "gfx/Gx2CommandStream.hpp"
@@ -64,6 +65,8 @@ namespace Core::Gfx {
             void replay(const Gx2CommandStream &stream, Core::Memory *mem = nullptr);
 
             [[nodiscard]] const std::vector<std::uint8_t> &framebuffer() const noexcept { return m_fb; }
+            void deferScanOut(bool enabled) noexcept { m_deferScan = enabled; }
+            RasterReadback::ScanCompletion takeScanOut() { return std::exchange(m_scan, {}); }
             // Swaps the finished TV and GamePad images with the caller's buffers. The next replay
             // rewrites both images completely, whatever buffers it is given.
             void exchangeFramebuffers(std::vector<std::uint8_t> &tv, std::vector<std::uint8_t> &drc) noexcept
@@ -507,6 +510,8 @@ namespace Core::Gfx {
             std::vector<float> volumeTexels(const Surface &surface) const;
 
             float m_clear[4]{0.0f, 0.0f, 0.0f, 1.0f}; // RGBA, 0..1
+            bool m_deferScan{};
+            RasterReadback::ScanCompletion m_scan;
             std::vector<std::uint8_t> m_fb; // RGBX, kWidth*kHeight*4
             std::uint32_t m_presentCount{0};
             std::uint32_t m_richestTris{0}; // most triangles seen in one frame (WEMU_FB_DUMP_RICH)

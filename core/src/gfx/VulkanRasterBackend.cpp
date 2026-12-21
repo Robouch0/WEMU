@@ -447,7 +447,8 @@ namespace Core::Gfx {
                 std::vector<VkCommandBuffer> pendingCommands;
                 std::shared_ptr<BatchFence> pendingBatch;
                 std::vector<std::shared_ptr<BatchFence>> batches;
-                std::uint64_t queueSubmissions{}, submittedCommands{}, submissionWaits{};
+                std::uint64_t queueSubmissions{}, submittedCommands{};
+                std::atomic<std::uint64_t> submissionWaits{};
                 std::shared_ptr<BatchFence> enqueue(VkCommandBuffer command)
                 {
                     std::lock_guard lock(submission);
@@ -3253,6 +3254,8 @@ void main() {
                 DirectRenderer &operator=(const DirectRenderer &) = delete;
                 ~DirectRenderer()
                 {
+                    if (pendingScan.valid())
+                        pendingScan.wait();
                     try {
                         submit();
                     } catch (...) {
@@ -3910,14 +3913,31 @@ void main() {
                         vkCmdBeginRenderPass(command, &begin, VK_SUBPASS_CONTENTS_INLINE);
                         openPass = OpenPass{color.get(), depth.get(), extent};
                     }
-                    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.pipeline);
+                    // Every direct pipeline uses the same three dynamic states. They
+                    // survive pipeline changes within this pass, even across draws.
+                    auto &state = *openPass;
+                    if (state.pipeline != pipeline.pipeline) {
+                        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.pipeline);
+                        state.pipeline = pipeline.pipeline;
+                    }
                     const VkViewport viewport{0, 0, float(rasterWidth(draw)), float(rasterHeight(draw)), 0, 1};
+                    if (!continuesPass || state.viewport.width != viewport.width || state.viewport.height != viewport.height) {
+                        vkCmdSetViewport(command, 0, 1, &viewport);
+                        state.viewport = viewport;
+                    }
                     const auto scissor = clippedScissor(draw);
-                    vkCmdSetViewport(command, 0, 1, &viewport);
-                    vkCmdSetScissor(command, 0, 1, &scissor);
+                    if (!continuesPass || state.scissor.offset.x != scissor.offset.x || state.scissor.offset.y != scissor.offset.y ||
+                        state.scissor.extent.width != scissor.extent.width || state.scissor.extent.height != scissor.extent.height) {
+                        vkCmdSetScissor(command, 0, 1, &scissor);
+                        state.scissor = scissor;
+                    }
                     const bool floatBias = draw.depthBias.enabled && draw.depth.format == DepthFormat::Float32;
-                    vkCmdSetDepthBias(command, floatBias ? draw.depthBias.constant : 0.f, floatBias ? draw.depthBias.clamp : 0.f,
-                                      floatBias ? draw.depthBias.slope : 0.f);
+                    const std::array<float, 3> bias{floatBias ? draw.depthBias.constant : 0.f, floatBias ? draw.depthBias.clamp : 0.f,
+                                                    floatBias ? draw.depthBias.slope : 0.f};
+                    if (!continuesPass || state.bias != bias) {
+                        vkCmdSetDepthBias(command, bias[0], bias[1], bias[2]);
+                        state.bias = bias;
+                    }
                     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0, 1, &descriptor, 0, nullptr);
                     struct VertexPush {
                             float scale[3], unused;
@@ -4814,23 +4834,41 @@ void main() {
                 // The TV image as the scan-out engine sends it: rows without padding, the RGB bytes
                 // mapped through `rgbTable` (the replayer's sRGB encoding) by a compute pass that
                 // writes the readback buffer directly, so no CPU pass touches the pixels.
-                std::vector<std::uint8_t> readScanOut(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height,
-                                                      const std::array<std::uint8_t, 256> *rgbTable)
+                using ScanTable = std::array<std::uint8_t, 256>;
+                RasterReadback::ScanCompletion readScanOut(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height,
+                                                           const ScanTable *rgbTable)
+                {
+                    if (!recorder)
+                        return recordScanOut(image, width, height, rgbTable);
+
+                    // Queue the copy immediately behind its draws. The replay thread can
+                    // decode more commands without waiting for the recorder to drain.
+                    handOver();
+                    auto task = std::make_shared<std::packaged_task<RasterReadback::ScanCompletion()>>(
+                            [this, image, width, height, table = rgbTable ? std::optional{*rgbTable} : std::nullopt] {
+                                return recordScanOut(image, width, height, table ? &*table : nullptr);
+                            });
+                    auto recorded = task->get_future().share();
+                    recorder->push([task] { (*task)(); });
+                    return [recorded] { return recorded.get()(); };
+                }
+
+                RasterReadback::ScanCompletion recordScanOut(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height,
+                                                             const ScanTable *rgbTable)
                 {
                     Profile::Scope reading(Profile::Stage::Readback);
-                    if (recorder)
-                        drainRecorder();
                     submit();
                     const VkDeviceSize bytes = VkDeviceSize(width) * height * 4;
                     prepareReadback(bytes);
+                    // Keep the source alive until the transfer has completed.
+                    scanSource = image;
                     if (!rgbTable) {
                         VkBufferImageCopy copy{};
                         copy.bufferRowLength = width;
                         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                         copy.imageExtent = {width, height, 1};
                         vkCmdCopyImageToBuffer(readbackCommand, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuffer, 1, &copy);
-                        finishReadback(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-                        return {readbackMapped, readbackMapped + bytes};
+                        return finishScanOut(bytes, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
                     }
                     initializeScanEncoder(*rgbTable);
                     VkDescriptorImageInfo source{VK_NULL_HANDLE, image->samplingView({}), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -4871,8 +4909,7 @@ void main() {
                     vkCmdDispatch(readbackCommand, (width + 15) / 16, (height + 15) / 16, 1);
                     layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
-                    finishReadback(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-                    return {readbackMapped, readbackMapped + bytes};
+                    return finishScanOut(bytes, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
                 }
 
                 void initializeScanEncoder(const std::array<std::uint8_t, 256> &table)
@@ -4956,6 +4993,13 @@ void main() {{
                 // Room for `bytes` in the readback buffer, and its command buffer recording.
                 void prepareReadback(VkDeviceSize bytes)
                 {
+                    // A scan may still be copying on the presenter. Both callers
+                    // share the same one-shot operation before this mapping is reused.
+                    if (pendingScan.valid()) {
+                        pendingScan.get();
+                        pendingScan = {};
+                        scanSource.reset();
+                    }
                     context.wait(readbackFence);
                     if (readbackCapacity < bytes) {
                         destroyBuffer(readbackBuffer, readbackMemory);
@@ -4983,8 +5027,7 @@ void main() {{
                     check(vkBeginCommandBuffer(readbackCommand, &begin), "begin direct readback");
                 }
 
-                // Makes the recorded copy visible to the host and waits for it.
-                void finishReadback(VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT, VkAccessFlags access = VK_ACCESS_TRANSFER_WRITE_BIT)
+                void submitReadback(VkPipelineStageFlags stage, VkAccessFlags access)
                 {
                     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                     barrier.srcAccessMask = access;
@@ -4992,8 +5035,31 @@ void main() {{
                     vkCmdPipelineBarrier(readbackCommand, stage, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
                     check(vkEndCommandBuffer(readbackCommand), "end direct readback");
                     readbackFence = context.enqueue(readbackCommand);
-                    context.wait(readbackFence);
                     ++context.readbackTransfers;
+                }
+
+                void finishReadback(VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT, VkAccessFlags access = VK_ACCESS_TRANSFER_WRITE_BIT)
+                {
+                    submitReadback(stage, access);
+                    context.wait(readbackFence);
+                }
+
+                RasterReadback::ScanCompletion finishScanOut(VkDeviceSize bytes, VkPipelineStageFlags stage, VkAccessFlags access)
+                {
+                    submitReadback(stage, access);
+                    context.flush();
+                    auto pixels = std::make_shared<std::vector<std::uint8_t>>();
+                    // Deferred execution does not spawn a thread. Whichever side needs
+                    // the image first waits for the submitted fence and copies once.
+                    pendingScan = std::async(std::launch::deferred,
+                                             [owner = contextOwner, fence = readbackFence, mapped = readbackMapped, bytes, pixels] {
+                                                 owner->wait(fence);
+                                                 pixels->assign(mapped, mapped + bytes);
+                                             }).share();
+                    return [ready = pendingScan, pixels] {
+                        ready.get();
+                        return std::move(*pixels);
+                    };
                 }
 
                 std::shared_ptr<Context> contextOwner;
@@ -5007,6 +5073,10 @@ void main() {{
                 struct OpenPass {
                         const ColorImage *color{}, *depth{};
                         VkExtent2D extent{};
+                        VkPipeline pipeline{};
+                        VkViewport viewport{};
+                        VkRect2D scissor{};
+                        std::array<float, 3> bias{};
                 };
                 std::optional<OpenPass> openPass;
                 std::uint64_t mergedDraws{};
@@ -5029,6 +5099,8 @@ void main() {{
                 std::uint64_t targetImageClock{}, reusedTargetImages{};
                 VkCommandPool readbackPool{};
                 VkCommandBuffer readbackCommand{};
+                std::shared_future<void> pendingScan;
+                std::shared_ptr<ColorImage> scanSource;
                 std::shared_ptr<Context::BatchFence> readbackFence;
                 VkBuffer readbackBuffer{};
                 VkDeviceMemory readbackMemory{};
@@ -5306,7 +5378,7 @@ void main() {{
     std::uint64_t VulkanRasterBackend::submissionWaits() const noexcept
     {
         m_impl->settle();
-        return m_impl->context ? m_impl->context->submissionWaits : 0;
+        return m_impl->context ? m_impl->context->submissionWaits.load() : 0;
     }
     std::uint64_t VulkanRasterBackend::sharedTextureUploads() const noexcept
     {

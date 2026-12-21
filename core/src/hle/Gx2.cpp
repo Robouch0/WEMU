@@ -1051,8 +1051,16 @@ namespace {
         };
         // The previous frame is presented after this one is handed to the replay thread, which
         // then renders while the presentation sends it.
-        if (asyncReplay && std::exchange(host.replayed, false))
+        Core::Gfx::RasterReadback::ScanCompletion previousScan;
+        if (asyncReplay && std::exchange(host.replayed, false)) {
+            previousScan = replayer.takeScanOut();
             replayer.exchangeFramebuffers(host.tvImage, host.drcImage);
+        }
+        static const bool overlapScan = [] {
+            const auto *setting = std::getenv("WEMU_ASYNC_SCANOUT");
+            return (!setting || setting[0] != '0') && !std::getenv("WEMU_FB_DUMP") && !std::getenv("WEMU_FB_DUMP_RICH");
+        }();
+        replayer.deferScanOut(asyncReplay && overlapScan);
         const bool presentPrevious = asyncReplay && s_haveFrame;
         // A remote GamePad attached during a static stretch needs one rebuild to get its first image.
         const bool drcWanted = cpu.m_renderer && cpu.m_renderer->drc_wanted();
@@ -1072,8 +1080,13 @@ namespace {
             s_lastHash = hash;
             s_haveFrame = true;
         }
-        if (presentPrevious)
+        if (presentPrevious) {
+            // Start the next replay before waiting for the previous GPU scan.
+            // Still present every image in sequence with the same one-frame latency.
+            if (previousScan)
+                host.tvImage = previousScan();
             present(host.tvImage, host.drcImage);
+        }
         if (!asyncReplay)
             present(replayer.framebuffer(), replayer.drcFramebuffer());
         Core::Gfx::gx2Stream().clear();

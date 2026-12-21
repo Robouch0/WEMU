@@ -113,6 +113,38 @@ TEST(LatteTextureTest, TexelOffsetsReachReferenceFetcherInTexels)
                  }).colorValid);
 }
 
+TEST(VulkanPointsTest, ScanOutSurvivesBufferReuseAndRendererDestruction)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(shader) << shader.error;
+    RasterReadback::ScanCompletion first, second;
+    {
+        VulkanRasterBackend backend(true, true);
+        std::array<RasterDraw::Vertex, 1> points{{{.5f, .5f, {}}}};
+        std::vector<std::uint8_t> target(16);
+        RasterDraw draw{shader, points, {}, {}, target, 2, 2, 2, {0, 0, 2, 2}, 15, {}};
+        draw.topology = RasterDraw::Topology::Points;
+        for (auto *scan: {&first, &second}) {
+            points[0].inputs[0] = {scan == &first ? 1.f : 0.f, 0.f, 1.f, 1.f};
+            auto result = backend.renderDeferred(draw);
+            ASSERT_TRUE(result) << backend.lastError();
+            ASSERT_TRUE(result->readback && result->readback->canScanOut());
+            *scan = result->readback->beginScanOut(nullptr);
+        }
+    }
+    const auto blue = second();
+    const auto pink = first();
+    ASSERT_EQ(blue.size(), 16u);
+    ASSERT_EQ(pink.size(), 16u);
+    EXPECT_EQ(blue[0], 0);
+    EXPECT_EQ(blue[2], 255);
+    EXPECT_EQ(pink[0], 255);
+    EXPECT_EQ(pink[2], 255);
+}
+
 TEST(VulkanPointsTest, PackedHdrBlendsPreservesPaddingAndSamplesResidentAndForeignImages)
 {
     using namespace Core::Gfx;

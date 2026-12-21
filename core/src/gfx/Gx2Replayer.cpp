@@ -6786,6 +6786,7 @@ namespace Core::Gfx {
 
     void Gx2Replayer::copyToScanBuffer(const Surface &original)
     {
+        m_scan = {};
         const auto s = attachmentSurface(original);
         m_stats.scanPtr = s.imagePtr;
         if (!s.imagePtr) {
@@ -6798,7 +6799,12 @@ namespace Core::Gfx {
                 // A rendered TV image comes back from the backend scan-ready (sRGB encoded on the
                 // GPU with the table below) in one copy; its CPU backing stays unresolved until
                 // something reads it.
-                auto pixels = pending->second->scanOut(scanEncodesSrgb(m_tvScanFormat) ? &srgbByteTable() : nullptr);
+                auto scan = pending->second->beginScanOut(scanEncodesSrgb(m_tvScanFormat) ? &srgbByteTable() : nullptr);
+                if (m_deferScan) {
+                    m_scan = std::move(scan);
+                    return;
+                }
+                auto pixels = scan();
                 if (pixels.size() == std::size_t(kWidth) * kHeight * 4) {
                     m_fb = std::move(pixels);
                     for (std::uint32_t y = 0; y < kHeight; y += 16) // nonzero telemetry, as below
@@ -7741,7 +7747,7 @@ namespace Core::Gfx {
                         Utils::Log::error("[GX2] replay #{}: draws={} tris={} points={} px={} avgA={} skip(t/a/p)={}/{}/{} scan=0x{:08X} nz={}",
                                           m_presentCount, m_stats.draws, m_stats.tris, m_stats.points, m_stats.pixels,
                                           m_stats.pixels ? m_stats.alphaSum / m_stats.pixels : 0, m_stats.skipNoTarget, m_stats.skipNoAttrib,
-                                          m_stats.skipBadPtr, m_stats.scanPtr, m_stats.scanNonZero);
+                                          m_stats.skipBadPtr, m_stats.scanPtr, m_scan ? "deferred" : std::to_string(m_stats.scanNonZero));
                     // WEMU_FB_DUMP_RICH=1: snapshot the frame whenever it beats the most triangles
                     // seen so far, to a distinctly-named PPM. The steady state is a 55-tri
                     // post-process pattern; any menu/scene geometry produces far more, and those

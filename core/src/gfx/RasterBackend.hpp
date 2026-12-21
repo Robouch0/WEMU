@@ -218,11 +218,13 @@ namespace Core::Gfx {
             const std::shared_ptr<const RasterImage> &image() const { return m_image; }
             // Scan-out of an RGBA8 target: its width x height pixels without padding, the RGB bytes
             // mapped through `rgbTable` when given, read directly from the backend image (the
-            // version stays unresolved).
-            using ScanOut = std::function<std::vector<std::uint8_t>(const std::array<std::uint8_t, 256> *rgbTable)>;
+            // version stays unresolved). Begin queues the copy in draw order. Invoke the
+            // returned completion once to collect the image, possibly from another thread.
+            using ScanCompletion = std::function<std::vector<std::uint8_t>()>;
+            using ScanOut = std::function<ScanCompletion(const std::array<std::uint8_t, 256> *rgbTable)>;
             void setScanOut(ScanOut scan) { m_scan = std::move(scan); }
             bool canScanOut() const { return m_scan && !m_error && m_read; }
-            std::vector<std::uint8_t> scanOut(const std::array<std::uint8_t, 256> *rgbTable) const { return m_scan(rgbTable); }
+            ScanCompletion beginScanOut(const std::array<std::uint8_t, 256> *rgbTable) const { return m_scan(rgbTable); }
             const std::vector<std::uint8_t> &resolve()
             {
                 if (m_error)
