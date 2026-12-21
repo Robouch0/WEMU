@@ -978,8 +978,11 @@ namespace Core::Gfx::Latte {
                         }
                         if (streamStrides)
                             throw std::runtime_error("stream output texture sampling requires reference execution");
-                        if (vertexStage && texOp != 0x13)
-                            throw std::runtime_error("vertex texture opcode requires explicit base LOD");
+                        // SAMPLE_LZ and SAMPLE_C_LZ both select level zero without
+                        // derivatives. The vertex sampler state also carries the depth function.
+                        if (vertexStage && texOp != 0x13 && texOp != 0x1B)
+                            throw std::runtime_error(std::format("unsupported vertex texture opcode {:#x} ({:08X} {:08X} {:08X})",
+                                                                 texOp, t0, t1, t2));
                         constexpr auto tex0Mask = 31u | (255u << 8) | (127u << 16);
                         constexpr auto tex1Mask = 127u | (0xFFFu << 9) | (15u << 28);
                         if (texOp == 0x0E) { // SET_CUBEMAP_INDEX: per-resource array selector, no GPR write.
@@ -1588,13 +1591,19 @@ vec3 cubeDirectionReference(vec3 coord) {
         return shader;
     }
     std::shared_ptr<const VertexShader> VertexShaderCache::get(const std::vector<std::uint32_t> &words, unsigned bufferWindow,
-                                                               const UniformBufferWindows &bufferWindows)
+                                                               const UniformBufferWindows &bufferWindows, unsigned arrayMask)
     {
-        if (bufferWindow || std::ranges::any_of(bufferWindows, [](unsigned size) { return size != 0; })) {
-            // Rare: only programs whose blocks outgrow the default budget, a few window sizes each.
-            auto &shader = m_windowed[{bufferWindow, bufferWindows, words}];
-            if (!shader)
-                shader = std::make_shared<const VertexShader>(lowerVertexShader(*decodeProgram(words), {}, bufferWindow, bufferWindows));
+        if (arrayMask || bufferWindow || std::ranges::any_of(bufferWindows, [](unsigned size) { return size != 0; })) {
+            // Resource dimensionality changes the sampler declaration and coordinates.
+            if (m_windowed.size() >= 4096)
+                m_windowed.clear();
+            auto &shader = m_windowed[{bufferWindow, bufferWindows, arrayMask, words}];
+            if (!shader) {
+                std::array<TextureType, 16> types{};
+                for (unsigned i = 0; i < types.size(); ++i)
+                    types[i] = (arrayMask & (1u << i)) ? TextureType::TwoDArray : TextureType::TwoD;
+                shader = std::make_shared<const VertexShader>(lowerVertexShader(*decodeProgram(words), types, bufferWindow, bufferWindows));
+            }
             return shader;
         }
         if (const auto it = m_entries.find(words); it != m_entries.end())

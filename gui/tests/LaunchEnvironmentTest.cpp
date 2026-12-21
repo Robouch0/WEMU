@@ -47,6 +47,18 @@ int main()
         || environment.value("WEMU_CONTENT_LAYER") != "/games/base content"
         || environment.value("WEMU_SHARED_FONT") != "/fonts/shared font"
         || desktopLaunchEnvironment(inherited, "/base", {}).contains("WEMU_SHARED_FONT")) return 1;
+    auto probe = inherited;
+    probe.insert("WEMU_FRAME_PROFILE", "1");
+    probe.insert("QT_WEMU_FRAME_PROFILE", "1");
+    if (desktopLaunchEnvironment(probe, "/base", {}).contains("WEMU_FRAME_PROFILE")) return 1;
+    probe.insert("QT_WEMU_SESSION_PROBE", "probe.json");
+    if (desktopLaunchEnvironment(probe, "/base", {}).value("WEMU_FRAME_PROFILE") != "1") return 1;
+    probe.insert("QT_WEMU_RASTER_PROFILE_FROM", "42");
+    if (desktopLaunchEnvironment(probe, "/base", {}).value("WEMU_RASTER_PROFILE_FROM") != "42") return 1;
+    probe.insert("QT_WEMU_RASTER_PROFILE_FROM", "invalid");
+    if (desktopLaunchEnvironment(probe, "/base", {}).contains("WEMU_RASTER_PROFILE")) return 1;
+    probe.remove("QT_WEMU_FRAME_PROFILE");
+    if (desktopLaunchEnvironment(probe, "/base", {}).contains("WEMU_FRAME_PROFILE")) return 1;
     inherited.insert("QT_WEMU_INPUT_TRACE", "1");
     if (desktopLaunchEnvironment(inherited, "/base", {}).value("WEMU_VPAD_TRACE") != "1") return 1;
     const auto native = desktopLaunchEnvironment(inherited, "/base", {}, true, "/private/cache with spaces");

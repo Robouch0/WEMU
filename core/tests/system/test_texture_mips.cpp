@@ -10,6 +10,7 @@
 #include "gfx/TextureFormat.hpp"
 #include "gfx/VolumeSampler.hpp"
 #include "gfx/VulkanRasterBackend.hpp"
+#include "gfx/VulkanTextureBudget.hpp"
 
 using namespace Core::Gfx;
 
@@ -278,6 +279,31 @@ TEST(LatteTextureTest, VolumeFilteringUsesNormalizedZAndIndependentAddressModes)
     EXPECT_EQ(sampleVolume(sampler, 2, 2, 2, 0, 0, std::numeric_limits<float>::quiet_NaN(), fetch), sampler.border());
 }
 
+TEST(VulkanTextureBudgetTest, CountsTypedLayersAndEveryRenderedLevel)
+{
+    RasterDraw::Texture texture{};
+    texture.width = texture.height = 2048;
+    texture.layers = 3;
+    texture.renderedLayers.resize(3);
+    texture.renderedFormat = ColorFormat::RG32Float;
+    EXPECT_EQ(nativeTextureBytes(texture), 96u << 20);
+    texture.renderedDepth = true;
+    EXPECT_EQ(nativeTextureBytes(texture), 48u << 20);
+    texture.renderedDepth = false;
+    texture.renderedFormat = ColorFormat::RGBA32Float;
+    EXPECT_EQ(nativeTextureBytes(texture), 192u << 20);
+    texture.width = 8;
+    texture.height = 2;
+    texture.renderedLayers.resize(12);
+    texture.renderedLevels = 4;
+    EXPECT_EQ(nativeTextureBytes(texture), (16u + 4u + 2u + 1u) * 3u * 16u);
+    texture.renderedLayers.clear();
+    std::array<std::uint8_t, 96> half{};
+    texture.halfFormat = ColorFormat::R16Float;
+    texture.halfBytes = half;
+    EXPECT_EQ(nativeTextureBytes(texture), half.size());
+}
+
 TEST(VulkanCubeTest, SharedSnapshotsKeepDuplicateBindingsVersionsAndDeviceLifetime)
 {
     if (!std::getenv("WEMU_TEST_VULKAN") || !SpirvCompiler::available())
@@ -298,6 +324,14 @@ TEST(VulkanCubeTest, SharedSnapshotsKeepDuplicateBindingsVersionsAndDeviceLifeti
     draw.topology = RasterDraw::Topology::Points;
     // Bundles keep their uploads alive after the strong cache evicts them.
     auto backend = std::make_unique<VulkanRasterBackend>(true, true, false);
+    // Two descriptors may share an image but must use distinct legal binding numbers.
+    const auto second = textures[1].binding;
+    textures[1].binding = textures[0].binding;
+    EXPECT_FALSE(backend->renderDeferred(draw));
+    EXPECT_EQ(backend->lastError(), "Unsupported texture binding");
+    textures[1].binding.binding = 34;
+    EXPECT_FALSE(backend->renderDeferred(draw));
+    textures[1].binding = second;
     constexpr unsigned snapshots = 2052; // four more than the strong cache entry limit
     std::vector<RasterResult> results;
     std::weak_ptr<const std::vector<std::uint8_t>> firstOwner, lastOwner;

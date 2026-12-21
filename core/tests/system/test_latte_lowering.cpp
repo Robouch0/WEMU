@@ -3864,6 +3864,36 @@ TEST(VulkanPointsTest, VertexTexturesConsumeResidentDepthWithoutHostReadback)
     EXPECT_EQ(readFloatColor(result->rgba.data()), (std::array{.25f, .25f, 1.f, 1.f}));
     EXPECT_EQ(readFloatColor(result->rgba.data() + 16), (std::array{.75f, .75f, 1.f, 1.f}));
     EXPECT_EQ(resolutions, 0u);
+    // SAMPLE_C_LZ uses src.w as a reference and compares it to the resident
+    // depth before filtering. The two samples straddle 0.5.
+    auto compareWords = words;
+    compareWords[6] = 0x1Bu | (2u << 16);
+    compareWords[8] |= 3u << 29;
+    auto compare = std::make_shared<const VertexShader>(lowerVertexShader(*decodeProgram(compareWords)));
+    ASSERT_TRUE(*compare) << compare->error;
+    ASSERT_NO_FATAL_FAILURE(validateSpirv(*compare, nullptr, "vert"));
+    VertexShaderCache cache;
+    auto planar = cache.get(compareWords);
+    auto layered = cache.get(compareWords, 0, {}, 1);
+    ASSERT_TRUE(*layered) << layered->error;
+    ASSERT_EQ(layered->textures.size(), 1u);
+    EXPECT_EQ(layered->textures[0].type, TextureType::TwoDArray);
+    EXPECT_EQ(planar->textures[0].type, TextureType::TwoD);
+    EXPECT_EQ(planar, cache.get(compareWords));
+    EXPECT_EQ(layered, cache.get(compareWords, 0, {}, 1));
+    ASSERT_NO_FATAL_FAILURE(validateSpirv(*layered, nullptr, "vert"));
+    draw.vertexStage.shader = compare;
+    texture.sampler.regs[0] = 1u << 26;
+    for (auto &point: points)
+        point.inputs[1][3] = .5f;
+    auto compared = backend.renderDeferred(draw);
+    ASSERT_TRUE(compared) << backend.lastError();
+    compared->resolve();
+    EXPECT_EQ(readFloatColor(compared->rgba.data()), (std::array{0.f, 0.f, 0.f, 0.f}));
+    EXPECT_EQ(readFloatColor(compared->rgba.data() + 16), (std::array{1.f, 1.f, 1.f, 1.f}));
+    EXPECT_EQ(resolutions, 0u);
+    draw.vertexStage.shader = vertex;
+    texture.sampler.regs[0] = 0;
     std::array<RasterDraw::Vertex, 3> triangle{};
     triangle[0].inputs[0] = {-1, 1, 0, 1};
     triangle[1].inputs[0] = {-1, -3, 0, 1};

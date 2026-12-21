@@ -102,11 +102,11 @@ namespace Core::Gfx::Latte {
     class VertexShaderCache {
         public:
             std::shared_ptr<const VertexShader> get(const std::vector<std::uint32_t> &words, unsigned bufferWindow = 0,
-                                                    const UniformBufferWindows &bufferWindows = {});
+                                                    const UniformBufferWindows &bufferWindows = {}, unsigned arrayMask = 0);
 
         private:
             std::unordered_map<std::vector<std::uint32_t>, std::shared_ptr<const VertexShader>, ProgramWordsHash, ProgramWordsEqual> m_entries;
-            std::map<std::tuple<unsigned, UniformBufferWindows, std::vector<std::uint32_t>>, std::shared_ptr<const VertexShader>> m_windowed;
+            std::map<std::tuple<unsigned, UniformBufferWindows, unsigned, std::vector<std::uint32_t>>, std::shared_ptr<const VertexShader>> m_windowed;
     };
 
     // Replayer-owned, single-threaded cache. Exact keys include resource specialization.

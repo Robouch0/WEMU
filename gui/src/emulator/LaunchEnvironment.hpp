@@ -81,6 +81,18 @@ inline QProcessEnvironment desktopLaunchEnvironment(QProcessEnvironment environm
             if (!nativeCache.isEmpty()) environment.insert("WEMU_NATIVE_CACHE_DIR", nativeCache);
         }
     }
+    // Let benchmark sessions opt into stage timings while normal launches stay isolated.
+    if (!environment.value("QT_WEMU_SESSION_PROBE").isEmpty() && environment.value("QT_WEMU_FRAME_PROFILE") == "1")
+        environment.insert("WEMU_FRAME_PROFILE", "1");
+    if (!environment.value("QT_WEMU_SESSION_PROBE").isEmpty()) {
+        bool ok = false;
+        const auto first = environment.value("QT_WEMU_RASTER_PROFILE_FROM").toUInt(&ok);
+        if (ok) {
+            environment.insert("WEMU_RASTER_PROFILE", "1");
+            environment.insert("WEMU_NATIVE_SHADER_AUDIT", "1");
+            environment.insert("WEMU_RASTER_PROFILE_FROM", QString::number(first));
+        }
+    }
     if (environment.value("QT_WEMU_INPUT_TRACE") == "1") environment.insert("WEMU_VPAD_TRACE", "1");
     return environment;
 }

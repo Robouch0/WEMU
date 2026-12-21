@@ -60,3 +60,26 @@ Captured frames are pixel-identical with and without the record thread in Mario
 Kart 8 (one and four players), Super Smash Bros. (four fighters) and Pikmin 3.
 `scratchpad/mk8_bench.sh` reproduces the race (see
 [local multiplayer](../design/local-multiplayer.md)).
+
+## Diagnosing slow scenes in the desktop app
+
+Run the same input sequence and camera twice with the same build and shader
+cache state. A desktop session configured with `QT_WEMU_SESSION_PROBE` accepts
+two optional environment variables.
+
+- `QT_WEMU_FRAME_PROFILE=1` writes CPU and replay stage times to the core log.
+  Compare `FRAME_PROFILE` and `REPLAY_PROFILE` separately. The threads overlap.
+- `QT_WEMU_RASTER_PROFILE_FROM=N` enables per-draw timings and shader diagnostics
+  starting at frame N. Keep this interval short. Look for repeated
+  `NATIVERASTER` rejections and inspect the associated `RASTER_STAGES` records.
+
+Disable both options for frame-rate comparisons. Use consecutive
+`presented_seconds` values from the same sequence interval in `frames.csv`.
+Report frame time percentiles alongside average FPS. Check screenshots to
+exclude runs where the input sequence selected a different scene.
+
+Direct draws validate up to 32 textures. The recording thread uses this
+bound for temporary descriptors and barriers. Its cached pipeline pointer is
+valid while the context owns the map entry. Drain all queued recording work
+before invalidating that cache. The texture budget counts the native format
+of each rendered layer and mip level, including depth and half-float images.

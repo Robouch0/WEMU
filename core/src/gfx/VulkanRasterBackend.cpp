@@ -1,4 +1,5 @@
 #include "gfx/VulkanRasterBackend.hpp"
+#include "gfx/VulkanTextureBudget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +19,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
-#include <set>
+#include <bitset>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -773,7 +774,7 @@ namespace Core::Gfx {
                     return it->second;
                 }
                 const PipelineBundle &pipelineFor(const PipelineKey &key, const SpirvModule &vertex, const SpirvModule &fragment,
-                                                  const RasterDraw &draw, const std::vector<unsigned> &textureBindings, VkRenderPass pass)
+                                                  const RasterDraw &draw, VkRenderPass pass)
                 {
                     std::shared_future<void> pending;
                     {
@@ -790,26 +791,29 @@ namespace Core::Gfx {
                             return it->second;
                         // The compiler thread failed: build here to report the error.
                     }
-                    return remember(key, buildPipeline(key, vertex, fragment, draw, textureBindings, pass));
+                    return remember(key, buildPipeline(key, vertex, fragment, draw, pass));
                 }
                 // Starts compiling the pipeline of a draw about to be queued, unless it exists.
-                void prefetchPipeline(const PipelineKey &key, std::shared_ptr<const SpirvModule> vertex, std::shared_ptr<const SpirvModule> fragment,
-                                      const RasterDraw &draw, std::vector<unsigned> textureBindings, VkRenderPass pass)
+                const PipelineBundle *prefetchPipeline(const PipelineKey &key, std::shared_ptr<const SpirvModule> vertex,
+                                                       std::shared_ptr<const SpirvModule> fragment, const RasterDraw &draw, VkRenderPass pass)
                 {
                     if (!compiler)
-                        return;
+                        return nullptr;
                     std::lock_guard lock(pipelineMutex);
-                    if (pipelines.contains(key) || compiling.contains(key))
-                        return;
+                    // Map nodes are immutable once published and live until context teardown.
+                    if (const auto it = pipelines.find(key); it != pipelines.end())
+                        return &it->second;
+                    if (compiling.contains(key))
+                        return nullptr;
                     auto state = std::make_shared<const PipelineState>(draw);
                     auto task = std::make_shared<std::packaged_task<void()>>([this, key, vertex = std::move(vertex), fragment = std::move(fragment),
-                                                                              state, bindings = std::move(textureBindings), pass] {
+                                                                              state, pass] {
                         const auto finish = [&] {
                             std::lock_guard done(pipelineMutex);
                             compiling.erase(key);
                         };
                         try {
-                            remember(key, buildPipeline(key, *vertex, *fragment, state->draw, bindings, pass));
+                            remember(key, buildPipeline(key, *vertex, *fragment, state->draw, pass));
                         } catch (...) {
                             finish();
                             throw;
@@ -818,6 +822,7 @@ namespace Core::Gfx {
                     });
                     compiling.emplace(key, task->get_future().share());
                     compiler->push([task] { (*task)(); });
+                    return nullptr;
                 }
                 void waitForCompiles()
                 {
@@ -831,14 +836,14 @@ namespace Core::Gfx {
                         future.wait();
                 }
                 PipelineBundle buildPipeline(const PipelineKey &key, const SpirvModule &vertex, const SpirvModule &fragment, const RasterDraw &draw,
-                                             const std::vector<unsigned> &textureBindings, VkRenderPass pass)
+                                             VkRenderPass pass)
                 {
                     PipelineBundle created;
                     std::vector<VkDescriptorSetLayoutBinding> bindings{
                             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
                     if (draw.vertexStage.shader)
                         bindings.push_back({17, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr});
-                    for (const auto binding: textureBindings)
+                    for (const auto binding: key.bindings)
                         bindings.push_back({binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                                             binding > 17 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
                     VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -1860,12 +1865,10 @@ void main() {
                     key.topology = unsigned(draw.topology);
                     key.colorFormat = unsigned(draw.colorFormat);
                     key.cull = unsigned(draw.cullFront) | (unsigned(draw.cullBack) << 1) | (unsigned(draw.frontFaceClockwise) << 2);
-                    std::vector<unsigned> textureBindings;
-                    for (const auto &texture: textures) {
+                    key.bindings.reserve(textures.size());
+                    for (const auto &texture: textures)
                         key.bindings.push_back(texture.binding);
-                        textureBindings.push_back(texture.binding);
-                    }
-                    const auto &cached = context.pipelineFor(key, vertex, fragment, draw, textureBindings, pass);
+                    const auto &cached = context.pipelineFor(key, vertex, fragment, draw, pass);
                     setLayout = cached.setLayout;
                     layout = cached.layout;
                     pipeline = cached.pipeline;
@@ -3163,6 +3166,7 @@ void main() {
         struct QueuedDraw {
                 // Reused by DirectRenderer::acquire: draw is emplaced per use, buffers keep their storage.
                 std::optional<RasterDraw> draw;
+                const Context::PipelineBundle *readyPipeline{};
                 std::shared_ptr<const SpirvModule> vertex, fragment;
                 std::unique_ptr<StageConstants> constants;
                 std::size_t constantFloats{}, vertexConstantFloats{};
@@ -3182,6 +3186,7 @@ void main() {
                 void reset()
                 {
                     draw.reset();
+                    readyPipeline = nullptr;
                     vertex.reset();
                     fragment.reset();
                     textures.clear();
@@ -3333,9 +3338,8 @@ void main() {
                     return renderPass(depthOnly(draw) ? VK_FORMAT_UNDEFINED : colorVkFormat(draw.colorFormat),
                                       draw.depth.test ? directDepthFormat(draw.depth.format) : VK_FORMAT_UNDEFINED);
                 }
-                static std::pair<Context::PipelineKey, std::vector<unsigned>> pipelineKey(const RasterDraw &draw, const SpirvModule &vertex,
-                                                                                          const SpirvModule &fragment,
-                                                                                          const std::vector<DrawResources::Texture> &textures)
+                static Context::PipelineKey pipelineKey(const RasterDraw &draw, const SpirvModule &vertex, const SpirvModule &fragment,
+                                                        const std::vector<DrawResources::Texture> &textures)
                 {
                     Context::PipelineKey key{vertex.id, fragment.id, {}, draw.channelMask};
                     key.blend = blendKey(draw.blend);
@@ -3346,12 +3350,10 @@ void main() {
                     key.colorFormat = unsigned(draw.colorFormat);
                     key.cull = unsigned(draw.cullFront) | (unsigned(draw.cullBack) << 1) | (unsigned(draw.frontFaceClockwise) << 2);
                     key.attributeStride = draw.vertexStage.attributeStride;
-                    std::vector<unsigned> textureBindings;
-                    textureBindings.reserve(textures.size());
+                    key.bindings.reserve(textures.size());
                     for (const auto &texture: textures)
-                        textureBindings.push_back(texture.binding);
-                    key.bindings = textureBindings;
-                    return {std::move(key), std::move(textureBindings)};
+                        key.bindings.push_back(texture.binding);
+                    return key;
                 }
 
                 RasterResult queue(std::shared_ptr<QueuedDraw> queued)
@@ -3359,8 +3361,8 @@ void main() {
                     auto result = prepare(*queued);
                     // A new pipeline starts compiling now, while earlier draws are still recorded.
                     if (const auto &draw = queued->draw; recorder && context.compiler && draw.has_value() && queued->vertex && queued->fragment) {
-                        auto [key, textureBindings] = pipelineKey(*draw, *queued->vertex, *queued->fragment, queued->textures);
-                        context.prefetchPipeline(key, queued->vertex, queued->fragment, *draw, std::move(textureBindings), pipelinePass(*draw));
+                        auto key = pipelineKey(*draw, *queued->vertex, *queued->fragment, queued->textures);
+                        queued->readyPipeline = context.prefetchPipeline(key, queued->vertex, queued->fragment, *draw, pipelinePass(*draw));
                     }
                     if (!recorder) {
                         record(*queued);
@@ -3562,8 +3564,10 @@ void main() {
 
                     // Classify textures before recording, so the whole draw fits in one segment.
                     enum class Source : std::uint8_t { Shared, Direct, Copy, Private };
-                    std::vector<Source> sources(in.textures.size());
-                    std::vector<std::shared_ptr<CachedTexture>> shared(in.textures.size());
+                    // Validation permits at most 16 pixel and 16 vertex samplers per draw.
+                    constexpr std::size_t maxTextures = 32;
+                    std::array<Source, maxTextures> sources;
+                    std::array<std::shared_ptr<CachedTexture>, maxTextures> shared;
                     VkDeviceSize need = 0;
                     const auto reserve = [&](VkDeviceSize bytes) { need += (bytes + alignment - 1) / alignment * alignment; };
                     reserve(sizeof(in.constants));
@@ -3639,7 +3643,7 @@ void main() {
                     // the driver's time in a MK8 race (4500 draws per frame).
                     bool passFree = (colorInPlace || !hasColor) && (depthInPlace || !draw.depth.test) && !draw.depth.stencil.clear &&
                                     !(vertexOwner && !residentVertices);
-                    for (std::size_t i = 0; passFree && i < sources.size(); ++i)
+                    for (std::size_t i = 0; passFree && i < in.textures.size(); ++i)
                         passFree = sources[i] == Source::Shared && shared[i];
                     mark(1);
                     auto &segment = open(need);
@@ -3691,7 +3695,7 @@ void main() {
 
                     // Textures first: their transfers must precede the render pass.
                     mark(3);
-                    std::vector<VkDescriptorImageInfo> imageInfos(in.textures.size());
+                    std::array<VkDescriptorImageInfo, maxTextures> imageInfos;
                     std::vector<std::shared_ptr<ColorImage>> sampled;
                     for (std::size_t i = 0; i < in.textures.size(); ++i) {
                         const auto &texture = in.textures[i];
@@ -3835,7 +3839,9 @@ void main() {
                         }
                     }
                     mark(5);
-                    std::vector<VkImageMemoryBarrier> barriers;
+                    // At most one transition per sampled image plus color and depth.
+                    std::array<VkImageMemoryBarrier, maxTextures + 2> barriers;
+                    unsigned barrierCount = 0;
                     const auto transition = [&](const ColorImage &image, bool depthAspect, VkImageLayout from, VkImageLayout to) {
                         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
                         barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -3847,27 +3853,30 @@ void main() {
                         barrier.newLayout = to;
                         barrier.srcAccessMask = from == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
                         barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-                        barriers.push_back(barrier);
+                        barriers[barrierCount++] = barrier;
                     };
-                    if (color)
-                        transition(*color, false, colorLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-                    if (depth)
-                        transition(*depth, true, depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-                    for (const auto &image: sampled)
-                        transition(*image, false, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                    const VkMemoryBarrier vertexCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                                     VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
-                    if (!continuesPass)
+                    if (!continuesPass) {
+                        if (color)
+                            transition(*color, false, colorLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                        if (depth)
+                            transition(*depth, true, depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+                        for (const auto &image: sampled)
+                            transition(*image, false, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        const VkMemoryBarrier vertexCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                                         VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
                         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                                             copiedVertices ? 1 : 0, &vertexCopy, 0, nullptr, unsigned(barriers.size()), barriers.data());
+                                             copiedVertices ? 1 : 0, &vertexCopy, 0, nullptr, barrierCount, barriers.data());
+                    }
 
                     const auto pass = pipelinePass(draw);
-                    const auto [key, textureBindings] = pipelineKey(draw, in.vertex, in.fragment, in.textures);
-                    const auto &pipeline = context.pipelineFor(key, in.vertex, in.fragment, draw, textureBindings, pass);
+                    // A cache hit at queue time needs neither a second key nor another lock.
+                    const auto &pipeline = queued.readyPipeline ? *queued.readyPipeline
+                        : context.pipelineFor(pipelineKey(draw, in.vertex, in.fragment, in.textures), in.vertex, in.fragment, draw, pass);
 
                     mark(6);
                     const auto descriptor = allocateDescriptor(segment, pipeline.setLayout);
-                    std::vector<VkWriteDescriptorSet> writes;
+                    std::array<VkWriteDescriptorSet, maxTextures + 2> writes;
+                    unsigned writeCount = 0;
                     const VkDescriptorBufferInfo constantsInfo{segment.buffer, constantsOffset, sizeof(in.constants)};
                     const VkDescriptorBufferInfo vertexConstantsInfo{segment.buffer, vertexConstantsOffset, sizeof(in.vertexConstants)};
                     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -3875,20 +3884,20 @@ void main() {
                     write.descriptorCount = 1;
                     write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
                     write.pBufferInfo = &constantsInfo;
-                    writes.push_back(write);
+                    writes[writeCount++] = write;
                     if (draw.vertexStage.shader) {
                         write.dstBinding = 17;
                         write.pBufferInfo = &vertexConstantsInfo;
-                        writes.push_back(write);
+                        writes[writeCount++] = write;
                     }
                     write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                     write.pBufferInfo = nullptr;
                     for (std::size_t i = 0; i < in.textures.size(); ++i) {
                         write.dstBinding = in.textures[i].binding;
                         write.pImageInfo = &imageInfos[i];
-                        writes.push_back(write);
+                        writes[writeCount++] = write;
                     }
-                    vkUpdateDescriptorSets(device, unsigned(writes.size()), writes.data(), 0, nullptr);
+                    vkUpdateDescriptorSets(device, writeCount, writes.data(), 0, nullptr);
                     mark(7);
 
                     if (continuesPass)
@@ -3951,12 +3960,12 @@ void main() {
                     // one sampled must return to TRANSFER_SRC.
                     if (!sampled.empty())
                         endPass(command);
-                    barriers.clear();
+                    barrierCount = 0;
                     for (const auto &image: sampled)
                         transition(*image, false, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                    if (!barriers.empty())
+                    if (barrierCount)
                         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
-                                             nullptr, unsigned(barriers.size()), barriers.data());
+                                             nullptr, barrierCount, barriers.data());
 
                     mark(8);
                     const auto report = [&] {
@@ -5448,7 +5457,7 @@ void main() {{
             return result;
         }
         std::uint64_t textureBytes = 0;
-        std::set<unsigned> bindings;
+        std::bitset<34> bindings;
         for (const auto &texture: draw.textures) {
             const auto &binding = texture.binding;
             const auto &expectedTextures = binding.binding > 17 && draw.vertexStage.shader ? draw.vertexStage.shader->textures : draw.shader.textures;
@@ -5457,9 +5466,10 @@ void main() {{
                        expected.sampler == binding.sampler && expected.type == binding.type;
             });
             if (!binding.binding || (binding.binding > 33 || binding.binding == 17 || (binding.binding > 16 && !draw.vertexStage.shader)) ||
-                !bindings.insert(binding.binding).second || found == expectedTextures.end() || !texture.texel || !texture.width || !texture.height ||
+                bindings[binding.binding] || found == expectedTextures.end() || !texture.texel || !texture.width || !texture.height ||
                 texture.width > 4096 || texture.height > 4096)
                 return reject("Unsupported texture binding");
+            bindings[binding.binding] = true;
             const bool cube = binding.type == Latte::TextureType::Cube;
             const bool array = binding.type == Latte::TextureType::TwoDArray || binding.type == Latte::TextureType::ThreeD || cube;
             const auto compressedFormat = blockVkFormat(texture.blockFormat);
@@ -5580,12 +5590,7 @@ void main() {{
             if (!addressSupported(r & 7) || !addressSupported((r >> 3) & 7) || ((r >> 9) & 7) > 1 ||
                 (binding.type == Latte::TextureType::ThreeD && !addressSupported((r >> 6) & 7)))
                 return reject(std::format("Unsupported sampler mode {:08X}", r));
-            textureBytes += compressed ? texture.blocks.size()
-                                       : std::uint64_t(texture.width) * texture.height * texture.layers *
-                                                 (texture.rendered          ? colorElementBytes(texture.renderedFormat)
-                                                  : !texture.unorm8.empty() ? texture.unorm8Channels
-                                                  : !texture.r32.empty() || !texture.r32Bytes.empty() || !texture.r11g11b10Bytes.empty() ? 4
-                                                                                                                                         : 16);
+            textureBytes += nativeTextureBytes(texture);
             if (textureBytes > std::uint64_t{128} * 1024 * 1024)
                 return reject("Texture upload budget exceeded");
         }

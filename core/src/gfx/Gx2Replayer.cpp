@@ -2675,12 +2675,13 @@ namespace Core::Gfx {
         return m_mem ? m_mem->hostPtr(address, bytes) : nullptr;
     }
 
-    Gx2Replayer::AttributeFetch Gx2Replayer::prepareAttributeFetch() const
+    void Gx2Replayer::prepareAttributeFetch(AttributeFetch &plan) const
     {
-        AttributeFetch plan;
-        if (!m_mem || m_fetchLayout.empty())
-            return plan;
-        plan.valid = true;
+        plan.elements.clear();
+        plan.valid = m_mem && !m_fetchLayout.empty();
+        if (!plan.valid)
+            return;
+        plan.elements.reserve(m_fetchLayout.size() / 8);
         for (std::size_t i = 0; i + 7 < m_fetchLayout.size(); i += 8) {
             const auto location = m_fetchLayout[i], buffer = m_fetchLayout[i + 1];
             const auto format = m_fetchLayout[i + 3];
@@ -2789,7 +2790,6 @@ namespace Core::Gfx {
                     e.host = bufferBytes(binding.addr + e.offset, last - binding.addr - e.offset);
             }
         }
-        return plan;
     }
 
     bool Gx2Replayer::fetchAttributes(const AttributeFetch &fetch, std::uint32_t vertex, std::span<std::array<float, 4>> out) const
@@ -3659,7 +3659,9 @@ namespace Core::Gfx {
             return *indexRange;
         };
 
-        const auto attributeFetch = prepareAttributeFetch();
+        // Rebuild pointers for this draw, retaining only the allocation across draws.
+        prepareAttributeFetch(m_drawFetch);
+        const auto &attributeFetch = m_drawFetch;
         // Fetch one vertex: position from floats[0..1], uv heuristics by stride.
         const std::uint32_t nFloats = ab.stride / 4;
         auto fetch = [&](std::uint32_t vi, float &x, float &y, float &u, float &v) -> bool {
@@ -4703,6 +4705,12 @@ namespace Core::Gfx {
         if (collectBackend && (mode == 1 || mode == 4 || mode == 5 || mode == 6 || mode == 0x13 || mode == 0x14) && gpuVertexEnabled &&
             m_rasterBackend->supportsVertexStage() && !m_fetchLayout.empty()) {
             auto candidate = vertexShader();
+            unsigned arrayMask = 0;
+            for (const auto &binding: candidate->textures)
+                if (binding.resource < m_vertexTextures.size() && m_vertexTextures[binding.resource].dimension == 5)
+                    arrayMask |= 1u << binding.resource;
+            if (arrayMask)
+                candidate = m_vertexShaderCache.get(vsProgram(), 0, {}, arrayMask);
             // The current Vulkan vertex payload contains sixteen attributes.
             // Wider fetch inputs must use the complete reference register file.
             const bool inputsSupported = m_vertexInputCount <= 16;
@@ -4719,7 +4727,8 @@ namespace Core::Gfx {
                 for (const auto &buffer: candidate->uniformBuffers)
                     if (buffer.bank < m_vsBlocks.size())
                         windows[buffer.bank] = std::max(64u, unsigned((m_vsBlocks[buffer.bank].size() + 255) / 256 * 64));
-                if (const auto windowed = vertexShader(0, windows); *windowed)
+                const auto windowed = arrayMask ? m_vertexShaderCache.get(vsProgram(), 0, windows, arrayMask) : vertexShader(0, windows);
+                if (*windowed)
                     candidate = windowed;
             }
             const bool buffersSupported = blocksFit(*candidate);
@@ -4732,9 +4741,23 @@ namespace Core::Gfx {
                 if (binding.resource >= m_vertexTextures.size() || binding.sampler >= m_vertexSamplers.size())
                     return false;
                 const auto &surface = m_vertexTextures[binding.resource];
-                return surface.imagePtr && surface.dimension == 1 && !surface.aa && !surface.firstMip && !surface.firstSlice &&
-                       surface.sliceCount == 1;
+                if (surface.aa || surface.firstMip || surface.firstSlice)
+                    return false;
+                if (binding.type == Latte::TextureType::TwoDArray)
+                    return surface.imagePtr && surface.dimension == 5 && surface.sliceCount != 0;
+                // Unbound 2D slots use the same zero texel as fragment textures.
+                return surface.dimension == 1 && surface.sliceCount == 1 &&
+                       (surface.imagePtr || (!surface.width && !surface.height));
             });
+            if (nativeAudit && !resourcesSupported)
+                for (const auto &binding: candidate->textures) {
+                    if (binding.resource >= m_vertexTextures.size())
+                        continue;
+                    const auto &surface = m_vertexTextures[binding.resource];
+                    Utils::Log::error("[NATIVEVS_TEXTURE] frame={} draw={} resource={} image={:08X} dim={} size={}x{} aa={} slice={}/{} mip={}/{}",
+                                      m_presentCount, m_stats.draws, binding.resource, surface.imagePtr, surface.dimension, surface.width,
+                                      surface.height, surface.aa, surface.firstSlice, surface.sliceCount, surface.firstMip, surface.mipCount);
+                }
             // Interpreting vertex programs on the replay thread dominated MK8's
             // character select and race frames, so triangles run them on the GPU
             // too. Software fallback re-executes the reference program per corner.
@@ -5561,7 +5584,7 @@ namespace Core::Gfx {
                 // The bound surfaces live on the replayer through execute().
                 // Asynchronous backends retain snapshots, not the sampling callback.
                 const auto &surface = boundSurfaces[binding.resource];
-                if (!vertexBinding && surface.dimension == 5 && (!binding.explicitLod || surface.mipCount <= 1)) {
+                if (surface.dimension == 5 && (!binding.explicitLod || surface.mipCount <= 1)) {
                     // Arrays whose layers were rendered as separate surfaces (MK8's cascaded shadow
                     // maps, HDR and volume slices): pass each layer's current version, so resident
                     // layers are copied on the GPU instead of read back or sampled in software.

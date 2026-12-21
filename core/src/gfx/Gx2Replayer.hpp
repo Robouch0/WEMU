@@ -240,7 +240,14 @@ namespace Core::Gfx {
                     std::vector<Element> elements;
                     bool valid{};
             };
-            AttributeFetch prepareAttributeFetch() const;
+            AttributeFetch m_drawFetch;
+            void prepareAttributeFetch(AttributeFetch &plan) const;
+            AttributeFetch prepareAttributeFetch() const
+            {
+                AttributeFetch plan;
+                prepareAttributeFetch(plan);
+                return plan;
+            }
             // version: the submitted snapshot's identity (Gx2BufferSnapshot::hash) when the range
             // is read from one, else 0. Equal versions mean equal bytes.
             const std::uint8_t *bufferBytes(std::uint32_t address, std::size_t bytes = 1, std::uint64_t *version = nullptr) const;
