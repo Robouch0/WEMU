@@ -1072,8 +1072,10 @@ namespace Core::Gfx {
                 layers.push_back(backing->snapshot);
                 continue;
             }
-            if (const auto *pending = renderedVersion(*view)) {
-                layers.push_back(*pending);
+            // Keep deferred color clears as layer versions. A direct backend can
+            // clear just that slice instead of expanding and re-uploading its pixels.
+            if (const auto pending = m_pendingReadbacks.find(key); pending != m_pendingReadbacks.end()) {
+                layers.push_back(pending->second);
                 rendered = true;
             } else {
                 // CPU-backed layers also have immutable versions. Rebuilding their readback on

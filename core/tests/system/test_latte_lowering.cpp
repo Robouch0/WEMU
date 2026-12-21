@@ -1101,6 +1101,22 @@ TEST(VulkanRasterBackendTest, ImplicitSamplesSelectMipFromFootprintAndSamplerBia
                 for (unsigned c = 0; c < 4; ++c)
                     EXPECT_EQ(result->rgba[pixel * 4 + c], colors[unsigned(2 + bias)][c] * 255.f);
         }
+        // Large positive and negative shifts must reach the two ends of the mip chain.
+        for (int bias: {-32, 31}) {
+            texture.sampler.regs[0] = 2u | (2u << 3) | (1u << 17);
+            texture.sampler.regs[1] = (256u << 10) | ((unsigned(bias * 64) & 4095u) << 20);
+            const auto extreme = backend.render(draw);
+            ASSERT_TRUE(extreme) << backend.lastError();
+            for (unsigned c = 0; c < 4; ++c)
+                EXPECT_EQ(extreme->rgba[c], colors[bias < 0 ? 0 : 4][c] * 255.f);
+        }
+        // A locked mip and equal filters make even a bias beyond host limits irrelevant.
+        texture.sampler.regs[0] = 2u | (2u << 3) | (1u << 17);
+        texture.sampler.regs[1] = 128u | (128u << 10) | (2048u << 20);
+        const auto locked = backend.render(draw);
+        ASSERT_TRUE(locked) << backend.lastError();
+        for (unsigned c = 0; c < 4; ++c)
+            EXPECT_EQ(locked->rgba[c], colors[2][c] * 255.f);
         // Constant coordinates magnify even with a linear minification filter.
         // A checkerboard distinguishes the two filters at a texel boundary.
         for (unsigned y = 0; y < 16; ++y)
@@ -1238,6 +1254,24 @@ TEST(VulkanRasterBackendTest, ArrayLayersMixResidentAndCpuVersions)
     EXPECT_EQ((std::array{changed->rgba[0], changed->rgba[1], changed->rgba[2], changed->rgba[3]}), (std::array<std::uint8_t, 4>{0, 0, 255, 255}));
     EXPECT_EQ(backend.residentTextureCopies(), 2u);
     EXPECT_EQ(backend.assembledTextureHits(), 3u);
+
+    // Changing only the second slice to a deferred clear must neither read it
+    // back nor clear the resident first slice.
+    auto clear = std::make_shared<const ClearedImage>(std::array{1.f, 1.f, 0.f, 1.f});
+    texture.renderedLayers[1] = std::make_shared<RasterReadback>(green.size(), []() -> std::vector<std::uint8_t> {
+        throw std::runtime_error("Deferred layer was materialized");
+    }, clear);
+    auto yellow = backend.renderDeferred(draw);
+    ASSERT_TRUE(yellow) << backend.lastError();
+    yellow->resolve();
+    EXPECT_EQ((std::array{yellow->rgba[0], yellow->rgba[1], yellow->rgba[2], yellow->rgba[3]}), (std::array<std::uint8_t, 4>{255, 255, 0, 255}));
+    for (auto &vertex: vertices)
+        vertex.inputs[0][2] = 0.f;
+    auto firstLayer = backend.renderDeferred(draw);
+    ASSERT_TRUE(firstLayer) << backend.lastError();
+    firstLayer->resolve();
+    EXPECT_EQ((std::array{firstLayer->rgba[0], firstLayer->rgba[1], firstLayer->rgba[2], firstLayer->rgba[3]}),
+              (std::array<std::uint8_t, 4>{255, 0, 0, 255}));
 }
 
 TEST(VulkanRasterBackendTest, RenderedArraysAreAssembledOncePerSourceVersion)

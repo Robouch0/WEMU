@@ -1116,7 +1116,11 @@ namespace Core::Gfx::Latte {
                                                 select(reg, (t2 >> 20) & 7), select(reg, (t2 >> 23) & 7), select(reg, (t2 >> 26) & 7),
                                                 binding->binding - 1, binding->binding, coords, binding->binding - 1);
                         } else if (derivativeLod) {
-                            body += std::format("{{ vec4 sampled=texture(tex{},vec2({}));\n", binding->binding, coords);
+                            // The host can specialize extreme sampler biases without changing
+                            // the coordinates, addressing mode or filtering of ordinary draws.
+                            body += std::format("{{ vec2 uv=vec2({1});\n#ifdef WEMU_GRAD_SCALE_{0}\n"
+                                                "vec4 sampled=textureGrad(tex{0},uv,dFdx(uv)*WEMU_GRAD_SCALE_{0},dFdy(uv)*WEMU_GRAD_SCALE_{0});\n"
+                                                "#else\nvec4 sampled=texture(tex{0},uv);\n#endif\n", binding->binding, coords);
                         } else {
                             body += std::format("{{ vec4 sampled=textureLod(tex{},vec{}({}),{});\n", binding->binding, volume ? 3 : 2, coords, lod);
                         }

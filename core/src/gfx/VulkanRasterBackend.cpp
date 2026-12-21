@@ -1546,7 +1546,7 @@ void main() {
                         // Levels x layers for direct draws: resident images, or null with the layer's CPU
                         // bytes (rows of layerPitch bytes) in layerBytes.
                         std::vector<std::shared_ptr<ColorImage>> renderedLayers;
-                        std::vector<std::shared_ptr<const void>> layerOwners; // immutable CPU readback versions, parallel to renderedLayers
+                        std::vector<std::shared_ptr<RasterReadback>> layerOwners; // immutable CPU readback versions, parallel to renderedLayers
                         std::vector<std::span<const std::uint8_t>> layerBytes;
                         std::size_t layerPitch{};
                         unsigned renderedLevels{1};
@@ -4424,6 +4424,14 @@ void main() {
                         const unsigned level = entry / layers, layer = entry % layers;
                         const unsigned width = std::max(1u, texture.width >> level), height = std::max(1u, texture.height >> level);
                         if (!texture.renderedLayers.empty() && !texture.renderedLayers[entry]) {
+                            if (texture.layerBytes[entry].empty()) {
+                                const auto &clear = static_cast<const ClearedImage &>(*texture.layerOwners[entry]->image());
+                                VkClearColorValue value{};
+                                std::copy(clear.color.begin(), clear.color.end(), value.float32);
+                                const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, level, 1, layer, 1};
+                                vkCmdClearColorImage(command, scratch.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+                                continue;
+                            }
                             const auto [buffer, offset] = upload(texture.layerBytes[entry]);
                             VkBufferImageCopy copy{};
                             copy.bufferOffset = offset;
@@ -5715,8 +5723,25 @@ void main() {
         const auto fragmentVariant = unsigned(biasedDepth) | (quantizedDepth ? draw.depth.format == DepthFormat::UNorm16 ? 2u : 4u : 0u) |
                                      (alphaTested ? (draw.alphaTest.function + 1) << 3 : 0u);
         const auto alphaKey = alphaTested ? std::bit_cast<std::uint32_t>(draw.alphaTest.reference) : 0u;
+        // A sampler bias adds to log2(footprint). Scaling the gradients by
+        // 2^bias implements the same shift when the host sampler cannot express it.
+        // Leave explicit LOD accesses and the normal shader cache path untouched.
+        auto fragmentKey = mixKey(mixKey(mixKey(0x4653, draw.shader.sourceHash), fragmentVariant), alphaKey);
+        std::array<int, 16> gradientBias{};
+        bool scaleGradients = false;
+        for (const auto &texture: draw.textures) {
+            const auto &binding = texture.binding;
+            if (binding.binding > 16 || !binding.derivativeLod || binding.explicitLod)
+                continue;
+            const int bias = int(texture.sampler.regs[1]) >> 20;
+            if (!bias || (m_impl->context && std::abs(float(bias) / 64.f) <= m_impl->context->maxSamplerLodBias))
+                continue;
+            gradientBias[binding.binding - 1] = bias;
+            fragmentKey = mixKey(fragmentKey, (std::uint64_t(binding.binding) << 32) | std::uint32_t(bias));
+            scaleGradients = true;
+        }
         const auto fragment =
-                cachedModule(draw.shader.sourceHash ? mixKey(mixKey(mixKey(0x4653, draw.shader.sourceHash), fragmentVariant), alphaKey) : 0, [&] {
+                cachedModule(draw.shader.sourceHash ? fragmentKey : 0, [&] {
                     std::string_view fragmentView = draw.shader.source;
                     std::string fragmentSource;
                     if (alphaTested) {
@@ -5773,6 +5798,15 @@ void main() {
                                                                                          maximum));
                         fragmentSource.insert(fragmentSource.rfind('}'),
                                               std::format("gl_FragDepth=wemuQuantizedDepth({});\n", writesDepth ? "gl_FragDepth" : "gl_FragCoord.z"));
+                        fragmentView = fragmentSource;
+                    }
+                    if (scaleGradients) {
+                        if (fragmentSource.empty())
+                            fragmentSource = draw.shader.source;
+                        for (unsigned i = 0; i < gradientBias.size(); ++i)
+                            if (gradientBias[i])
+                                fragmentSource.insert(fragmentSource.find('\n') + 1,
+                                                      std::format("#define WEMU_GRAD_SCALE_{} exp2({:.6f})\n", i + 1, gradientBias[i] / 64.f));
                         fragmentView = fragmentSource;
                     }
                     return m_impl->compiler.compile(ShaderStage::Fragment, fragmentView);
@@ -5932,7 +5966,13 @@ void main() {
                             return reject("Rendered mip levels are no longer resident");
                         else {
                             residentLayers.emplace_back();
-                            layerBytes.push_back(texture.renderedLayers[entry]->resolve());
+                            // The queued layer owner keeps the clear alive. A validated CPU
+                            // layer has nonzero dimensions, so an empty span denotes a clear.
+                            const auto &version = texture.renderedLayers[entry];
+                            if (!texture.renderedDepth && dynamic_cast<const ClearedImage *>(version->image().get()))
+                                layerBytes.emplace_back();
+                            else
+                                layerBytes.push_back(version->resolve());
                         }
                     }
                 std::span<const std::uint8_t> packed;
@@ -6027,17 +6067,22 @@ void main() {
             if (texture.binding.explicitLod || texture.binding.derivativeLod) {
                 uploaded.filter = ((r >> 9) & 7) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
                 uploaded.minFilter = ((r >> 12) & 7) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-                if (texture.binding.derivativeLod) {
-                    const int bias = int(texture.sampler.regs[1]) >> 20;
-                    uploaded.lodBias = float(bias) / 64.f;
-                    if (std::abs(uploaded.lodBias) > m_impl->context->maxSamplerLodBias)
-                        return reject("Sampler LOD bias exceeds the host device limit");
-                }
                 uploaded.mipFilter = ((r >> 17) & 3) == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
                 if ((r >> 17) & 3) {
                     const auto extraLevels = std::max<std::size_t>(texture.mips.size(), texture.renderedLevels - 1);
                     uploaded.minLod = std::min(float(extraLevels), float(texture.sampler.regs[1] & 1023) / 64.f);
                     uploaded.maxLod = std::clamp(float((texture.sampler.regs[1] >> 10) & 1023) / 64.f, uploaded.minLod, float(extraLevels));
+                }
+                // A fixed level and identical min/mag filters make the bias unobservable.
+                // Some guest samplers set an extreme bias to force base-level sampling.
+                if (texture.binding.derivativeLod && (texture.binding.binding > 16 || !gradientBias[texture.binding.binding - 1]) &&
+                    (uploaded.minLod != uploaded.maxLod || uploaded.filter != uploaded.minFilter)) {
+                    const int bias = int(texture.sampler.regs[1]) >> 20;
+                    uploaded.lodBias = float(bias) / 64.f;
+                    if (std::abs(uploaded.lodBias) > m_impl->context->maxSamplerLodBias)
+                        return reject(std::format("Sampler LOD bias {} exceeds host limit {} (levels {}-{}, filters {}/{})",
+                                                  uploaded.lodBias, m_impl->context->maxSamplerLodBias, uploaded.minLod, uploaded.maxLod,
+                                                  unsigned(uploaded.filter), unsigned(uploaded.minFilter)));
                 }
             }
             uploaded.rendered = resident;
