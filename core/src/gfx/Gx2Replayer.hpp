@@ -1,13 +1,16 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "gfx/Gx2CommandStream.hpp"
@@ -64,6 +67,21 @@ namespace Core::Gfx {
             void replay(const Gx2CommandStream &stream, Core::Memory *mem = nullptr);
 
             [[nodiscard]] const std::vector<std::uint8_t> &framebuffer() const noexcept { return m_fb; }
+            // A TV image whose pixels are still on their way from the GPU.
+            class DeferredScan {
+                public:
+                    bool ready(std::chrono::nanoseconds timeout) const { return m_pixels->ready(timeout); }
+                    void finish(std::vector<std::uint8_t> &tv) const { m_convert(m_pixels->pixels(), tv); }
+
+                private:
+                    friend class Gx2Replayer;
+                    std::shared_ptr<StagedReadback> m_pixels;
+                    std::function<void(std::span<const std::uint8_t>, std::vector<std::uint8_t> &)> m_convert;
+            };
+            // Lets a replay end before the GPU has finished its TV image: takeDeferredScan() then returns
+            // the image that framebuffer() lacks, for finish() to write.
+            void setDeferredScan(bool on) noexcept { m_deferScan = on; }
+            [[nodiscard]] std::optional<DeferredScan> takeDeferredScan() noexcept { return std::exchange(m_deferredScan, {}); }
             // Swaps the finished TV and GamePad images with the caller's buffers. The next replay
             // rewrites both images completely, whatever buffers it is given.
             void exchangeFramebuffers(std::vector<std::uint8_t> &tv, std::vector<std::uint8_t> &drc) noexcept
@@ -167,7 +185,10 @@ namespace Core::Gfx {
                     std::uint32_t alphaCombine{0}; // ADD
             };
 
-            void buildClearFrame(unsigned coveredWidth = 0, unsigned coveredHeight = 0);
+            using ClearColor = std::array<float, 4>;
+            static void buildClearFrame(std::vector<std::uint8_t> &frame, const ClearColor &clear, unsigned coveredWidth = 0, unsigned coveredHeight = 0);
+            // Writes the TV image of `s`, stored at `base`, into `frame`; returns its nonzero telemetry.
+            static std::uint32_t scanOut(const Surface &s, const std::uint8_t *base, const ClearColor &clear, std::vector<std::uint8_t> &frame);
             Surface parseSurface(std::uint32_t addr);
             Surface parseSurface(const Gx2Command &cmd); // prefers the call-time struct snapshot
             void dumpSurface(const Surface &s, const char *kind, bool force = false);
@@ -214,8 +235,12 @@ namespace Core::Gfx {
                     std::shared_ptr<RasterReadback> readback;
                     std::size_t bytes{};
             };
-            std::unordered_map<SurfaceKey, CpuLayerVersion, SurfaceKeyHash> m_cpuLayerVersions;
-            std::uint64_t m_cpuLayerVersionBytes{};
+            mutable std::unordered_map<SurfaceKey, CpuLayerVersion, SurfaceKeyHash> m_cpuLayerVersions;
+            mutable std::uint64_t m_cpuLayerVersionBytes{};
+            std::shared_ptr<RasterReadback> cpuLayerVersion(const SurfaceKey &key, std::uint64_t generation, std::shared_ptr<const void> owner,
+                                                            const std::function<std::vector<std::uint8_t>()> &build) const;
+            // The immutable current bytes of a target whose version is on the CPU, or null.
+            std::shared_ptr<RasterReadback> cpuBackingVersion(const Surface &view) const;
             // Level-major pending GPU versions of every (level, slice) of a 2D, array or cube view,
             // or empty unless all of them are still on the GPU.
             std::vector<std::shared_ptr<RasterReadback>> renderedSubresources(const Surface &surface, unsigned levels) const;
@@ -261,6 +286,7 @@ namespace Core::Gfx {
                     std::array<std::uint32_t, 32> semantics{};
                     std::array<Attrib, 8> attribs{};
                     unsigned attributeStride{}, mode{};
+                    bool vertexIndices{}; // the last attribute holds the guest vertex index
                     std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> sources; // guest ranges read
                     std::vector<std::uint64_t> sourceVersions; // their snapshot versions when compared (0: none)
                     std::uint64_t indexVersion{}; // snapshot version of the index words behind sourceIndices
@@ -495,7 +521,9 @@ namespace Core::Gfx {
             std::shared_ptr<DecodedTexture> decodedTexture(const Surface &surface, bool blocksOnly = false, bool floatTexels = false);
             std::vector<float> volumeTexels(const Surface &surface) const;
 
-            float m_clear[4]{0.0f, 0.0f, 0.0f, 1.0f}; // RGBA, 0..1
+            ClearColor m_clear{0.0f, 0.0f, 0.0f, 1.0f}; // RGBA, 0..1
+            bool m_deferScan{false};
+            std::optional<DeferredScan> m_deferredScan;
             std::vector<std::uint8_t> m_fb; // RGBX, kWidth*kHeight*4
             std::uint32_t m_presentCount{0};
             std::uint32_t m_richestTris{0}; // most triangles seen in one frame (WEMU_FB_DUMP_RICH)
@@ -553,10 +581,15 @@ namespace Core::Gfx {
                             streamShaders;
                     std::map<std::pair<unsigned, Latte::UniformBufferWindows>, std::shared_ptr<const Latte::VertexShader>> windowedVertexShaders;
                     std::map<std::pair<unsigned, Latte::UniformBufferWindows>, std::shared_ptr<const Latte::VertexShader>> arrayVertexShaders;
+                    // Per translation and index attribute slot.
+                    std::map<std::pair<std::shared_ptr<const Latte::VertexShader>, unsigned>, std::shared_ptr<const Latte::VertexShader>>
+                            indexedVertexShaders;
                     std::optional<bool> colorOnlyEffects, rejectsEveryPixel;
                     // Resource types (two bits each), onlyColorZero, colorExport.
                     std::map<std::tuple<std::uint64_t, bool, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>> fragmentShaders;
                     std::map<std::tuple<std::uint64_t, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>> scalarShaders;
+                    // Resource types, color slots, position register, scalar reference: all targets in one pass.
+                    std::map<std::tuple<std::uint64_t, std::vector<unsigned>, unsigned, bool>, std::shared_ptr<const Latte::FragmentShader>> splitShaders;
             };
             [[nodiscard]] static const std::vector<std::uint32_t> &programWords(const std::shared_ptr<ShaderProgram> &program);
             [[nodiscard]] const std::vector<std::uint32_t> &vsProgram() const { return programWords(m_vsShader); }
@@ -566,6 +599,11 @@ namespace Core::Gfx {
                                                                                       bool onlyColorZero, unsigned colorExport);
             [[nodiscard]] std::shared_ptr<const Latte::VertexShader> vertexShader(unsigned bufferWindow = 0,
                                                                                   const Latte::UniformBufferWindows &bufferWindows = {});
+            [[nodiscard]] std::shared_ptr<const Latte::FragmentShader> splitShader(std::span<const Latte::TextureType> resourceTypes,
+                                                                                   bool scalarReference);
+            // Color slots of the split draw being replayed, in pass order, and the current pass.
+            std::vector<unsigned> m_splitSlots;
+            unsigned m_splitIndex{};
             [[nodiscard]] bool colorOnlyEffects();
             [[nodiscard]] bool rejectsEveryPixel();
             // Current vertex shader + cache keyed by the guest GX2VertexShader struct address.

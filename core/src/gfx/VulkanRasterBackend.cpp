@@ -327,6 +327,7 @@ namespace Core::Gfx {
                 }
         };
 
+        struct ColorImage;
         struct Context {
                 struct BatchFence {
                         VkDevice device{};
@@ -410,6 +411,26 @@ namespace Core::Gfx {
                     ++submissionWaits;
                     batch->completed = true;
                 }
+                // wait() for at most `timeout`; tells whether the batch completed.
+                bool waitFor(const std::shared_ptr<BatchFence> &batch, std::chrono::nanoseconds timeout)
+                {
+                    if (!batch)
+                        return true;
+                    std::unique_lock lock(submission);
+                    if (batch->completed)
+                        return true;
+                    Profile::Scope waiting(Profile::Stage::GpuWait);
+                    if (!batch->submitted)
+                        flush();
+                    lock.unlock();
+                    const auto result = vkWaitForFences(device, 1, &batch->fence, VK_TRUE, std::uint64_t(timeout.count()));
+                    if (result == VK_TIMEOUT)
+                        return false;
+                    check(result, "wait draw batch");
+                    lock.lock();
+                    batch->completed = true;
+                    return true;
+                }
                 struct PipelineKey {
                         // SpirvModule ids: equal sources share one cached module, so comparing ids
                         // replaces copying and comparing whole SPIR-V word vectors on every draw.
@@ -421,7 +442,18 @@ namespace Core::Gfx {
                         unsigned topology{}, colorFormat{}, cull{};
                         bool depthBias{};
                         unsigned attributeStride{}; // compact program inputs (0: full RasterDraw::Vertex)
+                        // Fused passes of a split draw: format, channel mask, then blendKey().
+                        std::vector<std::array<unsigned, 13>> fused;
                         auto operator<=>(const PipelineKey &) const = default;
+                };
+                // A color attachment of a fused split pass. Pass i is output location i; the draw's
+                // own target comes last.
+                struct FusedTarget {
+                        std::shared_ptr<ColorImage> color;
+                        std::shared_ptr<ColorImage> source; // version to copy into `color` first; null when rendered in place
+                        ColorFormat format{};
+                        unsigned channelMask{};
+                        RasterDraw::Blend blend;
                 };
                 struct PipelineBundle {
                         VkDescriptorSetLayout setLayout{};
@@ -438,7 +470,8 @@ namespace Core::Gfx {
                 std::string deviceName;
                 bool discrete{}; // separate VRAM: host-visible memory sits across PCIe
                 std::uint64_t readbackTransfers{}, residentTextureCopies{}, directTextureBindings{}, directTextureBytes{}, residentVertexHits{},
-                        assembledTextureHits{};
+                        assembledTextureHits{}, fusedColorPasses{};
+                bool independentBlend{}; // attachments of one pass may blend and mask differently
                 std::uint64_t targetUploadTransfers{}, targetCopyTransfers{}, fullOverwriteDraws{}, targetClears{}, depthClears{};
                 std::uint64_t pipelineCreations{};
                 VkDescriptorSetLayout depthQuantizeSetLayout{};
@@ -516,7 +549,8 @@ namespace Core::Gfx {
                 // pass with the draw's color/depth formats can create one. Modules are only needed
                 // while compiling. Owners never destroy cached handles; clearPipelines() does.
                 const PipelineBundle &pipelineFor(const PipelineKey &key, const SpirvModule &vertex, const SpirvModule &fragment,
-                                                  const RasterDraw &draw, const std::vector<unsigned> &textureBindings, VkRenderPass pass)
+                                                  const RasterDraw &draw, const std::vector<unsigned> &textureBindings, VkRenderPass pass,
+                                                  std::span<const FusedTarget> fused = {})
                 {
                     if (const auto it = pipelines.find(key); it != pipelines.end())
                         return it->second;
@@ -598,26 +632,33 @@ namespace Core::Gfx {
                     raster.depthClampEnable = draw.depth.clamp;
                     VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
                     samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-                    VkPipelineColorBlendAttachmentState blend{};
-                    blend.colorWriteMask = draw.channelMask;
-                    if (draw.blend.enabled) {
-                        blend.blendEnable = VK_TRUE;
-                        const auto colorSource = blendFactor(draw.blend.colorSource);
-                        const auto colorDestination = blendFactor(draw.blend.colorDestination);
-                        const auto alphaSource = blendFactor(draw.blend.alphaSource);
-                        const auto alphaDestination = blendFactor(draw.blend.alphaDestination);
-                        if (!colorSource || !colorDestination || !alphaSource || !alphaDestination)
-                            throw std::runtime_error("Unsupported blend factors");
-                        blend.srcColorBlendFactor = *colorSource;
-                        blend.dstColorBlendFactor = *colorDestination;
-                        blend.colorBlendOp = blendOperation(draw.blend.colorOperation);
-                        blend.srcAlphaBlendFactor = *alphaSource;
-                        blend.dstAlphaBlendFactor = *alphaDestination;
-                        blend.alphaBlendOp = blendOperation(draw.blend.alphaOperation);
-                    }
+                    const auto attachmentBlend = [](unsigned channelMask, const RasterDraw::Blend &state) {
+                        VkPipelineColorBlendAttachmentState blend{};
+                        blend.colorWriteMask = channelMask;
+                        if (state.enabled) {
+                            blend.blendEnable = VK_TRUE;
+                            const auto colorSource = blendFactor(state.colorSource);
+                            const auto colorDestination = blendFactor(state.colorDestination);
+                            const auto alphaSource = blendFactor(state.alphaSource);
+                            const auto alphaDestination = blendFactor(state.alphaDestination);
+                            if (!colorSource || !colorDestination || !alphaSource || !alphaDestination)
+                                throw std::runtime_error("Unsupported blend factors");
+                            blend.srcColorBlendFactor = *colorSource;
+                            blend.dstColorBlendFactor = *colorDestination;
+                            blend.colorBlendOp = blendOperation(state.colorOperation);
+                            blend.srcAlphaBlendFactor = *alphaSource;
+                            blend.dstAlphaBlendFactor = *alphaDestination;
+                            blend.alphaBlendOp = blendOperation(state.alphaOperation);
+                        }
+                        return blend;
+                    };
+                    std::vector<VkPipelineColorBlendAttachmentState> blends;
+                    for (const auto &target: fused)
+                        blends.push_back(attachmentBlend(target.channelMask, target.blend));
+                    blends.push_back(attachmentBlend(draw.channelMask, draw.blend));
                     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-                    blending.attachmentCount = depthOnly(draw) ? 0 : 1;
-                    blending.pAttachments = &blend;
+                    blending.attachmentCount = depthOnly(draw) ? 0 : unsigned(blends.size());
+                    blending.pAttachments = blends.data();
                     for (unsigned i = 0; i < 4; ++i)
                         blending.blendConstants[i] = float(draw.blend.constant[i]) / 255.0f;
                     VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
@@ -768,6 +809,8 @@ namespace Core::Gfx {
                     enabled.depthBiasClamp = features.depthBiasClamp;
                     enabled.textureCompressionBC = features.textureCompressionBC;
                     enabled.depthClamp = features.depthClamp;
+                    independentBlend = features.independentBlend;
+                    enabled.independentBlend = features.independentBlend;
                     di.pEnabledFeatures = &enabled;
                     std::vector<const char *> deviceExtensions;
                     Portability::enableSubset(physical, deviceExtensions);
@@ -1240,11 +1283,22 @@ void main() {
                         float minLod{}, maxLod{}, lodBias{};
                         std::shared_ptr<ColorImage> rendered;
                         // Levels x layers for direct draws: resident images, or null with the layer's CPU
-                        // bytes (rows of layerPitch bytes) in layerBytes.
+                        // bytes (rows of layerPitches bytes) in layerBytes.
                         std::vector<std::shared_ptr<ColorImage>> renderedLayers;
+                        // Versions sampled, fixed when the draw is queued: later draws advance the
+                        // images' own counters before this one is recorded.
+                        std::uint64_t renderedVersion{};
+                        std::vector<std::uint64_t> layerVersions;
+                        void captureVersions()
+                        {
+                            renderedVersion = rendered ? rendered->version : 0;
+                            layerVersions.clear();
+                            for (const auto &layer: renderedLayers)
+                                layerVersions.push_back(layer ? layer->version : 0);
+                        }
                         std::vector<std::shared_ptr<const void>> layerOwners; // immutable CPU readback versions, parallel to renderedLayers
                         std::vector<std::span<const std::uint8_t>> layerBytes;
-                        std::size_t layerPitch{};
+                        std::vector<std::size_t> layerPitches;
                         unsigned renderedLevels{1};
                         unsigned levelCount() const { return std::max(unsigned(mips.size() + 1), renderedLevels); }
                         std::shared_ptr<const void> snapshotOwner;
@@ -2851,6 +2905,10 @@ void main() {
                 // Attachments chosen when the draw was queued, with whether each held content then.
                 std::shared_ptr<ColorImage> color, depth;
                 bool colorInPlace{}, depthInPlace{}, colorInitialized{}, depthInitialized{};
+                // Module of draw.split.shader, when this pass may be fused with the others.
+                std::shared_ptr<const SpirvModule> fusedFragment;
+                std::vector<Context::FusedTarget> fused; // earlier passes this draw renders too
+                bool held{}; // waits for its draw's last pass, with no depth image of its own yet
                 std::vector<std::shared_ptr<const void>> owners;
                 std::vector<std::vector<std::byte>> copies;
                 void reset()
@@ -2865,6 +2923,9 @@ void main() {
                     targetClear.reset();
                     color.reset();
                     depth.reset();
+                    fusedFragment.reset();
+                    fused.clear();
+                    held = false;
                     owners.clear();
                     copies.clear();
                 }
@@ -2995,18 +3056,226 @@ void main() {
 
                 RasterResult queue(std::shared_ptr<QueuedDraw> queued)
                 {
+                    for (auto &texture: queued->textures)
+                        texture.captureVersions();
+                    const auto &split = queued->draw->split;
+                    // Another draw, or a pass out of sequence: the held passes render on their own.
+                    if (!held.empty() && (!queued->fusedFragment || split.index != held.size() || queued->fusedFragment != held.back()->fusedFragment ||
+                                          split.count != held.back()->draw->split.count))
+                        flushHeld();
+                    queued->held = holdable(*queued);
                     auto result = prepare(*queued);
+                    if (queued->held) {
+                        held.push_back(std::move(queued));
+                        return result;
+                    }
+                    if (!held.empty()) {
+                        if (split.index + 1 == split.count && fusable(*queued)) {
+                            for (auto &pass: held) {
+                                queued->fused.push_back({pass->color, pass->colorInPlace ? nullptr : pass->targetSource, pass->draw->colorFormat, pass->draw->channelMask, pass->draw->blend});
+                                pass->reset();
+                                spare.push_back(std::move(pass));
+                                ++context.fusedColorPasses;
+                            }
+                            held.clear();
+                        } else
+                            flushHeld();
+                    }
+                    enqueue(std::move(queued));
+                    return result;
+                }
+                void enqueue(std::shared_ptr<QueuedDraw> queued)
+                {
                     if (!recorder) {
                         record(*queued);
                         queued->reset();
                         spare.push_back(std::move(queued));
-                        return result;
+                        return;
                     }
                     batch.push_back(queued.get());
                     inFlight.push_back(std::move(queued));
                     if (batch.size() >= kBatchDraws)
                         handOver();
+                }
+
+                // Passes of a split draw waiting for its last one. They only write their own color and
+                // share the depth version the last pass replaces, so rendering all of them as
+                // attachments of that pass gives the same images without copying depth for each pass
+                // (BotW's G-buffer copied a 1280x720 depth surface 1550 times per frame).
+                std::vector<std::shared_ptr<QueuedDraw>> held;
+                bool holdable(const QueuedDraw &queued) const
+                {
+                    const auto &draw = *queued.draw;
+                    return queued.fusedFragment && draw.split.index + 1 < draw.split.count && draw.split.index == held.size() &&
+                           queued.targetSource && queued.targetSource->direct && queued.targetSource->initialized && !depthOnly(draw) &&
+                           (!draw.depth.test || (queued.depthSource && queued.depthSource->direct && queued.depthSource->initialized &&
+                                                 draw.depth.rendered && !draw.depth.stencil.test && !draw.depth.stencil.clear));
+                }
+                bool fusable(const QueuedDraw &queued) const
+                {
+                    const auto &draw = *queued.draw;
+                    unsigned bytes = colorElementBytes(draw.colorFormat);
+                    for (const auto &pass: held) {
+                        const auto &other = *pass->draw;
+                        if (other.width != draw.width || other.height != draw.height || other.depth.test != draw.depth.test ||
+                            pass->depthSource != queued.depthSource || pass->color == queued.color ||
+                            (!context.independentBlend &&
+                             (other.channelMask != draw.channelMask || blendKey(other.blend) != blendKey(draw.blend))))
+                            return false;
+                        bytes += colorElementBytes(other.colorFormat);
+                    }
+                    // Tile memory bounds the attachments of one pass on Apple GPUs.
+                    return queued.colorInPlace && (!draw.depth.test || queued.depthInPlace) && !draw.depth.stencil.clear && bytes <= 64 &&
+                           held.size() < context.deviceProperties.limits.maxColorAttachments &&
+                           held.size() < context.deviceProperties.limits.maxFragmentOutputAttachments;
+                }
+                // Queues the held passes as separate draws, each with its own copy of the depth.
+                void flushHeld()
+                {
+                    for (auto &pass: std::exchange(held, {})) {
+                        if (pass->draw->depth.test && !pass->depthInPlace) {
+                            pass->depth = createDepth(*pass->draw);
+                            pass->depthInitialized = false;
+                            pass->depth->initialized = true;
+                        }
+                        pass->held = false;
+                        enqueue(std::move(pass));
+                    }
+                }
+                // One copy started by stage(); slots are reused once their reader let go of them.
+                struct StageSlot {
+                        std::shared_ptr<Context> context;
+                        VkCommandPool pool{};
+                        VkCommandBuffer command{};
+                        VkBuffer buffer{};
+                        VkDeviceMemory memory{};
+                        VkDeviceSize capacity{};
+                        const std::uint8_t *mapped{};
+                        std::shared_ptr<ColorImage> image; // kept until the copy completed
+                        std::shared_ptr<Context::BatchFence> fence;
+                        std::atomic<bool> reading{};
+                        // Set once the record thread submitted the copy, after which `fence` is valid.
+                        std::shared_future<void> submitted;
+                        bool ready(std::chrono::nanoseconds timeout)
+                        {
+                            if (submitted.wait_for(timeout) != std::future_status::ready)
+                                return false;
+                            submitted.get();
+                            return context->waitFor(fence, timeout);
+                        }
+                        ~StageSlot()
+                        {
+                            try {
+                                context->wait(fence);
+                            } catch (...) {
+                                // A lost device has nothing left to run.
+                            }
+                            if (pool)
+                                vkDestroyCommandPool(context->device, pool, nullptr);
+                            if (buffer)
+                                vkDestroyBuffer(context->device, buffer, nullptr);
+                            if (memory)
+                                vkFreeMemory(context->device, memory, nullptr);
+                        }
+                };
+                class Staged final : public StagedReadback {
+                    public:
+                        Staged(std::shared_ptr<StageSlot> slot, std::size_t bytes) : m_slot(std::move(slot)), m_bytes(bytes)
+                        {
+                            m_slot->reading.store(true, std::memory_order_relaxed);
+                        }
+                        ~Staged() override { m_slot->reading.store(false, std::memory_order_release); }
+                        bool ready(std::chrono::nanoseconds timeout) override { return m_slot->ready(timeout); }
+                        std::span<const std::uint8_t> pixels() override
+                        {
+                            m_slot->submitted.get();
+                            m_slot->context->wait(m_slot->fence);
+                            return {m_slot->mapped, m_bytes};
+                        }
+
+                    private:
+                        std::shared_ptr<StageSlot> m_slot;
+                        std::size_t m_bytes;
+                };
+                std::shared_ptr<StagedReadback> stage(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height, unsigned pitch)
+                {
+                    Profile::Scope reading(Profile::Stage::Readback);
+                    flushHeld();
+                    const VkDeviceSize bytes = VkDeviceSize(pitch) * height * imageElementBytes(image->format);
+                    std::shared_ptr<StageSlot> slot;
+                    for (const auto &candidate: stageSlots)
+                        if (!candidate->reading.load(std::memory_order_acquire) && candidate->ready({})) {
+                            slot = candidate;
+                            break;
+                        }
+                    if (!slot) {
+                        slot = std::make_shared<StageSlot>();
+                        slot->context = contextOwner;
+                        VkCommandPoolCreateInfo info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+                        info.queueFamilyIndex = context.family;
+                        check(vkCreateCommandPool(device, &info, nullptr, &slot->pool), "create staged readback pool");
+                        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                        allocate.commandPool = slot->pool;
+                        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                        allocate.commandBufferCount = 1;
+                        check(vkAllocateCommandBuffers(device, &allocate, &slot->command), "allocate staged readback");
+                        stageSlots.push_back(slot);
+                    } else
+                        check(vkResetCommandPool(device, slot->pool, 0), "reset staged readback pool");
+                    slot->fence.reset();
+                    if (slot->capacity < bytes) {
+                        destroyBuffer(slot->buffer, slot->memory);
+                        slot->capacity = 0;
+                        slot->buffer = createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, slot->memory,
+                                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                        void *mapped = nullptr;
+                        check(vkMapMemory(device, slot->memory, 0, VK_WHOLE_SIZE, 0, &mapped), "map staged readback");
+                        slot->mapped = static_cast<const std::uint8_t *>(mapped);
+                        slot->capacity = bytes;
+                    }
+                    slot->image = image;
+                    ++context.readbackTransfers;
+                    // The copy follows the draws queued so far, without waiting for their recording.
+                    auto submitted = std::make_shared<std::promise<void>>();
+                    slot->submitted = submitted->get_future().share();
+                    auto result = std::make_shared<Staged>(slot, std::size_t(bytes));
+                    auto copy = [this, slot, submitted = std::move(submitted), width, height, pitch] {
+                        submit();
+                        recordReadback(slot->command, slot->image->image, VK_IMAGE_ASPECT_COLOR_BIT, width, height, pitch, slot->buffer);
+                        slot->fence = context.enqueue(slot->command);
+                        context.flush();
+                        submitted->set_value();
+                    };
+                    if (recorder) {
+                        handOver();
+                        recorder->push(std::move(copy));
+                    } else
+                        copy();
                     return result;
+                }
+                void recordReadback(VkCommandBuffer command, VkImage image, VkImageAspectFlags aspect, unsigned width, unsigned height, unsigned pitch,
+                                    VkBuffer buffer)
+                {
+                    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    check(vkBeginCommandBuffer(command, &begin), "begin direct readback");
+                    VkBufferImageCopy copy{};
+                    copy.bufferRowLength = pitch;
+                    copy.imageSubresource = {aspect, 0, 0, 1};
+                    copy.imageExtent = {width, height, 1};
+                    vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+                    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+                    check(vkEndCommandBuffer(command), "end direct readback");
+                }
+                std::shared_ptr<ColorImage> createDepth(const RasterDraw &draw)
+                {
+                    auto image = createImage(draw.depth.width, draw.depth.height, directDepthFormat(draw.depth.format), true);
+                    image->depthFormat = draw.depth.format;
+                    return image;
                 }
                 // Gives the batched draws to the record thread. The queue stops before this renderer is
                 // destroyed, and each draw stays in inFlight until recorded: tasks own no references.
@@ -3042,6 +3311,7 @@ void main() {
                 // Draws not handed over yet are recorded before the queue drains.
                 void drainRecorder()
                 {
+                    flushHeld();
                     handOver();
                     recorder->drain();
                     releaseRecorded();
@@ -3050,6 +3320,7 @@ void main() {
                 // Submits everything queued so far, for work other than direct draws that must follow it.
                 void flushQueued()
                 {
+                    flushHeld();
                     if (recorder)
                         drainRecorder();
                     submit();
@@ -3074,14 +3345,16 @@ void main() {
                     if (draw.depth.test) {
                         if (depthInPlace)
                             queued.depth = queued.depthSource;
-                        else {
-                            queued.depth = createImage(draw.depth.width, draw.depth.height, directDepthFormat(draw.depth.format), true);
-                            queued.depth->depthFormat = draw.depth.format;
-                        }
-                        queued.depthInitialized = queued.depth->initialized;
+                        else if (!queued.held)
+                            queued.depth = createDepth(draw);
+                        queued.depthInitialized = queued.depth && queued.depth->initialized;
                     }
                     RasterResult result;
-                    if (const auto &depth = queued.depth) {
+                    if (queued.held && draw.depth.test && !depthInPlace) {
+                        // The caller keeps the version it passed: only the last pass replaces it.
+                        result.depthReadback = draw.depth.rendered;
+                        result.stencilReadback = draw.depth.stencil.rendered;
+                    } else if (const auto &depth = queued.depth) {
                         depth->initialized = true;
                         // A read-only draw that had to upload or copy its depth still returns the new
                         // image, so later draws find the surface resident instead of uploading again.
@@ -3140,6 +3413,8 @@ void main() {
                                 return self->read(image, false, width, height, pitch, padding);
                             },
                             std::make_shared<NativeImage>(color, draw.pitch, padding));
+                    result.readback->setStage([self = shared_from_this(), image = color, width = draw.width, height = draw.height,
+                                               pitch = draw.pitch] { return self->stage(image, width, height, pitch); });
                     return result;
                 }
 
@@ -3234,7 +3509,8 @@ void main() {
                         }
                         if (texture.rendered) {
                             // Sampling an attachment of this draw would be a feedback loop: copy it first.
-                            const bool attached = (hasColor && texture.rendered == in.targetSource) || texture.rendered == in.depthSource;
+                            const bool attached = (hasColor && texture.rendered == in.targetSource) || texture.rendered == in.depthSource ||
+                                                  std::ranges::any_of(queued.fused, [&](const auto &target) { return texture.rendered == target.color; });
                             sources[i] = directTextures && !attached && !texture.array && !texture.cube && texture.mips.empty() &&
                                                          texture.rendered->format == texture.format
                                                  ? Source::Direct
@@ -3256,7 +3532,8 @@ void main() {
                     // pass left open, continues it: a pass and two full barriers per draw were most of
                     // the driver's time in a MK8 race (4500 draws per frame).
                     bool passFree = (colorInPlace || !hasColor) && (depthInPlace || !draw.depth.test) && !draw.depth.stencil.clear &&
-                                    !(vertexOwner && !residentVertices);
+                                    !(vertexOwner && !residentVertices) &&
+                                    std::ranges::none_of(queued.fused, [](const auto &target) { return bool(target.source); });
                     for (std::size_t i = 0; passFree && i < sources.size(); ++i)
                         passFree = sources[i] == Source::Shared && shared[i];
                     mark(1);
@@ -3265,6 +3542,7 @@ void main() {
                     const auto command = segment.command;
                     const auto extent = attachmentExtent(draw);
                     const bool continuesPass = passFree && openPass && openPass->color == (hasColor ? in.targetSource.get() : nullptr) &&
+                                               std::ranges::equal(openPass->fused, queued.fused, {}, {}, [](const auto &target) { return target.color.get(); }) &&
                                                openPass->depth == (draw.depth.test ? in.depthSource.get() : nullptr) &&
                                                openPass->extent.width == extent.width && openPass->extent.height == extent.height;
                     if (!continuesPass)
@@ -3419,6 +3697,12 @@ void main() {
                                 ++context.fullOverwriteDraws;
                         }
                     }
+                    for (const auto &target: queued.fused)
+                        if (target.source) {
+                            copyImage(command, *target.source, *target.color, false);
+                            segment.retained.push_back(target.source);
+                            ++context.targetCopyTransfers;
+                        }
                     if (draw.depth.test) {
                         if (depthInPlace)
                             depthLayout = queued.depthInitialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3469,6 +3753,9 @@ void main() {
                     };
                     if (color)
                         transition(*color, false, colorLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    for (const auto &target: queued.fused)
+                        transition(*target.color, false, target.source ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                     if (depth)
                         transition(*depth, true, depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                     for (const auto &image: sampled)
@@ -3479,9 +3766,20 @@ void main() {
                         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
                                              copiedVertices ? 1 : 0, &vertexCopy, 0, nullptr, unsigned(barriers.size()), barriers.data());
 
-                    const auto pass = renderPass(hasColor ? colorVkFormat(draw.colorFormat) : VK_FORMAT_UNDEFINED,
-                                                 draw.depth.test ? directDepthFormat(draw.depth.format) : VK_FORMAT_UNDEFINED);
-                    Context::PipelineKey key{in.vertex.id, in.fragment.id, {}, draw.channelMask};
+                    std::vector<VkFormat> colorFormats;
+                    for (const auto &target: queued.fused)
+                        colorFormats.push_back(colorVkFormat(target.format));
+                    if (hasColor)
+                        colorFormats.push_back(colorVkFormat(draw.colorFormat));
+                    const auto pass = renderPass(colorFormats, draw.depth.test ? directDepthFormat(draw.depth.format) : VK_FORMAT_UNDEFINED);
+                    const auto &fragment = queued.fused.empty() ? in.fragment : *queued.fusedFragment;
+                    Context::PipelineKey key{in.vertex.id, fragment.id, {}, draw.channelMask};
+                    for (const auto &target: queued.fused) {
+                        auto &entry = key.fused.emplace_back();
+                        entry[0] = unsigned(target.format);
+                        entry[1] = target.channelMask;
+                        std::ranges::copy(blendKey(target.blend), entry.begin() + 2);
+                    }
                     key.blend = blendKey(draw.blend);
                     key.depth = depthKey(draw.depth);
                     key.depth[8] = unsigned(draw.depth.test && draw.depth.format == DepthFormat::UNorm24);
@@ -3495,7 +3793,7 @@ void main() {
                         key.bindings.push_back(texture.binding);
                         textureBindings.push_back(texture.binding);
                     }
-                    const auto &pipeline = context.pipelineFor(key, in.vertex, in.fragment, draw, textureBindings, pass);
+                    const auto &pipeline = context.pipelineFor(key, in.vertex, fragment, draw, textureBindings, pass, queued.fused);
 
                     mark(6);
                     const auto descriptor = allocateDescriptor(segment, pipeline.setLayout);
@@ -3529,9 +3827,11 @@ void main() {
                         VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
                         begin.renderPass = pass;
                         begin.renderArea.extent = extent;
-                        begin.framebuffer = framebuffer(pass, color, depth, extent);
+                        begin.framebuffer = framebuffer(pass, queued.fused, color, depth, extent);
                         vkCmdBeginRenderPass(command, &begin, VK_SUBPASS_CONTENTS_INLINE);
-                        openPass = OpenPass{color.get(), depth.get(), extent};
+                        openPass = OpenPass{color.get(), depth.get(), extent, {}};
+                        for (const auto &target: queued.fused)
+                            openPass->fused.push_back(target.color.get());
                     }
                     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.pipeline);
                     const VkViewport viewport{0, 0, float(rasterWidth(draw)), float(rasterHeight(draw)), 0, 1};
@@ -3609,6 +3909,8 @@ void main() {
                         segment.retained.push_back(depth);
                     if (color)
                         segment.retained.push_back(color);
+                    for (const auto &target: queued.fused)
+                        segment.retained.push_back(target.color);
                     if (++segment.draws >= drawsPerSegment)
                         submit();
                     report();
@@ -3759,6 +4061,7 @@ void main() {
                 struct FramebufferEntry {
                         std::weak_ptr<ColorImage> color, depth;
                         VkFramebuffer framebuffer{};
+                        std::vector<std::weak_ptr<ColorImage>> fused;
                 };
 
                 Segment &open(VkDeviceSize need)
@@ -4062,7 +4365,7 @@ void main() {
                             const auto [buffer, offset] = upload(texture.layerBytes[entry]);
                             VkBufferImageCopy copy{};
                             copy.bufferOffset = offset;
-                            copy.bufferRowLength = unsigned(texture.layerPitch / imageElementBytes(texture.format));
+                            copy.bufferRowLength = unsigned(texture.layerPitches[entry] / imageElementBytes(texture.format));
                             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
                             copy.imageExtent = {width, height, 1};
                             vkCmdCopyBufferToImage(command, buffer, scratch.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
@@ -4185,11 +4488,11 @@ void main() {
                                                    unsigned(texture.components.r) | unsigned(texture.components.g) << 8 |
                                                            unsigned(texture.components.b) << 16 | std::uint64_t(texture.components.a) << 24};
                     if (texture.rendered)
-                        key.insert(key.end(), {reinterpret_cast<std::uintptr_t>(texture.rendered.get()), texture.rendered->version});
+                        key.insert(key.end(), {reinterpret_cast<std::uintptr_t>(texture.rendered.get()), texture.renderedVersion});
                     for (std::size_t i = 0; i < texture.renderedLayers.size(); ++i) {
                         const auto &layer = texture.renderedLayers[i];
                         if (layer)
-                            key.insert(key.end(), {1, reinterpret_cast<std::uintptr_t>(layer.get()), layer->version});
+                            key.insert(key.end(), {1, reinterpret_cast<std::uintptr_t>(layer.get()), texture.layerVersions[i]});
                         else if (i < texture.layerOwners.size() && texture.layerOwners[i])
                             key.insert(key.end(), {2, reinterpret_cast<std::uintptr_t>(texture.layerOwners[i].get()), 0});
                         else
@@ -4278,15 +4581,15 @@ void main() {
                     return samplers.emplace(key, created).first->second;
                 }
 
-                VkRenderPass renderPass(VkFormat colorFormat, VkFormat depthFormat)
+                VkRenderPass renderPass(const std::vector<VkFormat> &colorFormats, VkFormat depthFormat)
                 {
-                    const auto key = std::make_pair(colorFormat, depthFormat);
+                    const auto key = std::make_pair(colorFormats, depthFormat);
                     if (const auto found = passes.find(key); found != passes.end())
                         return found->second;
                     // Matches the bundle passes' attachment formats (render-pass compatibility), but
                     // always loads: images are rendered in place and stay TRANSFER_SRC between draws.
                     std::vector<VkAttachmentDescription> attachments;
-                    VkAttachmentReference colorReference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+                    std::vector<VkAttachmentReference> colorReferences;
                     VkAttachmentReference depthReference{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
                     VkAttachmentDescription attachment{};
                     attachment.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -4295,7 +4598,8 @@ void main() {
                     attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
                     attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
                     attachment.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                    if (colorFormat != VK_FORMAT_UNDEFINED) {
+                    for (const auto colorFormat: colorFormats) {
+                        colorReferences.push_back({unsigned(attachments.size()), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
                         attachment.format = colorFormat;
                         attachment.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                         attachments.push_back(attachment);
@@ -4312,8 +4616,8 @@ void main() {
                     }
                     VkSubpassDescription subpass{};
                     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-                    subpass.colorAttachmentCount = colorFormat != VK_FORMAT_UNDEFINED ? 1 : 0;
-                    subpass.pColorAttachments = &colorReference;
+                    subpass.colorAttachmentCount = unsigned(colorReferences.size());
+                    subpass.pColorAttachments = colorReferences.data();
                     subpass.pDepthStencilAttachment = depthFormat != VK_FORMAT_UNDEFINED ? &depthReference : nullptr;
                     VkSubpassDependency dependency{};
                     dependency.srcSubpass = 0;
@@ -4335,14 +4639,21 @@ void main() {
                     return passes.emplace(key, pass).first->second;
                 }
 
-                VkFramebuffer framebuffer(VkRenderPass pass, const std::shared_ptr<ColorImage> &color, const std::shared_ptr<ColorImage> &depth,
-                                          VkExtent2D extent)
+                VkFramebuffer framebuffer(VkRenderPass pass, std::span<const Context::FusedTarget> fused, const std::shared_ptr<ColorImage> &color,
+                                          const std::shared_ptr<ColorImage> &depth, VkExtent2D extent)
                 {
-                    const std::tuple key{pass, color ? color->attachmentView : VkImageView{}, depth ? depth->attachmentView : VkImageView{},
-                                         extent.width, extent.height};
+                    std::vector<VkImageView> views;
+                    for (const auto &target: fused)
+                        views.push_back(target.color->attachmentView);
+                    if (color)
+                        views.push_back(color->attachmentView);
+                    if (depth)
+                        views.push_back(depth->attachmentView);
+                    const std::tuple key{pass, views, extent.width, extent.height};
                     if (const auto found = framebuffers.find(key); found != framebuffers.end()) {
                         // Views of released images can be recycled with the same handle.
-                        if (found->second.color.lock() == color && found->second.depth.lock() == depth)
+                        if (found->second.color.lock() == color && found->second.depth.lock() == depth &&
+                            std::ranges::equal(found->second.fused, fused, [](const auto &a, const auto &b) { return a.lock() == b.color; }))
                             return found->second.framebuffer;
                         vkDestroyFramebuffer(device, found->second.framebuffer, nullptr);
                         framebuffers.erase(found);
@@ -4351,7 +4662,8 @@ void main() {
                         // In-flight segments retain their images, so a framebuffer whose images are
                         // released is idle.
                         std::erase_if(framebuffers, [&](const auto &entry) {
-                            if (!entry.second.color.expired() || !entry.second.depth.expired())
+                            if (!entry.second.color.expired() || !entry.second.depth.expired() ||
+                                std::ranges::any_of(entry.second.fused, [](const auto &image) { return !image.expired(); }))
                                 return false;
                             vkDestroyFramebuffer(device, entry.second.framebuffer, nullptr);
                             return true;
@@ -4360,22 +4672,19 @@ void main() {
                         // every new framebuffer cost 5% of the replay thread. Wait for the map to double.
                         framebufferPurgeAt = std::max<std::size_t>(1024, framebuffers.size() * 2);
                     }
-                    VkImageView views[2]{};
-                    unsigned count = 0;
-                    if (color)
-                        views[count++] = color->attachmentView;
-                    if (depth)
-                        views[count++] = depth->attachmentView;
                     VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
                     info.renderPass = pass;
-                    info.attachmentCount = count;
-                    info.pAttachments = views;
+                    info.attachmentCount = unsigned(views.size());
+                    info.pAttachments = views.data();
                     info.width = extent.width;
                     info.height = extent.height;
                     info.layers = 1;
                     VkFramebuffer created{};
                     check(vkCreateFramebuffer(device, &info, nullptr, &created), "create direct framebuffer");
-                    framebuffers.emplace(key, FramebufferEntry{color, depth, created});
+                    std::vector<std::weak_ptr<ColorImage>> images;
+                    for (const auto &target: fused)
+                        images.push_back(target.color);
+                    framebuffers.emplace(key, FramebufferEntry{color, depth, created, std::move(images)});
                     return created;
                 }
 
@@ -4399,6 +4708,7 @@ void main() {
                                                bool stencilAspect = false)
                 {
                     Profile::Scope reading(Profile::Stage::Readback);
+                    flushHeld();
                     // The image's draws are recorded once the queue has run up to them.
                     if (recorder)
                         drainRecorder();
@@ -4427,23 +4737,11 @@ void main() {
                         check(vkAllocateCommandBuffers(device, &allocate, &readbackCommand), "allocate direct readback");
                     } else
                         check(vkResetCommandPool(device, readbackPool, 0), "reset direct readback pool");
-                    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-                    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                    check(vkBeginCommandBuffer(readbackCommand, &begin), "begin direct readback");
-                    VkBufferImageCopy copy{};
-                    copy.bufferRowLength = pitch;
-                    copy.imageSubresource = {VkImageAspectFlags(stencilAspect ? VK_IMAGE_ASPECT_STENCIL_BIT
-                                                                : depthAspect ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                                                              : VK_IMAGE_ASPECT_COLOR_BIT),
-                                             0, 0, 1};
-                    copy.imageExtent = {width, height, 1};
-                    vkCmdCopyImageToBuffer(readbackCommand, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuffer, 1, &copy);
-                    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-                    vkCmdPipelineBarrier(readbackCommand, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0,
-                                         nullptr);
-                    check(vkEndCommandBuffer(readbackCommand), "end direct readback");
+                    recordReadback(readbackCommand, image->image,
+                                   stencilAspect ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                   : depthAspect ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                 : VK_IMAGE_ASPECT_COLOR_BIT,
+                                   width, height, pitch, readbackBuffer);
                     readbackFence = context.enqueue(readbackCommand);
                     context.wait(readbackFence);
                     ++context.readbackTransfers;
@@ -4475,6 +4773,7 @@ void main() {
                 struct OpenPass {
                         const ColorImage *color{}, *depth{};
                         VkExtent2D extent{};
+                        std::vector<const ColorImage *> fused;
                 };
                 std::optional<OpenPass> openPass;
                 std::uint64_t mergedDraws{};
@@ -4495,6 +4794,7 @@ void main() {
                 std::vector<TargetImage> targetImages;
                 VkDeviceSize targetImageBytes{};
                 std::uint64_t targetImageClock{}, reusedTargetImages{};
+                std::vector<std::shared_ptr<StageSlot>> stageSlots;
                 VkCommandPool readbackPool{};
                 VkCommandBuffer readbackCommand{};
                 std::shared_ptr<Context::BatchFence> readbackFence;
@@ -4506,8 +4806,8 @@ void main() {
                 VkDeviceMemory scratchMemory{};
                 VkDeviceSize scratchCapacity{};
                 std::map<std::array<std::uint32_t, 10>, VkSampler> samplers;
-                std::map<std::pair<VkFormat, VkFormat>, VkRenderPass> passes;
-                std::map<std::tuple<VkRenderPass, VkImageView, VkImageView, unsigned, unsigned>, FramebufferEntry> framebuffers;
+                std::map<std::pair<std::vector<VkFormat>, VkFormat>, VkRenderPass> passes;
+                std::map<std::tuple<VkRenderPass, std::vector<VkImageView>, unsigned, unsigned>, FramebufferEntry> framebuffers;
                 std::size_t framebufferPurgeAt{1024};
                 std::map<std::array<std::uint64_t, 10>, std::vector<std::shared_ptr<ScratchTexture>>> scratchTextures;
                 struct AssembledTexture {
@@ -4664,6 +4964,11 @@ void main() {
     {
         m_impl->settle();
         return m_impl->context ? m_impl->context->residentVertexHits : 0;
+    }
+    std::uint64_t VulkanRasterBackend::fusedColorPasses() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->fusedColorPasses : 0;
     }
     std::uint64_t VulkanRasterBackend::assembledTextureHits() const noexcept
     {
@@ -5053,7 +5358,7 @@ void main() {
                 }
                 return true;
             }();
-            shaderBorder[binding.binding] = !borderSupported && found->borderSample && !found->comparison && !found->gather &&
+            shaderBorder[binding.binding] = !borderSupported && found->borderSample && !found->comparison && !found->gather && !found->sizeQuery &&
                                             (r & 63) == (6 | (6 << 3)) && texture.sourceMipCount == 1 && !extraLevels &&
                                             !texture.sourceFirstMip && ((r >> 9) & 7) == ((r >> 12) & 7) && !((r >> 19) & 7);
             const auto addressSupported = [&](unsigned mode) {
@@ -5172,11 +5477,14 @@ void main() {
         // On a float host attachment EQUAL would otherwise miss a preceding fixed-point write.
         const bool quantizedDepth = draw.depth.test && draw.depth.format != DepthFormat::Float32;
         const bool alphaTested = draw.alphaTest.function != 7 && draw.shader.exportsColor;
+        // Few draws bind a border the host sampler cannot express. The others compile without
+        // that path, instead of testing for it at every texture sample.
+        const bool programmableBorder = std::any_of(shaderBorder.begin(), shaderBorder.begin() + 18, [](bool used) { return used; });
         const auto fragmentVariant = unsigned(biasedDepth) | (quantizedDepth ? draw.depth.format == DepthFormat::UNorm16 ? 2u : 4u : 0u) |
-                                     (alphaTested ? (draw.alphaTest.function + 1) << 3 : 0u);
+                                     (alphaTested ? (draw.alphaTest.function + 1) << 3 : 0u) | (programmableBorder ? 1u << 7 : 0u);
         const auto alphaKey = alphaTested ? std::bit_cast<std::uint32_t>(draw.alphaTest.reference) : 0u;
-        const auto fragment = cachedModule(draw.shader.sourceHash ? mixKey(mixKey(mixKey(0x4653, draw.shader.sourceHash), fragmentVariant), alphaKey) : 0, [&] {
-            std::string_view fragmentView = draw.shader.source;
+        const auto buildFragment = [&](const Latte::FragmentShader &shader) {
+            std::string_view fragmentView = shader.source;
             std::string fragmentSource;
             if (alphaTested) {
                 // The fixed-function alpha test runs on the exported color before any write.
@@ -5185,14 +5493,24 @@ void main() {
                 const auto test = draw.alphaTest.function == 0
                                           ? std::string("if(wroteOutput) discard;\n")
                                           : std::format("if(wroteOutput&&!(exportAlpha{}{})) discard;\n", compare[draw.alphaTest.function], reference);
-                fragmentSource = draw.shader.source;
+                fragmentSource = shader.source;
                 if (const auto end = fragmentSource.rfind("if(!wroteOutput||killed) discard;"); end != std::string::npos)
                     fragmentSource.insert(end, test);
                 fragmentView = fragmentSource;
             }
+            if (!programmableBorder && std::ranges::any_of(shader.textures, &Latte::TextureBinding::borderSample)) {
+                if (fragmentSource.empty())
+                    fragmentSource = shader.source;
+                for (const auto &texture: shader.textures) {
+                    const auto test = std::format("if(u.sampling[{}].w<0.0)", texture.binding - 1);
+                    for (auto at = fragmentSource.find(test); at != std::string::npos; at = fragmentSource.find(test, at))
+                        fragmentSource.replace(at, test.size(), "if(false)");
+                }
+                fragmentView = fragmentSource;
+            }
             if (biasedDepth) {
                 if (fragmentSource.empty())
-                    fragmentSource = draw.shader.source;
+                    fragmentSource = shader.source;
                 fragmentSource.insert(fragmentSource.find('\n') + 1,
                                       "layout(push_constant) uniform Bias { layout(offset=112) vec4 value; } bias;\n"
                                       "float biasedDepth() { float slope=max(abs(dFdx(gl_FragCoord.z)),abs(dFdy(gl_FragCoord.z))); "
@@ -5212,7 +5530,7 @@ void main() {
                 // quantization pass (three full-surface copies per draw). Rounding matches that pass;
                 // the depth test then compares quantized incoming values, as fixed-point hardware does.
                 if (fragmentSource.empty())
-                    fragmentSource = draw.shader.source;
+                    fragmentSource = shader.source;
                 const bool writesDepth = fragmentSource.find("gl_FragDepth=") != std::string::npos;
                 const auto maximum = draw.depth.format == DepthFormat::UNorm16 ? "65535u" : "16777215u";
                 fragmentSource.insert(fragmentSource.find('\n') + 1, std::format(R"(float wemuQuantizedDepth(float depth) {{
@@ -5235,7 +5553,20 @@ void main() {
                 fragmentView = fragmentSource;
             }
             return m_impl->compiler.compile(ShaderStage::Fragment, fragmentView);
-        });
+        };
+        const auto fragmentModule = [&](const Latte::FragmentShader &shader) {
+            return cachedModule(shader.sourceHash ? mixKey(mixKey(mixKey(0x4653, shader.sourceHash), fragmentVariant), alphaKey) : 0,
+                                [&] { return buildFragment(shader); });
+        };
+        const auto fragment = fragmentModule(draw.shader);
+        // The split draw's shader must read exactly what this pass binds.
+        std::shared_ptr<const SpirvModule> fusedFragment;
+        if (const auto *split = draw.split.shader.get();
+            direct && split && draw.split.count > 1 && split->textures == draw.shader.textures &&
+            split->uniforms == draw.shader.uniforms && split->uniformBuffers == draw.shader.uniformBuffers &&
+            split->constantRegisters == draw.shader.constantRegisters && split->writesDepth == draw.shader.writesDepth)
+            if (auto module = fragmentModule(*split); module && *module)
+                fusedFragment = std::move(module);
         if (vertexBuild.valid()) {
             vertex = vertexBuild.get();
             if (vertex && vertexKey) {
@@ -5387,6 +5718,7 @@ void main() {
             }
             std::vector<std::shared_ptr<ColorImage>> residentLayers;
             std::vector<std::span<const std::uint8_t>> layerBytes;
+            std::vector<std::size_t> layerPitches;
             if (!texture.renderedLayers.empty()) {
                 // Direct draws assemble the layers (and levels) into one image on the GPU: resident
                 // ones by copy, the others from their CPU version. Otherwise pack a single level's
@@ -5402,11 +5734,19 @@ void main() {
                             (texture.renderedDepth ? nativeDepthFormat(native->storage->format) : native->storage->format == layerFormat)) {
                             residentLayers.push_back(native->storage);
                             layerBytes.emplace_back();
-                        } else if (texture.renderedLevels > 1)
+                            layerPitches.emplace_back();
+                        } else if (texture.renderedLevels > 1 && native)
                             return reject("Rendered mip levels are no longer resident");
                         else {
                             residentLayers.emplace_back();
                             layerBytes.push_back(texture.renderedLayers[entry]->resolve());
+                            // Smaller levels have their own row pitch.
+                            const auto elementBytes = texture.renderedDepth ? 4u : colorElementBytes(texture.renderedFormat);
+                            const auto width = std::max(1u, texture.width >> level), height = std::max(1u, texture.height >> level);
+                            const auto pitch = level ? layerBytes.back().size() / height : std::size_t(texture.unorm8Pitch) * elementBytes;
+                            if (pitch < std::size_t(width) * elementBytes || pitch % elementBytes || pitch * height != layerBytes.back().size())
+                                return reject("Invalid rendered mip level");
+                            layerPitches.push_back(pitch);
                         }
                     }
                 std::span<const std::uint8_t> packed;
@@ -5536,7 +5876,7 @@ void main() {
                         uploaded.layerOwners[i] = texture.renderedLayers[i];
             }
             uploaded.layerBytes = std::move(layerBytes);
-            uploaded.layerPitch = std::size_t(texture.unorm8Pitch) * (texture.renderedDepth ? 4u : colorElementBytes(texture.renderedFormat));
+            uploaded.layerPitches = std::move(layerPitches);
             uploaded.renderedLevels = uploaded.renderedLayers.empty() ? 1u : texture.renderedLevels;
             if (compressedFormat != VK_FORMAT_UNDEFINED) {
                 const auto channel = [&](unsigned c) {
@@ -5673,7 +6013,9 @@ void main() {
             stageConstants[offset + 2] = float((sampler >> 9) & 7);
             // Comparison functions are nonnegative. Ordinary 2D samples use
             // the negative sentinel for single-level programmable borders.
-            stageConstants[offset + 3] = shaderBorder[texture.binding.binding] ? -1.f : float((sampler >> 26) & 7);
+            stageConstants[offset + 3] = shaderBorder[texture.binding.binding] ? -1.f
+                                         : texture.binding.sizeQuery           ? float(texture.viewLevels)
+                                                                               : float((sampler >> 26) & 7);
         }
         std::vector<RasterDraw::Vertex> expandedVertices;
         if (stride && !direct) {
@@ -5702,6 +6044,7 @@ void main() {
             queued->overwriteTarget = overwriteTarget;
             queued->supersedes = draw.supersedesTarget;
             queued->targetClear = targetClear;
+            queued->fusedFragment = std::move(fusedFragment);
             keepInputs(*queued, draw, std::move(textures));
             auto result = m_impl->direct->queue(std::move(queued));
             if (directProfile) {

@@ -5,6 +5,7 @@
 #include <format>
 #include <gtest/gtest.h>
 #include <limits>
+#include <thread>
 
 #include "VulkanFragmentProbe.hpp"
 #include "gfx/LatteShaderLowering.hpp"
@@ -313,6 +314,29 @@ TEST(LatteLoweringTest, ColorOnlyEffectAnalysisIgnoresUnusedReadsButRejectsObser
     EXPECT_EQ(result.color, inputs[0]); // The inactive unsupported read must remain bypassable.
     balanced[1] = balanced[5] = 8u << 26; // A root execute-mask update is not restored.
     EXPECT_FALSE(cache.hasUnconditionalColorOnlyEffects(balanced));
+}
+
+TEST(LatteLoweringTest, VertexIndexReadsIgnoreUnusedOperands)
+{
+    const auto lower = [](unsigned alu0, unsigned alu1, unsigned exported) {
+        return lowerVertexShader(*decodeProgram({3, 8u << 26, 60u | (1u << 13) | (1u << 15), (CF_EXP << 23) | 0x688u, (2u << 13) | (exported << 15),
+                                                 (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, (1u << 31) | alu0, alu1}));
+    };
+    constexpr unsigned move = 16u | (OP2_MOV << 7);
+    // MOV R2.x, R1.x leaves its second operand encoded as R0.x.
+    const auto unary = lower(1, move | (2u << 21), 2);
+    ASSERT_TRUE(unary) << unary.error;
+    EXPECT_FALSE(unary.readsVertexIndex);
+    const auto source = lower(0, move | (2u << 21), 2);
+    ASSERT_TRUE(source) << source.error;
+    EXPECT_TRUE(source.readsVertexIndex);
+    // An export reads it too, unless the program replaced it first.
+    const auto exported = lower(1, move | (2u << 21), 0);
+    ASSERT_TRUE(exported) << exported.error;
+    EXPECT_TRUE(exported.readsVertexIndex);
+    const auto overwritten = lower(1, move, 0);
+    ASSERT_TRUE(overwritten) << overwritten.error;
+    EXPECT_FALSE(overwritten.readsVertexIndex);
 }
 
 TEST(VulkanVertexTest, VertexIndexIsAvailableBeforeTheFirstRegisterWrite)
@@ -1276,6 +1300,21 @@ TEST(VulkanRasterBackendTest, RenderedMipLevelsStayOnTheGpuAndSelectTheirLod)
                   (lod == 0 ? std::array<std::uint8_t, 4>{255, 0, 0, 255} : std::array<std::uint8_t, 4>{0, 255, 0, 255}));
     }
     EXPECT_EQ(backend.readbackTransfers(), 2u); // only the two consumer results: both levels stayed on the GPU
+    // A level left on the CPU is uploaded beside the resident ones, with its own row pitch.
+    std::vector<std::uint8_t> blue(4 * 2 * 4);
+    for (const auto at: {0u, 4u, 16u, 20u})
+        blue[at + 2] = blue[at + 3] = 255;
+    texture.renderedLayers = {base, std::make_shared<RasterReadback>(blue.size(), [blue] { return blue; })};
+    for (const auto lod: {0.f, 1.f}) {
+        for (auto &vertex: vertices)
+            vertex.inputs[0] = {.9f, .9f, 0, lod};
+        auto result = backend.renderDeferred(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        result->resolve();
+        EXPECT_EQ((std::array{result->rgba[0], result->rgba[1], result->rgba[2], result->rgba[3]}),
+                  (lod == 0 ? std::array<std::uint8_t, 4>{255, 0, 0, 255} : std::array<std::uint8_t, 4>{0, 0, 255, 255}));
+    }
+    texture.renderedLayers = {base, level1};
     // Rendering the level again in place supersedes its old ticket, which can no longer be assembled.
     ASSERT_TRUE(renderLevel(2, {0, 0, 1, 1}, level1));
     EXPECT_FALSE(backend.renderDeferred(draw));
@@ -5389,6 +5428,162 @@ TEST(VulkanDepthTest, ConsecutiveDrawsIntoAResidentTargetShareOneRenderPass)
     EXPECT_EQ(pixel(3, 1), (std::array<std::uint8_t, 4>{0, 0, 255, 255}));
 }
 
+TEST(LatteLoweringTest, ColorExportsShareOneShaderInPassOrder)
+{
+    // EXP slot 0 = R0, EXP_DONE slot 1 = R1.
+    const auto program = decodeProgram({0, (0x27u << 23) | 0x688u, 1u | (1u << 15), (CF_EXP_DONE << 23) | (1u << 21) | 0x688u});
+    const std::array order{1u, 0u};
+    const auto both = lowerColorExports(*program, {}, order);
+    ASSERT_TRUE(both) << both.error;
+    EXPECT_NE(both.source.find("layout(location=1) out vec4 color1;"), std::string::npos);
+    validateSpirv(both);
+    const std::array missing{0u, 2u};
+    EXPECT_FALSE(lowerColorExports(*program, {}, missing));
+    // Lanes leaving through a jump would reach only one of the exports.
+    const auto jumping = decodeProgram({0, 9u << 26, 2, 0x0Au << 23, 0, (0x27u << 23) | 0x688u, 1u | (1u << 15),
+                                        (CF_EXP_DONE << 23) | (1u << 21) | 0x688u});
+    EXPECT_FALSE(lowerColorExports(*jumping, {}, order));
+}
+
+TEST(VulkanDepthTest, SplitColorPassesFuseWithoutChangingTheirImages)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN") || !SpirvCompiler::available())
+        GTEST_SKIP();
+    constexpr unsigned size = 4, bytes = size * size * 4;
+    struct Images {
+            std::array<std::vector<std::uint8_t>, 2> colors;
+            std::vector<float> depth;
+            std::uint64_t fused{};
+    };
+    // The second program writes slot 1 with that target's own previous texels, channels rotated.
+    const auto plain = decodeProgram({0, (0x27u << 23) | 0x688u, 1u | (1u << 15), (CF_EXP_DONE << 23) | (1u << 21) | 0x688u});
+    const auto feedback = decodeProgram({4, 1u << 23, 0, (0x27u << 23) | 0x688u, 1u | (1u << 15), (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0, 0,
+                                         0x13u | (2u << 16), 1u | 0x30000000u | (0x642u << 9), 1u << 23, 0});
+    const auto run = [&](const Program &program, bool fuse, bool interrupt) {
+        const std::array passes{std::make_shared<const FragmentShader>(lowerFragmentShader(program, {}, true, 0)),
+                                std::make_shared<const FragmentShader>(lowerFragmentShader(program, {}, true, 1))};
+        const std::array order{0u, 1u};
+        const auto both = std::make_shared<const FragmentShader>(lowerColorExports(program, {}, order));
+        EXPECT_TRUE(*passes[0] && *passes[1] && *both) << passes[0]->error << passes[1]->error << both->error;
+        VulkanRasterBackend backend(true, true);
+        std::array<std::vector<std::uint8_t>, 2> initial{std::vector<std::uint8_t>(bytes, 7), std::vector<std::uint8_t>(bytes, 0)};
+        for (unsigned i = 0; i < bytes; i += 4)
+            initial[1][i] = std::uint8_t(i * 3); // red ramp: a stale copy rotates to the wrong channel
+        std::vector<float> depth(size * size, 1.f);
+        std::array<std::shared_ptr<RasterReadback>, 2> targets;
+        std::shared_ptr<RasterReadback> depthTarget;
+        for (unsigned index = 0; index < 6; ++index) {
+            // Overlapping triangles, nearest first: the later, farther one must fail the depth test in
+            // both targets although it belongs to the same draw.
+            std::array<RasterDraw::Vertex, 6> vertices{{{0, 0, {}}, {8, 0, {}}, {0, 8, {}}, {0, 0, {}}, {8, 0, {}}, {0, 8, {}}}};
+            for (unsigned v = 0; v < 6; ++v) {
+                vertices[v].z = .8f - .1f * float(index) + (v < 3 ? 0.f : .05f);
+                vertices[v].inputs[0] = v < 3 ? std::array{.125f * float(index), 0.f, 1.f, 1.f} : std::array{1.f, 1.f, 1.f, 1.f};
+                vertices[v].inputs[1] = v < 3 ? std::array{0.f, .125f * float(index), 0.f, .5f} : std::array{1.f, 1.f, 1.f, 1.f};
+                vertices[v].inputs[2] = {vertices[v].x / float(size), vertices[v].y / float(size), 0, 0};
+            }
+            const auto inputDepth = depthTarget;
+            const auto sampled = targets[1];
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                std::vector<RasterDraw::Texture> textures;
+                for (const auto &binding: passes[pass]->textures) {
+                    auto &texture = textures.emplace_back(RasterDraw::Texture{binding, size, size, {}, [&](unsigned x, unsigned y) {
+                                                                                  const auto *p = initial[1].data() + (y * size + x) * 4;
+                                                                                  return std::array{p[0] / 255.f, p[1] / 255.f, p[2] / 255.f, p[3] / 255.f};
+                                                                              }});
+                    texture.sampler.regs[0] = 2u | (2u << 3);
+                    texture.sourceMipCount = 1;
+                    texture.rendered = sampled;
+                    texture.unorm8Pitch = size;
+                    texture.unorm8Map = 0x00010203;
+                }
+                RasterDraw draw{*passes[pass], vertices, {}, textures, initial[pass], size, size, size, {0, 0, int(size), int(size) - 1}, 15, {}};
+                if (pass == 0 && index > 2) // each target keeps its own write mask and blending
+                    draw.channelMask = 5, draw.blend = {true, 4, 5, 0, 4, 5, 0, {}};
+                draw.renderedTarget = targets[pass];
+                draw.supersedesTarget = true;
+                draw.depth = {true, true, 3, DepthFormat::Float32, depth, size, size, size, inputDepth};
+                draw.depth.preserveInput = pass == 0;
+                if (fuse)
+                    draw.split = {both, pass, 2};
+                auto result = backend.renderDeferred(draw);
+                EXPECT_TRUE(result && result->readback && result->depthReadback) << backend.lastError();
+                if (!result || !result->readback)
+                    return Images{};
+                targets[pass] = result->readback;
+                if (pass == 1)
+                    depthTarget = result->depthReadback;
+                else if (interrupt && index == 4) { // the other pass runs elsewhere: this one stands alone
+                    targets[pass]->resolve();
+                    draw.split = {};
+                }
+            }
+        }
+        Images images;
+        for (unsigned pass = 0; pass < 2; ++pass)
+            images.colors[pass] = targets[pass]->resolve();
+        images.depth.resize(size * size);
+        std::memcpy(images.depth.data(), depthTarget->resolve().data(), images.depth.size() * sizeof(float));
+        images.fused = backend.fusedColorPasses();
+        return images;
+    };
+    for (const auto &program: {plain, feedback}) {
+        SCOPED_TRACE(program == feedback);
+        const auto separate = run(*program, false, false);
+        EXPECT_EQ(separate.fused, 0u);
+        EXPECT_FLOAT_EQ(separate.depth.at(0), .3f);
+        for (const bool interrupt: {false, true}) {
+            SCOPED_TRACE(interrupt);
+            const auto fused = run(*program, true, interrupt);
+            // The first draw uploads its attachments, so it stays split.
+            EXPECT_EQ(fused.fused, interrupt ? 4u : 5u);
+            EXPECT_EQ(fused.colors, separate.colors);
+            EXPECT_EQ(fused.depth, separate.depth);
+        }
+    }
+}
+
+TEST(VulkanRasterBackendTest, StagedReadbackKeepsItsVersionWhileTheTargetIsOverwritten)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN") || !SpirvCompiler::available())
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {8, 0, {}}, {0, 8, {}}}};
+    std::vector<std::uint8_t> target(6 * 4 * 4); // two padding texels per row
+    auto backend = std::make_unique<VulkanRasterBackend>(true, true);
+    RasterDraw draw{shader, vertices, {}, {}, target, 4, 4, 6, {0, 0, 4, 4}, 15, {}};
+    draw.supersedesTarget = true;
+    std::vector<std::shared_ptr<StagedReadback>> staged;
+    for (unsigned frame = 0; frame < 6; ++frame) {
+        for (auto &vertex: vertices)
+            vertex.inputs[0] = {float(frame) / 5.f, 0, 1, 1};
+        const auto result = backend->renderDeferred(draw);
+        ASSERT_TRUE(result && result->readback) << backend->lastError();
+        draw.renderedTarget = result->readback;
+        staged.push_back(result->readback->stage());
+        ASSERT_TRUE(staged.back());
+        if (frame >= 2) { // two copies in flight, read back from another thread
+            std::thread([&, index = frame - 2] {
+                EXPECT_TRUE(staged[index]->ready(std::chrono::seconds(10)));
+                const auto pixels = staged[index]->pixels();
+                ASSERT_EQ(pixels.size(), target.size());
+                for (unsigned y = 0; y < 4; ++y)
+                    for (unsigned x = 0; x < 4; ++x)
+                        EXPECT_EQ(pixels[(y * 6 + x) * 4], index * 51u);
+                staged[index].reset();
+            }).join();
+        }
+    }
+    // Bytes already here need no copy, and a copy may outlive its backend.
+    EXPECT_EQ(draw.renderedTarget->resolve()[0], 255u);
+    EXPECT_FALSE(draw.renderedTarget->stage());
+    draw.renderedTarget.reset();
+    backend.reset();
+    EXPECT_EQ(staged.back()->pixels()[0], 255u);
+}
+
 TEST(VulkanDepthTest, PolygonBiasUsesSlopeUnitsClampAndDynamicPipelineState)
 {
     using namespace Core::Gfx;
@@ -5588,6 +5783,114 @@ TEST(LatteLoweringTest, Dx10LoopsBreakAndContinueLikeTheReference)
         EXPECT_EQ(reference.color, expected);
         ASSERT_NO_FATAL_FAILURE(compareNativeControlFlow(*program, inputs, reference.color));
     }
+}
+
+TEST(LatteLoweringTest, AluBreakAndContinueLeaveOnlyFailingLanes)
+{
+    constexpr std::uint32_t last = 1u << 31;
+    // while (true) { if (!(R0.x > R1.x)) break; R1.x += 1; if (!(R1.x >= R0.y)) continue; R1.y += 1; }
+    const std::vector<std::uint32_t> words{5, CF_LOOP_START_DX10 << 23,
+                                           6, 14u << 26, // ALU_BREAK
+                                           7, (13u << 26) | (1u << 18), // ALU_CONTINUE, 2 slots
+                                           9, 8u << 26,
+                                           1, CF_LOOP_END << 23,
+                                           1u << 15, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u,
+                                           (1u << 13) | last, (OP2_PRED_SETGT << 7) | 12u,
+                                           1u | (SRC_1 << 13) | last, (OP2_ADD << 7) | 16u | (1u << 21),
+                                           1u | (1u << 23) | last, (OP2_PRED_SETGE << 7) | 12u,
+                                           1u | (1u << 10) | (SRC_1 << 13) | last, (OP2_ADD << 7) | 16u | (1u << 21) | (1u << 29)};
+    const auto program = decodeProgram(words);
+    const auto shader = lowerFragmentShader(*program);
+    ASSERT_TRUE(shader) << shader.error;
+    ASSERT_NO_FATAL_FAILURE(validateSpirv(shader));
+    for (const auto &[limit, skip, count]: {std::array{5.f, 3.f, 3.f}, std::array{0.f, 3.f, 0.f}, std::array{4.f, 0.f, 4.f}, std::array{4.f, 9.f, 0.f}}) {
+        SCOPED_TRACE(std::format("limit={} skip={}", limit, skip));
+        VulkanFragmentProbe::Inputs inputs{};
+        inputs[0] = {limit, skip, 0.f, 0.f};
+        const auto reference = Core::Gfx::LatteVsInterp::runPixel(*program, inputs, nullptr, 0, {});
+        ASSERT_TRUE(reference.colorValid);
+        EXPECT_EQ(reference.color, (std::array{limit, count, 0.f, 0.f}));
+        ASSERT_NO_FATAL_FAILURE(compareNativeControlFlow(*program, inputs, reference.color));
+    }
+    // Outside a loop they have nothing to leave.
+    const std::vector<std::uint32_t> outside{2, 14u << 26, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, (1u << 13) | last, (OP2_PRED_SETGT << 7) | 12u};
+    EXPECT_FALSE(lowerFragmentShader(*decodeProgram(outside)));
+    EXPECT_FALSE(Core::Gfx::LatteVsInterp::runPixel(*decodeProgram(outside), VulkanFragmentProbe::Inputs{}, nullptr, 0, {}).colorValid);
+}
+
+TEST(VulkanVertexTest, SizeQueryReportsTheRequestedLevel)
+{
+    using namespace Core::Gfx;
+    // R0.xy = GET_TEXTURE_RESINFO(level R1.x), converted to float and exported.
+    constexpr unsigned last = 1u << 31, convert = 16u | (OP2_INT_TO_FLT << 7) | (2u << 21);
+    const auto program = decodeProgram({6, CF_TEX << 23, 4, (8u << 26) | (1u << 18), 60u | (1u << 13) | (1u << 15), (CF_EXP << 23) | 0x688u,
+                                        (2u << 13) | (2u << 15), (CF_EXP_DONE << 23) | (1u << 21) | 0xB08u, // R2.xy01
+                                        last, convert, // slot 4 and 5: overwritten R0.x/R0.y conversions
+                                        last | (1u << 10), convert | (1u << 29),
+                                        4u | (1u << 16), 0xF01F9000u, 0u, 0u});
+    const auto vs = lowerVertexShader(*program);
+    ASSERT_TRUE(vs) << vs.error;
+    ASSERT_EQ(vs.textures.size(), 1u);
+    EXPECT_TRUE(vs.textures[0].sizeQuery);
+    EXPECT_FALSE(vs.readsVertexIndex);
+    const std::array arrays{TextureType::TwoDArray};
+    EXPECT_FALSE(lowerVertexShader(*program, arrays)); // Only plain 2D views are modeled.
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    const auto ps = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    // Scaled down by the export's 8-bit target: a 1x1 result reads 255, 0 reads 0.
+    std::array<RasterDraw::Vertex, 2> vertices{};
+    vertices[0].inputs[0] = {std::bit_cast<float>(2u), 0, 0, 1};
+    vertices[1].inputs[0] = {std::bit_cast<float>(3u), 0, 0, 1};
+    std::vector<std::uint8_t> pixels(4 * 4 * 4, 255), target(4, 42);
+    for (unsigned k = 0; k < 2; ++k) {
+        RasterDraw draw{ps, std::span(vertices).subspan(k, 1), {}, {}, target, 1, 1, 1, {0, 0, 1, 1}, 15, {}};
+        RasterDraw::Texture texture{};
+        texture.binding = vs.textures[0];
+        texture.binding.binding += 17;
+        texture.width = texture.height = 4;
+        texture.texel = [](unsigned, unsigned) { return std::array<float, 4>{}; };
+        texture.unorm8 = pixels;
+        texture.unorm8Pitch = 4;
+        texture.unorm8Map = 0x00010203;
+        texture.sourceMipCount = texture.viewLevels = 3; // 4x4, 2x2, 1x1
+        draw.textures = {&texture, 1};
+        draw.topology = RasterDraw::Topology::Points;
+        auto positioned = vs;
+        const auto at = positioned.source.find("float divisor=");
+        ASSERT_NE(at, std::string::npos);
+        positioned.source.insert(at, "position=vec4(0.0,0.0,0.0,1.0);\n");
+        positioned.sourceHash = 0;
+        draw.vertexStage.shader = std::make_shared<VertexShader>(positioned);
+        draw.vertexStage.viewport = {0, 0, 1, 1, 0, 1};
+        draw.vertexStage.inputParams[0] = 0;
+        draw.vertexStage.inputCount = 1;
+        VulkanRasterBackend backend(true, true);
+        const auto result = backend.render(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        EXPECT_EQ(result->rgba[0], k ? 0 : 255);
+        EXPECT_EQ(result->rgba[1], k ? 0 : 255);
+    }
+}
+
+TEST(LatteLoweringTest, IntegerMinMaxCompareBitPatterns)
+{
+    // The bits of -1.0 are the smaller signed integer but the larger unsigned one.
+    std::vector<std::uint32_t> words{2, (8u << 26) | (3u << 18), 1u << 15, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u};
+    constexpr std::array ops{OP2_MAX_INT, OP2_MIN_INT, OP2_MAX_UINT, OP2_MIN_UINT};
+    for (unsigned c = 0; c < 4; ++c) {
+        words.push_back((1u << 23) | (c == 3 ? 1u << 31 : 0u)); // R0.x, R0.y
+        words.push_back((ops[c] << 7) | 16u | (1u << 21) | (c << 29));
+    }
+    const auto program = decodeProgram(words);
+    const auto shader = lowerFragmentShader(*program);
+    ASSERT_TRUE(shader) << shader.error;
+    VulkanFragmentProbe::Inputs inputs{};
+    inputs[0] = {-1.f, 2.f, 0.f, 0.f};
+    const auto reference = Core::Gfx::LatteVsInterp::runPixel(*program, inputs, nullptr, 0, {});
+    ASSERT_TRUE(reference.colorValid);
+    EXPECT_EQ(reference.color, (std::array{2.f, -1.f, -1.f, 2.f}));
+    ASSERT_NO_FATAL_FAILURE(compareNativeControlFlow(*program, inputs, reference.color));
 }
 
 TEST(LatteLoweringTest, MalformedLoopsAndJumpsAcrossLoopsRemainFallback)

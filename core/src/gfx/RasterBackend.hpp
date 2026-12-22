@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -93,6 +94,7 @@ namespace Core::Gfx {
                     // Original guest resource, independent of the base-only upload.
                     // Zero mip count means unknown, so it cannot prove LOD invariance.
                     unsigned sourceMipCount{}, sourceFirstMip{};
+                    unsigned viewLevels{1}; // levels a shader's size query reports
                     // Little-endian packed unsigned HDR texels, before component mapping.
                     std::span<const std::uint8_t> r11g11b10Bytes;
                     unsigned r11g11b10Pitch{};
@@ -206,10 +208,28 @@ namespace Core::Gfx {
                     unsigned function{7};
                     float reference{};
             } alphaTest;
+            // One guest draw with several color targets arrives as `count` consecutive passes that
+            // differ only by color target. A backend may render them as one pass with `shader`,
+            // which exports pass i to output location i; each pass still returns its own result.
+            struct SplitPass {
+                    std::shared_ptr<const Latte::FragmentShader> shader;
+                    unsigned index{}, count{};
+            } split;
     };
 
     // Owns all data/resources needed after renderDeferred returns. Materialization
     // is idempotent, and a failed/incomplete readback never becomes a valid surface.
+    // A copy of a rendered target under way on the GPU: later draws may overwrite the target.
+    // Usable from any single thread, unlike the ticket that started it.
+    class StagedReadback {
+        public:
+            virtual ~StagedReadback() = default;
+            // Whether the pixels arrived, waiting for them for at most `timeout`.
+            virtual bool ready(std::chrono::nanoseconds timeout) = 0;
+            // Waits for the rows, at the target's pitch; bytes past its width are unspecified.
+            virtual std::span<const std::uint8_t> pixels() = 0;
+    };
+
     class RasterReadback {
         public:
             RasterReadback(std::size_t bytes, std::function<std::vector<std::uint8_t>()> read, std::shared_ptr<const RasterImage> image = {}) :
@@ -220,6 +240,10 @@ namespace Core::Gfx {
             }
             std::size_t size() const { return m_size; }
             const std::shared_ptr<const RasterImage> &image() const { return m_image; }
+            void setStage(std::function<std::shared_ptr<StagedReadback>()> stage) { m_stage = std::move(stage); }
+            // Starts copying the current version without waiting for it, or returns null when the
+            // backend cannot or the bytes are already here.
+            std::shared_ptr<StagedReadback> stage() const { return m_stage && m_read ? m_stage() : nullptr; }
             const std::vector<std::uint8_t> &resolve()
             {
                 if (m_error)
@@ -243,6 +267,7 @@ namespace Core::Gfx {
         private:
             std::size_t m_size;
             std::function<std::vector<std::uint8_t>()> m_read;
+            std::function<std::shared_ptr<StagedReadback>()> m_stage;
             std::vector<std::uint8_t> m_pixels;
             std::exception_ptr m_error;
             std::shared_ptr<const RasterImage> m_image;

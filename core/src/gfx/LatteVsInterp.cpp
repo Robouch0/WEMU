@@ -550,6 +550,18 @@ namespace Core::Gfx {
                                 case OP2_SUB_INT:
                                     v = fromU32(asU32(a) - asU32(b));
                                     break;
+                                case OP2_MAX_INT:
+                                    v = std::int32_t(asU32(a)) >= std::int32_t(asU32(b)) ? a : b;
+                                    break;
+                                case OP2_MIN_INT:
+                                    v = std::int32_t(asU32(a)) <= std::int32_t(asU32(b)) ? a : b;
+                                    break;
+                                case OP2_MAX_UINT:
+                                    v = asU32(a) >= asU32(b) ? a : b;
+                                    break;
+                                case OP2_MIN_UINT:
+                                    v = asU32(a) <= asU32(b) ? a : b;
+                                    break;
                                 case OP2_ASHR:
                                     v = fromU32(static_cast<std::uint32_t>(static_cast<std::int32_t>(asU32(a)) >> (asU32(b) & 31u)));
                                     break;
@@ -722,8 +734,23 @@ namespace Core::Gfx {
                         return {};
                     activeStack[activeDepth++] = active;
                 }
+                const bool entered = active;
                 if (active && !runAluClause(addr, count))
                     return {};
+                // ALU_CONTINUE/ALU_BREAK: PUSH, ALU, ELSE, CONTINUE/BREAK, POP. Only a lane that
+                // the clause's predicate turned off leaves the iteration or the loop.
+                if (kind == 0xD || kind == 0xE) {
+                    if (!loopDepth)
+                        return {};
+                    if (entered && !active) {
+                        const auto &loop = loops[loopDepth - 1];
+                        active = loop.active;
+                        activeDepth = loop.depth;
+                        cf = kind == 0xD ? loop.end - 1 : loop.end;
+                        loopDepth -= kind == 0xE;
+                    }
+                    continue;
+                }
                 if (kind == 0xA) // ALU_POP_AFTER
                     popActive(1);
                 else if (kind == 0xB) // ALU_POP2_AFTER

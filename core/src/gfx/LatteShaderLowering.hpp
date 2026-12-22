@@ -23,7 +23,9 @@ namespace Core::Gfx::Latte {
             bool gather{};
             bool borderSample{}; // Ordinary 2D filtering with a programmable border.
             bool comparison{};
+            bool sizeQuery{}; // GET_TEXTURE_RESINFO: sampling.w carries the view's level count.
             bool derivativeLod{}; // SAMPLE coordinates proven available across the whole quad.
+            bool operator==(const TextureBinding &) const = default;
     };
 
     struct FragmentShader {
@@ -53,6 +55,7 @@ namespace Core::Gfx::Latte {
             std::vector<UniformReference> uniforms;
             struct UniformBuffer {
                     unsigned bank{}, first{}, count{}; // contiguous slots in u.k for dynamic VTX_FETCH
+                    bool operator==(const UniformBuffer &) const = default;
             };
             std::vector<UniformBuffer> uniformBuffers;
             unsigned parameterMask{};
@@ -90,6 +93,10 @@ namespace Core::Gfx::Latte {
     // execution or implicit derivatives prevent native replay.
     FragmentShader lowerReferenceColor(const Program &program, std::span<const TextureType> resourceTypes, unsigned colorExport,
                                        unsigned positionRegister);
+    // Every listed color slot at once, the n-th one at output location n: the passes
+    // lowerFragmentShader(), or lowerReferenceColor(), would run one by one. Refused unless all exports share one lane mask.
+    [[nodiscard]] FragmentShader lowerColorExports(const Program &program, std::span<const TextureType> resourceTypes, std::span<const unsigned> slots,
+                                                   unsigned positionRegister = 32, bool scalarReference = false);
     struct VertexShader : FragmentShader {};
     using UniformBufferWindows = std::array<unsigned, 16>;
     // Compute form of an unmasked, uniform-buffer-only vertex stream-output pass.
@@ -99,6 +106,10 @@ namespace Core::Gfx::Latte {
     // bufferWindow: vectors per dynamically indexed uniform block (0: the shared default budget).
     VertexShader lowerVertexShader(const Program &program, std::span<const TextureType> resourceTypes = {}, unsigned bufferWindow = 0,
                                    const UniformBufferWindows &bufferWindows = {});
+    // Variant of a program that reads its vertex index, taking it from compact attribute
+    // `slot` (as a float) so that indexed draws may renumber their vertices. The register
+    // preloaded from that slot keeps its reference default.
+    VertexShader withVertexIndexAttribute(const VertexShader &shader, unsigned slot);
     class VertexShaderCache {
         public:
             std::shared_ptr<const VertexShader> get(const std::vector<std::uint32_t> &words, unsigned bufferWindow = 0,
