@@ -593,6 +593,9 @@ namespace Core::Gfx {
             // floatTexels: component-mapped RGBA32F texels of a non-RGBA8 color format, in `floating`.
             std::shared_ptr<DecodedTexture> decodedTexture(const Surface &surface, bool blocksOnly = false, bool floatTexels = false);
             // `renderedSlices` is set when a slice came from a render target instead of guest memory.
+            // One Z slice of a volume as a 2D surface naming the pixels drawn to it. Thick tiles mix the
+            // guest bytes of four slices: only slicedElementOffset() on the volume locates those.
+            static std::optional<Surface> volumeSlice(const Surface &volume, unsigned slice);
             std::vector<float> volumeTexels(const Surface &surface, bool *renderedSlices = nullptr) const;
 
             ClearColor m_clear{0.0f, 0.0f, 0.0f, 1.0f}; // RGBA, 0..1

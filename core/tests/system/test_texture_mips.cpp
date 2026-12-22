@@ -77,6 +77,7 @@ TEST(LatteTextureTest, R600CubeMipLayoutsKeepPaddedSlicesAndStorageSizes)
     EXPECT_FALSE(latteSurfaceLayout(32, 16, 6, 0x816, 3, 4, 0));
     EXPECT_FALSE(latteSurfaceLayout(32, 32, 5, 0x816, 3, 4, 0));
     EXPECT_FALSE(latteSurfaceLayout(32, 32, 6, 0x816, 3, 7, 0));
+    EXPECT_FALSE(latteSurfaceLayout(32, 32, 6, 0x816, 5, 3, 0));
     EXPECT_FALSE(latteSurfaceLayout(8192, 8192, 2048, 0x823, 5, 4, 0));
 }
 

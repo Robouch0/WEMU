@@ -1227,9 +1227,7 @@ namespace {
         const auto read = [&](std::uint32_t offset) { return cpu.m_memory.read<std::uint32_t>(surface + offset); };
         const std::uint32_t dim = read(0), width = read(SURF_WIDTH), height = read(SURF_HEIGHT), format = read(SURF_FORMAT);
         const std::uint32_t depth = std::max(1u, read(SURF_DEPTH));
-        // Only the base level of thin 3D images has a constant slice stride here.
-        const bool volume = dim == 2 && !level && (read(0x30) <= 2 || read(0x30) == 16);
-        if (read(0x18) || (!volume && dim != 1 && dim != 3 && dim != 5) || level >= std::max(1u, read(0x10)) || level > 13 || !width || !height ||
+        if (read(0x18) || (dim != 1 && dim != 2 && dim != 3 && dim != 5) || level >= std::max(1u, read(0x10)) || level > 13 || !width || !height ||
             width > 8192 || height > 8192)
             return {};
         SurfaceLevel result{0, read(SURF_IMAGE_SIZE), dim == 1 ? 1 : depth, 0, 0, read(SURF_PITCH), read(0x30)};
@@ -1243,7 +1241,8 @@ namespace {
             result.pitch = layout->pitch;
             result.tileMode = layout->tileMode;
             result.slices = dim == 1 ? 1 : layout->depth; // Cube mips can pad storage to more than six slices.
-        }
+        } else if (Core::Gfx::thickTiles(result.tileMode))
+            result.slices = alignUp(result.slices, 4);
         if (result.sliceSize % result.slices)
             return {};
         result.sliceSize /= result.slices;
@@ -1288,20 +1287,32 @@ namespace {
         cpu.m_gpr[3] = macro && level < ((swizzle >> 16) & 0xFF) ? swizzle & 0xFF00 : 0;
     }
 
-    // One mip level and slice of a surface in guest memory, ready to address element by element.
+    // One slice of a mip level in guest memory, ready to address element by element. `address` and
+    // `size` cover the slice, or the whole level when its thick tiles mix the bytes of four slices.
     struct SurfacePlane {
-            std::uint32_t address, size, width, height, pitch, tileMode, swizzle;
+            std::uint32_t address, size, width, height, pitch, tileMode, swizzle, slice, sliceSize;
+            std::uint64_t offset(std::uint32_t x, std::uint32_t y, std::uint32_t bytes) const
+            {
+                return Core::Gfx::slicedElementOffset(x, y, slice, pitch, sliceSize, bytes * 8, tileMode, swizzle);
+            }
     };
 
     std::optional<SurfacePlane> surfacePlane(Core::Interpreter &cpu, std::uint32_t surface, std::uint32_t level, std::uint32_t slice)
     {
         const auto layout = surfaceLevel(cpu, surface, level);
-        if (!layout || (layout->tileMode > 2 && layout->tileMode != 4 && layout->tileMode != 16) || slice >= layout->slices)
+        if (!layout || (layout->tileMode > 4 && layout->tileMode != 7 && layout->tileMode != 16) || slice >= layout->slices)
             return {};
+        const bool thick = Core::Gfx::thickTiles(layout->tileMode);
         const std::uint64_t base = cpu.m_memory.read<std::uint32_t>(surface + (level ? 0x2C : 0x24));
-        const std::uint64_t address = base + layout->offset + std::uint64_t(layout->sliceSize) * slice;
-        SurfacePlane plane{std::uint32_t(address), layout->sliceSize, layout->width, layout->height, layout->pitch, layout->tileMode,
-                           cpu.m_memory.read<std::uint32_t>(surface + 0x34)};
+        const std::uint64_t address = base + layout->offset + (thick ? 0 : std::uint64_t(layout->sliceSize) * slice);
+        SurfacePlane plane{std::uint32_t(address), layout->sliceSize * (thick ? layout->slices : 1), layout->width, layout->height,   layout->pitch,
+                           layout->tileMode,       cpu.m_memory.read<std::uint32_t>(surface + 0x34), slice,         layout->sliceSize};
+        // The same bytes as slicedElementOffset() gives from the start of the level.
+        if (!thick) {
+            if (plane.tileMode == 4)
+                plane.swizzle = (plane.swizzle & ~0x700u) | (((((plane.swizzle >> 8) & 7) + slice * 2) & 7) << 8);
+            plane.slice = 0;
+        }
         if (!base || !plane.size || plane.pitch < plane.width || address + plane.size > 0x100000000ull || !cpu.m_memory.hostPtr(plane.address) ||
             !cpu.m_memory.hostPtr(plane.address + plane.size - 1))
             return {};
@@ -1333,17 +1344,14 @@ namespace {
             return;
         }
         const std::uint32_t width = std::min(from->width, to->width), height = std::min(from->height, to->height);
-        const auto offset = [&](const SurfacePlane &plane, std::uint32_t x, std::uint32_t y) {
-            return Core::Gfx::tiledElementOffset(x, y, plane.pitch, bytes * 8, plane.tileMode, plane.swizzle);
-        };
         const auto *source = cpu.m_memory.hostPtr(from->address);
         auto *dest = cpu.m_memory.hostPtr(to->address);
         // Validate the complete transfer before writing; stage elements so overlapping images work.
         std::vector<std::uint8_t> elements(std::size_t(width) * height * bytes);
         for (std::uint32_t y = 0; y < height; y++) {
             for (std::uint32_t x = 0; x < width; x++) {
-                const std::uint32_t in = offset(*from, x, y), out = offset(*to, x, y);
-                if (std::uint64_t(in) + bytes > from->size || std::uint64_t(out) + bytes > to->size) {
+                const auto in = from->offset(x, y, bytes), out = to->offset(x, y, bytes);
+                if (in + bytes > from->size || out + bytes > to->size) {
                     Utils::Log::error("[GX2COPY] layout exceeds image allocation at {},{}", x, y);
                     return;
                 }
@@ -1352,7 +1360,7 @@ namespace {
         }
         for (std::uint32_t y = 0; y < height; y++)
             for (std::uint32_t x = 0; x < width; x++)
-                std::memcpy(dest + offset(*to, x, y), elements.data() + (std::size_t(y) * width + x) * bytes, bytes);
+                std::memcpy(dest + to->offset(x, y, bytes), elements.data() + (std::size_t(y) * width + x) * bytes, bytes);
     }
 
     void gx2_CalcTVSize(Core::Interpreter &cpu)
@@ -1439,13 +1447,14 @@ namespace {
             cpu.m_memory.write<std::uint32_t>(s + SURF_IMAGE_SIZE, imageSize);
             cpu.m_memory.write<std::uint32_t>(s + SURF_MIPMAP_SIZE, 0);
             cpu.m_memory.write<std::uint32_t>(s + SURF_ALIGNMENT, surfaceAlign);
-            if (!aa && (dim == 1 || dim == 3 || dim == 5) && !(use & 8u)) {
-                // Keep established base layouts for 2D/array resources. Cube
+            if (!aa && (dim == 1 || dim == 2 || dim == 3 || dim == 5) && !(use & 8u)) {
+                // Keep established base layouts for 2D/array resources. Cube and volume
                 // layouts and every smaller mip use the shared Latte calculator.
-                const auto levels = std::min(std::max(1u, mipLevels), unsigned(std::bit_width(std::max(rawWidth, rawHeight))));
+                const auto levels =
+                        std::min(std::max(1u, mipLevels), unsigned(std::bit_width(std::max({rawWidth, rawHeight, dim == 2 ? depth : 1u}))));
                 bool valid = levels != 0;
                 auto actualTile = tileMode;
-                if (dim == 3) {
+                if (dim == 2 || dim == 3) {
                     const auto base = Core::Gfx::latteSurfaceLayout(rawWidth, rawHeight, depth, format, dim, tileMode, 0, use);
                     if (!base)
                         valid = false;
@@ -1458,14 +1467,15 @@ namespace {
                 }
                 std::array<std::uint32_t, 13> offsets{};
                 std::uint64_t mipBytes = 0;
-                unsigned transition = actualTile == 4 ? 13 : 0;
+                const auto macroTiled = [](unsigned tile) { return tile == 4 || tile == 7; };
+                unsigned transition = macroTiled(actualTile) ? 13 : 0;
                 for (unsigned level = 1; valid && level < levels; ++level) {
                     const auto mip = Core::Gfx::latteSurfaceLayout(rawWidth, rawHeight, depth, format, dim, actualTile, level, use);
                     if (!mip) {
                         valid = false;
                         break;
                     }
-                    if (actualTile == 4 && mip->tileMode < 4 && transition == 13)
+                    if (macroTiled(actualTile) && !macroTiled(mip->tileMode) && transition == 13)
                         transition = level;
                     if (level == 1) {
                         const auto offset = (std::uint64_t(imageSize) + mip->alignment - 1) / mip->alignment * mip->alignment;

@@ -97,4 +97,31 @@ namespace Core::Gfx {
                (totalOffset & groupMask);
     }
 
+    // Thick tiles (1D_TILED_THICK and 2D_TILED_THICK) hold four Z slices of a volume.
+    constexpr bool thickTiles(std::uint32_t tileMode) { return tileMode == 3 || tileMode == 7; }
+
+    // An element of a slice of an array or volume, from the start of its image. sliceBytes is the
+    // image size over its padded slice count.
+    inline std::uint64_t slicedElementOffset(std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t pitch, std::uint64_t sliceBytes,
+                                             std::uint32_t bpp, std::uint32_t tileMode, std::uint32_t surfSwizzle)
+    {
+        // Macro tiled slices (of four slices for thick tiles) rotate the bank and pipe selection.
+        const auto rotated = [&](std::uint32_t tile) { return (surfSwizzle & ~0x700u) | (((((surfSwizzle >> 8) & 7) + tile * 2) & 7) << 8); };
+        if (!thickTiles(tileMode))
+            return z * sliceBytes + tiledElementOffset(x, y, pitch, bpp, tileMode, tileMode == 4 ? rotated(z) : surfSwizzle);
+        const std::uint32_t element = (pixelIndexInMicroTile(x & 7, y & 7, bpp) | ((z & 3) << 6)) * bpp / 8, layer = z >> 2;
+        const std::uint64_t layerStart = layer * sliceBytes * 4;
+        const std::uint32_t microTileBytes = 64 * 4 * bpp / 8;
+        if (tileMode == 3)
+            return layerStart + std::uint64_t((y >> 3) * (pitch >> 3) + (x >> 3)) * microTileBytes + element;
+        // Two pipes and four banks: a macro tile is 32x16 elements, spread over the eight of them in
+        // 256-byte groups.
+        const auto swizzle = (rotated(layer) >> 8) & 7;
+        const std::uint32_t pipe = ((y >> 3) ^ (x >> 3)) & 1, bank = (((y >> 5) ^ (x >> 3)) & 1) | ((((y >> 4) ^ (x >> 4)) & 1) << 1);
+        const std::uint32_t group = (pipe | (bank << 1)) ^ swizzle;
+        const std::uint64_t macroTile = std::uint64_t((x >> 5) + (pitch >> 5) * (y >> 4)) * microTileBytes * 8;
+        const std::uint64_t offset = element + ((layerStart + macroTile) >> 3);
+        return ((offset & ~std::uint64_t(255)) << 3) | (group << 8) | (offset & 255);
+    }
+
 } // namespace Core::Gfx

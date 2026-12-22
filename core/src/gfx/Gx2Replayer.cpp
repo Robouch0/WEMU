@@ -1398,12 +1398,9 @@ namespace Core::Gfx {
                 return {};
             view = *selected;
         }
-        // Linear 3D attachments select independent Z slices, just like array
-        // layers. Thick tiling needs a separate address calculation.
-        if (view.dimension == 2 && (view.tileMode <= 1 || view.tileMode == 16) && view.sliceCount == 1) {
-            view.dimension = 5;
-            return arraySlice(view, 0).value_or(Surface{});
-        }
+        // 3D attachments select independent Z slices, just like array layers.
+        if (view.dimension == 2 && view.sliceCount == 1)
+            return volumeSlice(view, view.firstSlice).value_or(Surface{});
         // Cube attachments select one 2D face using the same slice layout.
         if (view.dimension == 3 && view.width == view.height && view.depth && view.depth % 6 == 0)
             view.dimension = 5;
@@ -2117,17 +2114,35 @@ namespace Core::Gfx {
         return result;
     }
 
+    std::optional<Gx2Replayer::Surface> Gx2Replayer::volumeSlice(const Surface &volume, unsigned slice)
+    {
+        const auto layers = thickTiles(volume.tileMode) ? (std::uint64_t(volume.depth) + 3) & ~3ull : volume.depth;
+        if (!volume.imagePtr || !volume.imageSize || !volume.depth || slice >= volume.depth || volume.imageSize % layers ||
+            volume.pitch < volume.width || std::uint64_t(volume.imagePtr) + volume.imageSize > 0x100000000ull)
+            return {};
+        auto view = volume;
+        view.imageSize = std::uint32_t(volume.imageSize / layers);
+        view.imagePtr += slice * view.imageSize;
+        view.dimension = 1;
+        view.depth = 1;
+        view.firstSlice = 0;
+        view.sliceCount = 1;
+        if (volume.tileMode == 4) // macro tiled slices rotate the bank and pipe selection
+            view.swizzle = (volume.swizzle & ~0x700u) | (((((volume.swizzle >> 8) & 7) + slice * 2) & 7) << 8);
+        return view;
+    }
+
     // Component-mapped RGBA32F texels of a 3D texture's base level, slice-major. Empty when
-    // the format or tiling is not decoded (thick tiling, compressed volumes).
+    // the format or tiling is not decoded (most compressed volumes).
     std::vector<float> Gx2Replayer::volumeTexels(const Surface &surface, bool *renderedSlices) const
     {
         const auto format = surface.format & 0x3F;
-        const bool linear = surface.tileMode <= 1 || surface.tileMode == 16;
-        const bool bc4 = linear && surface.format == 0x34;
+        const bool bc4 = surface.format == 0x34;
+        const auto layers = thickTiles(surface.tileMode) ? (std::uint64_t(surface.depth) + 3) & ~3ull : surface.depth;
         if (!m_mem || !surface.imagePtr || !surface.width || !surface.height || !surface.depth || surface.depth > 256 || surface.firstMip ||
-            surface.pitch < (bc4 ? (surface.width - 1) / 4 + 1 : surface.width) || !surface.imageSize || surface.imageSize % surface.depth ||
+            surface.pitch < (bc4 ? (surface.width - 1) / 4 + 1 : surface.width) || !surface.imageSize || surface.imageSize % layers ||
             std::uint64_t(surface.width) * surface.height * surface.depth > 4ull * 1024 * 1024 ||
-            (!linear && surface.tileMode != 2 && surface.tileMode != 4) ||
+            (surface.tileMode > 4 && surface.tileMode != 7 && surface.tileMode != 16) ||
             (!bc4 && surface.format != 1 && format != 0x16 && format != 0x1A && format != 0x06 && format != 0x20))
             return {};
         const auto *base = m_mem->hostPtr(surface.imagePtr);
@@ -2146,30 +2161,20 @@ namespace Core::Gfx {
             return std::ldexp(1.0f + fraction, int(exponent) - 15);
         };
         const unsigned elementBytes = format == 1 ? 1 : (bc4 || format == 0x20) ? 8 : 4;
-        const std::uint32_t stride = surface.imageSize / surface.depth;
+        const auto stride = std::uint32_t(surface.imageSize / layers);
         std::vector<float> texels(std::size_t(surface.width) * surface.height * surface.depth * 4);
         for (unsigned z = 0; z < surface.depth; ++z) {
-            auto swizzle = surface.swizzle;
-            if (surface.tileMode == 4)
-                swizzle = (swizzle & ~0x700u) | (((((swizzle >> 8) & 7) + z * 2) & 7) << 8);
-            auto slice = surface;
-            slice.imagePtr += z * stride;
-            slice.imageSize = stride;
-            slice.dimension = 1;
-            slice.depth = 1;
-            slice.firstSlice = 0;
-            slice.sliceCount = 1;
-            slice.swizzle = swizzle;
-            const auto *rendered = findViewBacking(slice);
+            const auto slice = volumeSlice(surface, z);
+            const auto *rendered = slice ? findViewBacking(*slice) : nullptr;
+            // Thick tiles mix the bytes of four slices.
+            const auto end = thickTiles(surface.tileMode) ? surface.imageSize : (z + 1) * stride;
             if (rendered && renderedSlices)
                 *renderedSlices = true;
             for (unsigned y = 0; y < surface.height; ++y)
                 for (unsigned x = 0; x < surface.width; ++x) {
-                    const std::uint64_t offset =
-                            std::uint64_t(z) * stride + (bc4 ? (std::uint64_t(y / 4) * surface.pitch + x / 4) * elementBytes
-                                                                : linear ? (std::uint64_t(y) * surface.pitch + x) * elementBytes
-                                                                : tiledElementOffset(x, y, surface.pitch, elementBytes * 8, surface.tileMode, swizzle));
-                    if (offset + elementBytes > std::uint64_t(z + 1) * stride)
+                    const auto offset = slicedElementOffset(bc4 ? x / 4 : x, bc4 ? y / 4 : y, z, surface.pitch, stride, elementBytes * 8,
+                                                            surface.tileMode, surface.swizzle);
+                    if (offset + elementBytes > end)
                         return {};
                     const std::uint32_t word = elementBytes == 1 ? base[offset] :
                             base[offset] | (base[offset + 1] << 8) | (base[offset + 2] << 16) | (std::uint32_t(base[offset + 3]) << 24);

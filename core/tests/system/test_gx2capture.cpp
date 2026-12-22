@@ -5468,6 +5468,143 @@ TEST_F(Gx2SceneTest, FetchShadersLoadedOverFreedOnesReplaceTheirLayout)
     EXPECT_EQ(format(), 0x0Du);
 }
 
+TEST_F(Gx2SceneTest, ThickVolumesAreSampledCopiedAndDrawnSliceBySlice)
+{
+    using namespace Core::Gfx;
+    constexpr unsigned LINEAR = 0x28020000, VOLUME = 0x28021000, SAMPLER = 0x28022000, SLICE = 0x28023000, LINEAR_IMAGE = 0x28100000,
+                       IMAGE = 0x28200000;
+    // Samples resource 0 at the interpolated color.
+    const std::vector<unsigned> sample{
+            2, 1u << 23, 0, DONE | 0x688u, 0x10u, (1u << 12) | (2u << 15) | (3u << 18) | (0xFu << 28), (1u << 23) | (2u << 26) | (3u << 29), 0};
+    for (const unsigned size: {8u, 32u}) { // micro and macro tiles
+        SCOPED_TRACE(size);
+        begin(vertexProgram({}, 2), sample, 2);
+        const auto volume = [&](unsigned address, unsigned tile, unsigned image) {
+            surface(address, image, 0, size, size, 0, tile);
+            cpu->m_memory.write<unsigned>(address, 2);
+            cpu->m_memory.write<unsigned>(address + 0xC, 8);
+            record("GX2CalcSurfaceSizeAndAlignment", {address});
+            cpu->m_memory.write<unsigned>(address + 0x74, 0);
+            cpu->m_memory.write<unsigned>(address + 0x78, 0);
+            cpu->m_memory.write<unsigned>(address + 0x7C, 1);
+            cpu->m_memory.write<unsigned>(address + 0x80, 8);
+            cpu->m_memory.write<unsigned>(address + 0x84, 0x00010203);
+        };
+        volume(LINEAR, 16, LINEAR_IMAGE);
+        volume(VOLUME, 0, IMAGE);
+        EXPECT_EQ(cpu->m_memory.read<unsigned>(VOLUME + 0x30), size == 8 ? 3u : 7u);
+        const auto texel = [&](unsigned x, unsigned y, unsigned z) { return std::array{x * 7 + 1, y * 5 + 2, z * 20 + 3}; };
+        for (unsigned z = 0; z < 8; ++z)
+            for (unsigned y = 0; y < size; ++y)
+                for (unsigned x = 0; x < size; ++x) {
+                    const auto c = texel(x, y, z);
+                    cpu->m_memory.write<unsigned>(LINEAR_IMAGE + ((z * size + y) * size + x) * 4, c[0] << 24 | c[1] << 16 | c[2] << 8 | 255);
+                }
+        for (unsigned z = 0; z < 8; ++z)
+            record("GX2CopySurface", {LINEAR, 0, z, VOLUME, 0, z});
+        for (unsigned i = 0; i < 12; i += 4)
+            cpu->m_memory.write<unsigned>(SAMPLER + i, 0);
+        const auto draw = [&](unsigned z) {
+            // Off the texel edges, where the CPU and the GPU may round differently.
+            const auto w = (float(z) + .5f) / 8, near = 1.f / 64, far = 2 + near;
+            floats(VERTICES, {-1, 1, 0, 1, near, near, w, 1, 3, 1, 0, 1, far, near, w, 1, -1, -3, 0, 1, near, far, w, 1});
+            fetch({0, 0, 0, 0x813, 0, 0, 0x00010203, 3, 1, 0, 16, 0x813, 0, 0, 0x00010203, 3});
+            record("GX2SetAttribBuffer", {0, 96, 32, VERTICES});
+            record("GX2SetPixelTexture", {VOLUME, 0});
+            record("GX2SetPixelSampler", {SAMPLER, 0});
+            record("GX2DrawEx", {4, 3, 0, 1});
+            present();
+        };
+        for (const unsigned z: {0u, 1u, 3u, 6u}) {
+            SCOPED_TRACE(z);
+            target();
+            draw(z);
+            const auto replayer = replayBoth(1);
+            for (unsigned y = 0; y < 8; ++y)
+                for (unsigned x = 0; x < 8; ++x)
+                    ASSERT_EQ(pixel(*replayer, x, y), texel((2 * x + 1) * size / 16, (2 * y + 1) * size / 16, z)) << x << ',' << y;
+        }
+        // Slices are also color attachments.
+        for (unsigned word = 0; word < 0x9C; word += 4)
+            cpu->m_memory.write<unsigned>(SLICE + word, word < 0x74 ? cpu->m_memory.read<unsigned>(VOLUME + word) : 0);
+        cpu->m_memory.write<unsigned>(SLICE + 0x7C, 1);
+        target();
+        for (const unsigned z: {5u, 6u}) {
+            cpu->m_memory.write<unsigned>(SLICE + 0x78, z);
+            cpu->m_fpr[1] = z == 5;
+            cpu->m_fpr[2] = z == 6;
+            cpu->m_fpr[3] = 0;
+            cpu->m_fpr[4] = 1;
+            record("GX2ClearColor", {SLICE});
+        }
+        draw(6);
+        EXPECT_EQ(pixel(*replayBoth(1), 3, 3), (std::array{0u, 255u, 0u}));
+    }
+}
+
+TEST_F(Gx2SceneTest, VolumeMipLevelsSurviveACopyThroughThickTiles)
+{
+    constexpr unsigned STAGING = 0x28020000, VOLUME = 0x28021000, BACK = 0x28022000;
+    for (const auto &[format, block, bytes]: {std::array{1u, 1u, 1u}, std::array{0x34u, 4u, 8u}}) {
+        SCOPED_TRACE(format);
+        const auto volume = [&](unsigned address, unsigned tile, unsigned image) {
+            surface(address, 0, 0, 32, 32, 0, tile);
+            cpu->m_memory.write<unsigned>(address, 2);
+            cpu->m_memory.write<unsigned>(address + 0xC, 32);
+            cpu->m_memory.write<unsigned>(address + 0x10, 6);
+            cpu->m_memory.write<unsigned>(address + 0x14, format);
+            record("GX2CalcSurfaceSizeAndAlignment", {address});
+            cpu->m_memory.write<unsigned>(address + 0x24, image);
+            cpu->m_memory.write<unsigned>(address + 0x2C, image + 0x80000);
+        };
+        volume(STAGING, 16, 0x28100000);
+        volume(VOLUME, 0, 0x28200000);
+        volume(BACK, 16, 0x28300000);
+        EXPECT_EQ(cpu->m_memory.read<unsigned>(VOLUME + 0x30), 7u);
+        ASSERT_EQ(cpu->m_memory.read<unsigned>(VOLUME + 0x10), 6u);
+        ASSERT_GT(cpu->m_memory.read<unsigned>(VOLUME + 0x28), 0u);
+        const auto image = cpu->m_memory.read<unsigned>(STAGING + 0x20), mips = cpu->m_memory.read<unsigned>(STAGING + 0x28);
+        ASSERT_EQ(image, 32 / block * 32 / block * 32 * bytes);
+        ASSERT_LE(cpu->m_memory.read<unsigned>(VOLUME + 0x20), 0x80000u);
+        for (const auto &[start, size]: {std::array{0u, image}, std::array{0x80000u, mips}})
+            for (unsigned i = 0; i < size; ++i) {
+                cpu->m_memory.write<std::uint8_t>(0x28100000 + start + i, std::uint8_t((i * 2654435761u + start) >> 24));
+                cpu->m_memory.write<std::uint8_t>(0x28300000 + start + i, 0);
+            }
+        for (unsigned level = 0; level < 6; ++level)
+            for (unsigned z = 0; z < 32u >> level; ++z)
+                record("GX2CopySurface", {STAGING, level, z, VOLUME, level, z});
+        for (unsigned level = 0; level < 6; ++level)
+            for (unsigned z = 0; z < 32u >> level; ++z)
+                record("GX2CopySurface", {VOLUME, level, z, BACK, level, z});
+        for (const auto &[start, size]: {std::array{0u, image}, std::array{0x80000u, mips}})
+            for (unsigned i = 0; i < size; ++i)
+                ASSERT_EQ(cpu->m_memory.read<std::uint8_t>(0x28300000 + start + i), cpu->m_memory.read<std::uint8_t>(0x28100000 + start + i))
+                        << start << '+' << i;
+    }
+}
+
+TEST_F(Gx2SceneTest, CopiedArraySlicesAreWhereTheGpuReadsThem)
+{
+    using namespace Core::Gfx;
+    // Macro tiled slices rotate their banks: a copy must land where the sampler looks.
+    constexpr unsigned LINEAR = 0x28020000, ARRAY = 0x28021000, LINEAR_IMAGE = 0x28100000, IMAGE = 0x28200000;
+    for (const auto &[address, tile, image]: {std::array{LINEAR, 16u, LINEAR_IMAGE}, std::array{ARRAY, 4u, IMAGE}}) {
+        surface(address, image, 0, 64, 32, 0, tile);
+        cpu->m_memory.write<unsigned>(address, 5);
+        cpu->m_memory.write<unsigned>(address + 0xC, 3);
+        record("GX2CalcSurfaceSizeAndAlignment", {address});
+    }
+    for (unsigned i = 0; i < 64 * 32 * 3; ++i)
+        cpu->m_memory.write<unsigned>(LINEAR_IMAGE + i * 4, i);
+    for (unsigned z = 0; z < 3; ++z)
+        record("GX2CopySurface", {LINEAR, 0, z, ARRAY, 0, z});
+    const auto pitch = cpu->m_memory.read<unsigned>(ARRAY + 0x3C), swizzle = cpu->m_memory.read<unsigned>(ARRAY + 0x34);
+    const auto sliceBytes = cpu->m_memory.read<unsigned>(ARRAY + 0x20) / 3;
+    for (unsigned i = 0; i < 64 * 32 * 3; ++i)
+        ASSERT_EQ(cpu->m_memory.read<unsigned>(IMAGE + slicedElementOffset(i % 64, i / 64 % 32, i / 2048, pitch, sliceBytes, 32, 4, swizzle)), i);
+}
+
 TEST_F(Gx2SceneTest, AlphaTestCutsTheDepthOfMaskedColorDraws)
 {
     // Color and alpha come from the vertices: alpha is 0 on the left half and 1 on the right.

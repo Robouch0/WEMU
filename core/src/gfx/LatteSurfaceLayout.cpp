@@ -61,8 +61,9 @@ namespace Core::Gfx {
                                                          unsigned tileMode, unsigned level, unsigned use)
     {
         if (!width || !height || !depth || width > 8192 || height > 8192 || depth > 2048 || level > 13 ||
-            (dimension != 1 && dimension != 3 && dimension != 5) || (dimension == 3 && (width != height || depth % 6)) ||
-            (tileMode != 0 && tileMode != 1 && tileMode != 2 && tileMode != 4 && tileMode != 16))
+            (dimension != 1 && dimension != 2 && dimension != 3 && dimension != 5) || (dimension == 3 && (width != height || depth % 6)) ||
+            (tileMode != 0 && tileMode != 1 && tileMode != 2 && tileMode != 4 && tileMode != 16 &&
+             (dimension != 2 || (tileMode != 3 && tileMode != 7))))
             return {};
         const auto hwFormat = format & 63u;
         const auto bytes = hwFormat == 1                                                                                                        ? 1u
@@ -77,6 +78,12 @@ namespace Core::Gfx {
             return {};
         width = std::max(1u, width >> level);
         height = std::max(1u, height >> level);
+        if (dimension == 2)
+            depth = std::max(1u, depth >> level);
+        // The default mode is macro tiled: with thick tiles for volumes, which color buffers cannot use.
+        const bool chosen = !tileMode;
+        if (chosen)
+            tileMode = dimension == 2 && !(use & 2u) ? 7 : 4;
         if (tileMode == 16) {
             if (hwFormat >= 0x31 && hwFormat <= 0x35) {
                 width = (width + 3) / 4;
@@ -96,7 +103,7 @@ namespace Core::Gfx {
         ADDR_COMPUTE_SURFACE_INFO_OUTPUT output{};
         input.size = sizeof(input);
         output.size = sizeof(output);
-        input.tileMode = static_cast<AddrTileMode>(tileMode ? tileMode : 4);
+        input.tileMode = static_cast<AddrTileMode>(tileMode);
         input.format = static_cast<AddrFormat>(hwFormat);
         input.bpp = bytes * 8;
         input.width = width;
@@ -105,12 +112,21 @@ namespace Core::Gfx {
         input.numSamples = input.numFrags = 1;
         input.mipLevel = level;
         input.flags.cube = dimension == 3;
+        input.flags.volume = dimension == 2;
         input.flags.color = (use & 2u) != 0;
         input.flags.depth = (use & 4u) != 0;
         input.flags.texture = (use & 1u) != 0;
         input.flags.inputBaseMap = level == 0;
         input.tileIndex = -1;
-        if (AddrComputeSurfaceInfo(library.handle, &input, &output) != ADDR_OK || output.surfSize > std::numeric_limits<std::uint32_t>::max())
+        if (AddrComputeSurfaceInfo(library.handle, &input, &output) != ADDR_OK)
+            return {};
+        // GX2 then prefers micro tiles for volumes smaller than a macro tile both ways.
+        if (chosen && dimension == 2 && !level && width < output.pitchAlign && height < output.heightAlign) {
+            input.tileMode = output.tileMode == ADDR_TM_2D_TILED_THICK ? ADDR_TM_1D_TILED_THICK : ADDR_TM_1D_TILED_THIN1;
+            if (AddrComputeSurfaceInfo(library.handle, &input, &output) != ADDR_OK)
+                return {};
+        }
+        if (output.surfSize > std::numeric_limits<std::uint32_t>::max())
             return {};
         return LatteSurfaceLayout{
                 unsigned(output.tileMode), output.pitch, output.height, output.depth, output.baseAlign, static_cast<std::uint32_t>(output.surfSize)};

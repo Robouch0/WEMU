@@ -20,6 +20,7 @@ target_compile_options(wemu_tests PRIVATE -Wno-overflow)
 target_link_libraries(wemu_tests
         PRIVATE
         core
+        wemu_addrlib
         gtest
         gtest_main
 )
