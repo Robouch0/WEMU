@@ -655,6 +655,17 @@ namespace Core::Gfx {
             // Color slots of the split draw being replayed, in pass order, and the current pass.
             std::vector<unsigned> m_splitSlots;
             unsigned m_splitIndex{};
+            // Set while a split draw replays once with all its targets attached. Such a pass either is
+            // submitted whole or leaves every target as it was.
+            struct CombinedPass {
+                    std::vector<RasterDraw::Attachment> attachments; // m_splitSlots but the last
+                    bool submitted{};
+            };
+            CombinedPass *m_combinedPass{};
+            bool combinedTarget(const Surface &color) const;
+            [[nodiscard]] RasterDraw::Blend blendOf(unsigned slot) const;
+            // Tracks a color target about to be written by a draw.
+            void noteColorWrite(const Surface &color);
             [[nodiscard]] bool colorOnlyEffects();
             [[nodiscard]] bool rejectsEveryPixel();
             // Current vertex shader + cache keyed by the guest GX2VertexShader struct address.

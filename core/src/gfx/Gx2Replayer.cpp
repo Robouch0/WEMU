@@ -3651,6 +3651,36 @@ namespace Core::Gfx {
         return true;
     }
 
+    bool Gx2Replayer::combinedTarget(const Surface &color) const
+    {
+        const auto pending = m_pendingReadbacks.find(makeSurfaceKey(color));
+        return pending != m_pendingReadbacks.end() && pending->second && pending->second->image() && color.pitch >= color.width && color.aa <= 3 &&
+               color.dimension == 1 && !color.firstMip && !color.firstSlice && !((color.format & 0x3F) == 0x22 && (color.format & 0x100));
+    }
+
+    RasterDraw::Blend Gx2Replayer::blendOf(unsigned slot) const
+    {
+        const auto &blend = m_blend[slot];
+        return {((m_targetBlendEnable >> slot) & 1) != 0,
+                blend.colorSrcBlend,
+                blend.colorDstBlend,
+                blend.colorCombine,
+                blend.useAlphaBlend ? blend.alphaSrcBlend : blend.colorSrcBlend,
+                blend.useAlphaBlend ? blend.alphaDstBlend : blend.colorDstBlend,
+                blend.useAlphaBlend ? blend.alphaCombine : blend.colorCombine,
+                m_blendConstant};
+    }
+
+    void Gx2Replayer::noteColorWrite(const Surface &color)
+    {
+        m_cpuWritten.insert(color.imagePtr);
+        auto &written = m_cpuWrittenSurfaces[color.imagePtr];
+        written.surface = color;
+        written.frame = m_presentCount + 1;
+        ++written.writes;
+        ++m_surfaceWrites;
+    }
+
     void Gx2Replayer::drawPrimitives(const Gx2Command &cmd, const bool indexed, int selectedColor, bool preserveColor, bool preserveDepth)
     {
         if (!m_streamOutEnabled || m_rasterizerEnabled)
@@ -3850,6 +3880,44 @@ namespace Core::Gfx {
                 for (const auto mask: {writableColors & ~feedbackMask, writableColors & feedbackMask})
                     for (auto rest = mask; rest; rest &= rest - 1)
                         m_splitSlots.push_back(unsigned(std::countr_zero(rest)));
+                // Once with every target attached, when they are all on the GPU already: preparing the
+                // draw again for each target was half of the replay in BotW's G-buffer. A target it
+                // samples too is read before any is written, as below.
+                static const bool combineTargets = [] {
+                    const auto *value = std::getenv("WEMU_NATIVE_COMBINE_TARGETS");
+                    return (!value || value[0] != '0') && !std::getenv("WEMU_NATIVE_VERIFY_EVERY");
+                }();
+                if (combineTargets && !m_nativeVerifyEvery && deferredReadback() &&
+                    (!m_depthTest || !m_depth.imagePtr || (depth ? bool(depth->pending) : !writesDepth)) &&
+                    std::ranges::all_of(m_splitSlots, [&](unsigned slot) { return combinedTarget(m_colorBuffers[slot]); })) {
+                    CombinedPass combined;
+                    for (const auto slot: std::span(m_splitSlots).first(m_splitSlots.size() - 1)) {
+                        const auto &color = m_colorBuffers[slot];
+                        dropDepthAliases(color);
+                        combined.attachments.push_back({m_pendingReadbacks.at(makeSurfaceKey(color)), colorFormat(color.format), color.pitch,
+                                                        writtenChannels(slot), blendOf(slot)});
+                    }
+                    m_splitIndex = unsigned(m_splitSlots.size()) - 1;
+                    {
+                        const struct CombinedScope {
+                                CombinedPass *&pass;
+                                ~CombinedScope() { pass = nullptr; }
+                        } combinedScope{m_combinedPass = &combined};
+                        drawPrimitives(cmd, indexed, int(m_splitSlots.back()));
+                    }
+                    if (combined.submitted) {
+                        for (std::size_t i = 0; i < combined.attachments.size(); ++i) {
+                            const auto &color = m_colorBuffers[m_splitSlots[i]];
+                            noteColorWrite(color);
+                            m_pendingReadbacks[makeSurfaceKey(color)] = std::move(combined.attachments[i].rendered);
+                            touchBacking(makeSurfaceKey(color));
+                        }
+                        m_color = savedColor;
+                        m_colorTarget = savedTarget;
+                        return;
+                    }
+                    --m_stats.draws;
+                }
                 m_splitIndex = 0;
                 for (auto remaining = writableColors; remaining; ++m_splitIndex) {
                     const auto slot = m_splitSlots[m_splitIndex];
@@ -4982,14 +5050,10 @@ namespace Core::Gfx {
         // A depth-only pass can retain an unrelated, smaller color binding.
         // Its disabled color attachment must not clip depth coverage.
         const bool colorOutputEnabled = channelMask && !(colorShader && *colorShader && !colorShader->exportsColor);
-        if (colorOutputEnabled) {
-            m_cpuWritten.insert(m_color.imagePtr);
-            auto &written = m_cpuWrittenSurfaces[m_color.imagePtr];
-            written.surface = m_color;
-            written.frame = m_presentCount + 1;
-            ++written.writes;
-            ++m_surfaceWrites;
-        }
+        if (m_combinedPass && !colorOutputEnabled)
+            return;
+        if (colorOutputEnabled)
+            noteColorWrite(m_color);
         // Textures sampled by this draw still see the previous backing version; later ones must not.
         struct BackingWrite {
                 const Gx2Replayer *replayer;
@@ -5150,6 +5214,8 @@ namespace Core::Gfx {
                                   m_depth.width, m_depth.height, m_depth.pitch, m_depth.imageSize, m_depth.dimension, m_depth.depth, m_depth.aa,
                                   m_depth.firstMip, m_depth.firstSlice, m_depth.tileMode, m_depth.swizzle);
         }
+        if (m_combinedPass && !collectBackend)
+            return; // the CPU draws one target at a time
         static const bool verifyEnvironmentSet = std::getenv("WEMU_NATIVE_VERIFY_EVERY") != nullptr;
         const bool verifyVertices = m_nativeVerifyEvery ? *m_nativeVerifyEvery != 0 : verifyEnvironmentSet;
         std::shared_ptr<const Latte::VertexShader> nativeVertexShader;
@@ -6726,10 +6792,9 @@ namespace Core::Gfx {
                                 m_color.pitch,
                                 {m_scissor[0], m_scissor[1], m_scissor[2], m_scissor[3]},
                                 shader.exportsColor ? channelMask : 0u,
-                                {targetBlendEnabled, blend.colorSrcBlend, blend.colorDstBlend, blend.colorCombine,
-                                 blend.useAlphaBlend ? blend.alphaSrcBlend : blend.colorSrcBlend,
-                                 blend.useAlphaBlend ? blend.alphaDstBlend : blend.colorDstBlend,
-                                 blend.useAlphaBlend ? blend.alphaCombine : blend.colorCombine, m_blendConstant}};
+                                blendOf(m_colorTarget & 7)};
+                if (m_combinedPass)
+                    draw.attachments = m_combinedPass->attachments;
                 std::vector<float> pixelUniforms;
                 pixelUniforms.reserve(shader.uniforms.size() * 4);
                 for (const auto &reference: shader.uniforms)
@@ -6800,6 +6865,13 @@ namespace Core::Gfx {
                 if (result) {
                     if (result->size() != targetBytes)
                         throw std::runtime_error("Raster backend returned an incomplete target");
+                    if (m_combinedPass) {
+                        if (result->attachments.size() != m_combinedPass->attachments.size())
+                            throw std::runtime_error("Raster backend returned incomplete attachments");
+                        for (std::size_t i = 0; i < result->attachments.size(); ++i)
+                            m_combinedPass->attachments[i].rendered = std::move(result->attachments[i]);
+                        m_combinedPass->submitted = true;
+                    }
                     if (drawDepth && (m_depthWrite || result->depthReadback) &&
                         (result->depthReadback ? result->depthReadback->size() != drawDepth->pixels.size() * sizeof(float)
                                                : result->depth.size() != drawDepth->pixels.size()))
@@ -7036,6 +7108,8 @@ namespace Core::Gfx {
                     committed = true;
                 }
             }
+            if (!committed && m_combinedPass)
+                return;
             if (!committed) {
                 const auto fallbackStart = (profile || nativeAudit) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (directVertices)

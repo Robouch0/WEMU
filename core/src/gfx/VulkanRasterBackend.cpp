@@ -3099,8 +3099,8 @@ void main() {
                         texture.captureVersion();
                     const auto &split = queued->draw->split;
                     // Another draw, or a pass out of sequence: the held passes render on their own.
-                    if (!held.empty() && (!queued->fusedFragment || split.index != held.size() || queued->fusedFragment != held.back()->fusedFragment ||
-                                          split.count != held.back()->draw->split.count))
+                    if (!held.empty() && (!queued->fused.empty() || !queued->fusedFragment || split.index != held.size() ||
+                                          queued->fusedFragment != held.back()->fusedFragment || split.count != held.back()->draw->split.count))
                         flushHeld();
                     queued->held = holdable(*queued);
                     auto result = prepare(*queued);
@@ -3444,6 +3444,16 @@ void main() {
                     }
                     color->initialized = true;
                     ++color->version;
+                    // Attachments are rendered in place: record() finds them in queued.fused.
+                    for (std::size_t i = 0; i < queued.fused.size(); ++i) {
+                        const auto &image = queued.fused[i].color;
+                        const auto &attachment = draw.attachments[i];
+                        ++image->version;
+                        ++context.fusedColorPasses;
+                        result.attachments.push_back(
+                                colorVersion(image, draw.width, draw.height, attachment.pitch, attachment.rendered->size(),
+                                             std::static_pointer_cast<const NativeImage>(attachment.rendered->image())->padding));
+                    }
                     std::shared_ptr<const std::vector<std::uint8_t>> padding;
                     if (queued.targetSnapshot)
                         padding = queued.targetSnapshot->padding;
@@ -3456,15 +3466,22 @@ void main() {
                                         draw.target.data() + (std::size_t(y) * draw.pitch + draw.width) * elementBytes, rowBytes);
                         padding = std::move(snapshot);
                     }
-                    result.readback = std::make_shared<RasterReadback>(
-                            draw.target.size(),
-                            [self = shared_from_this(), image = color, width = draw.width, height = draw.height, pitch = draw.pitch, padding] {
+                    result.readback = colorVersion(color, draw.width, draw.height, draw.pitch, draw.target.size(), std::move(padding));
+                    return result;
+                }
+                // The ticket of a color image's current version.
+                std::shared_ptr<RasterReadback> colorVersion(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height,
+                                                             unsigned pitch, std::size_t bytes,
+                                                             std::shared_ptr<const std::vector<std::uint8_t>> padding)
+                {
+                    auto version = std::make_shared<RasterReadback>(
+                            bytes,
+                            [self = shared_from_this(), image, width, height, pitch, padding] {
                                 return self->read(image, false, width, height, pitch, padding);
                             },
-                            std::make_shared<NativeImage>(color, draw.pitch, padding));
-                    result.readback->setStage([self = shared_from_this(), image = color, width = draw.width, height = draw.height,
-                                               pitch = draw.pitch] { return self->stage(image, width, height, pitch); });
-                    return result;
+                            std::make_shared<NativeImage>(image, pitch, padding));
+                    version->setStage([self = shared_from_this(), image, width, height, pitch] { return self->stage(image, width, height, pitch); });
+                    return version;
                 }
 
                 void record(const QueuedDraw &queued)
@@ -5378,6 +5395,8 @@ void main() {
         if (!vertices || (!draw.channelMask && !(draw.depth.test && (draw.depth.write || draw.depth.stencil.test))) || draw.scissor[2] <= 0 ||
             draw.scissor[3] <= 0) {
             RasterResult result;
+            for (const auto &attachment: draw.attachments)
+                result.attachments.push_back(attachment.rendered);
             if (deferReadback) {
                 // Nothing is drawn: keep the target's current version. Resolving it waited for the
                 // GPU and copied the whole target, for MK8's many draws without color writes.
@@ -5848,6 +5867,37 @@ void main() {
             else
                 draw.target = draw.renderedTarget->resolve();
         }
+        std::vector<Context::FusedTarget> attachments;
+        if (!draw.attachments.empty()) {
+            // Everything stays in place: any other case needs the copies of separate passes.
+            const auto inPlace = [](const auto &image) { return image && image->direct && image->initialized; };
+            const auto &context = *m_impl->context;
+            const auto &limits = context.deviceProperties.limits;
+            if (!direct || !fusedFragment || !draw.supersedesTarget || !draw.channelMask || !inPlace(targetSource) ||
+                (draw.depth.test && (!inPlace(depthSource) || draw.depth.preserveInput || draw.depth.stencil.test || draw.depth.stencil.clear)) ||
+                draw.attachments.size() >= std::min(limits.maxColorAttachments, limits.maxFragmentOutputAttachments))
+                return reject("Color attachments need separate passes");
+            unsigned bytes = colorElementBytes(draw.colorFormat);
+            for (const auto &attachment: draw.attachments) {
+                const auto native = attachment.rendered ? std::dynamic_pointer_cast<const NativeImage>(attachment.rendered->image()) : nullptr;
+                bytes += colorElementBytes(attachment.format);
+                // Tile memory bounds the attachments of one pass on Apple GPUs.
+                if (!native || native->pitch != attachment.pitch || native->storage->context != m_impl->context ||
+                    native->storage->version != native->version || !inPlace(native->storage) || native->storage->width != draw.width ||
+                    native->storage->height != draw.height || native->storage->format != colorVkFormat(attachment.format) ||
+                    native->storage == targetSource || !attachment.channelMask || attachment.channelMask > 15 || bytes > 64 ||
+                    std::ranges::any_of(attachments, [&](const auto &other) { return other.color == native->storage; }) ||
+                    (!context.independentBlend &&
+                     (attachment.channelMask != draw.channelMask || blendKey(attachment.blend) != blendKey(draw.blend))) ||
+                    (attachment.blend.enabled && (attachment.blend.colorOperation > 4 || attachment.blend.alphaOperation > 4 ||
+                                                  !blendFactor(attachment.blend.colorSource) || !blendFactor(attachment.blend.colorDestination) ||
+                                                  !blendFactor(attachment.blend.alphaSource) || !blendFactor(attachment.blend.alphaDestination) ||
+                                                  !(m_impl->context->formatProperties(native->storage->format).optimalTilingFeatures &
+                                                    VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))))
+                    return reject("Color attachments need separate passes");
+                attachments.push_back({native->storage, nullptr, attachment.format, attachment.channelMask, attachment.blend});
+            }
+        }
         const auto targetInputsEnd = directProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::vector<DrawResources::Texture> textures;
         textures.reserve(draw.textures.size());
@@ -6237,6 +6287,7 @@ void main() {
             queued->supersedes = draw.supersedesTarget;
             queued->targetClear = targetClear;
             queued->fusedFragment = std::move(fusedFragment);
+            queued->fused = std::move(attachments);
             keepInputs(*queued, draw, std::move(textures));
             auto result = m_impl->direct->queue(std::move(queued));
             if (directProfile) {

@@ -246,6 +246,16 @@ namespace Core::Gfx {
                     std::shared_ptr<const Latte::FragmentShader> shader;
                     unsigned index{}, count{};
             } split;
+            // Or it arrives once, as its last pass, with the targets of the earlier ones here. The
+            // backend then renders all of them in one pass, or refuses the draw without side effects
+            // so that the caller submits separate passes. Dimensions are the draw's.
+            struct Attachment {
+                    std::shared_ptr<RasterReadback> rendered; // current version, replaced by the result's
+                    ColorFormat format{};
+                    unsigned pitch{}, channelMask{};
+                    Blend blend;
+            };
+            std::span<const Attachment> attachments;
     };
 
     // Owns all data/resources needed after renderDeferred returns. Materialization
@@ -308,6 +318,7 @@ namespace Core::Gfx {
             std::vector<std::uint8_t> rgba; // complete target, including preserved padding
             std::uint64_t pixels{}, alphaSum{};
             std::shared_ptr<RasterReadback> readback;
+            std::vector<std::shared_ptr<RasterReadback>> attachments; // new versions of RasterDraw::attachments
             // Byte size of a target the draw left exactly as passed (no color attachment): rgba
             // then stays empty and callers keep their bytes.
             std::size_t unchangedTarget{};

@@ -5641,7 +5641,9 @@ TEST(VulkanDepthTest, SplitColorPassesFuseWithoutChangingTheirImages)
     const auto plain = decodeProgram({0, (0x27u << 23) | 0x688u, 1u | (1u << 15), (CF_EXP_DONE << 23) | (1u << 21) | 0x688u});
     const auto feedback = decodeProgram({4, 1u << 23, 0, (0x27u << 23) | 0x688u, 1u | (1u << 15), (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0, 0,
                                          0x13u | (2u << 16), 1u | 0x30000000u | (0x642u << 9), 1u << 23, 0});
-    const auto run = [&](const Program &program, bool fuse, bool interrupt) {
+    enum class Mode { Separate, Fused, Combined };
+    const auto run = [&](const Program &program, Mode mode, bool interrupt) {
+        const bool fuse = mode != Mode::Separate;
         const std::array passes{std::make_shared<const FragmentShader>(lowerFragmentShader(program, {}, true, 0)),
                                 std::make_shared<const FragmentShader>(lowerFragmentShader(program, {}, true, 1))};
         const std::array order{0u, 1u};
@@ -5653,7 +5655,7 @@ TEST(VulkanDepthTest, SplitColorPassesFuseWithoutChangingTheirImages)
             initial[1][i] = std::uint8_t(i * 3); // red ramp: a stale copy rotates to the wrong channel
         std::vector<float> depth(size * size, 1.f);
         std::array<std::shared_ptr<RasterReadback>, 2> targets;
-        std::shared_ptr<RasterReadback> depthTarget;
+        std::shared_ptr<RasterReadback> depthTarget, outdated;
         for (unsigned index = 0; index < 6; ++index) {
             // Overlapping triangles, nearest first: the later, farther one must fail the depth test in
             // both targets although it belongs to the same draw.
@@ -5666,7 +5668,9 @@ TEST(VulkanDepthTest, SplitColorPassesFuseWithoutChangingTheirImages)
             }
             const auto inputDepth = depthTarget;
             const auto sampled = targets[1];
-            for (unsigned pass = 0; pass < 2; ++pass) {
+            bool separated = false;
+            // Combined: the last pass brings the first one's target along.
+            for (unsigned pass = mode == Mode::Combined ? 1 : 0; pass < 2; ++pass) {
                 std::vector<RasterDraw::Texture> textures;
                 for (const auto &binding: passes[pass]->textures) {
                     auto &texture = textures.emplace_back(RasterDraw::Texture{binding, size, size, {}, [&](unsigned x, unsigned y) {
@@ -5688,6 +5692,38 @@ TEST(VulkanDepthTest, SplitColorPassesFuseWithoutChangingTheirImages)
                 draw.depth.preserveInput = pass == 0;
                 if (fuse)
                     draw.split = {both, pass, 2};
+                if (mode == Mode::Combined && pass == 1 && !separated) {
+                    RasterDraw::Attachment other{targets[0], draw.colorFormat, size, 15, {}};
+                    if (index > 2)
+                        other.channelMask = 5, other.blend = {true, 4, 5, 0, 4, 5, 0, {}};
+                    draw.attachments = {&other, 1};
+                    if (index == 3) { // neither an outdated version nor the draw's own target
+                        for (const auto &wrong: {outdated, targets[1]}) {
+                            auto refused = other;
+                            refused.rendered = wrong;
+                            draw.attachments = {&refused, 1};
+                            EXPECT_FALSE(backend.renderDeferred(draw));
+                        }
+                        draw.attachments = {&other, 1};
+                    }
+                    outdated = targets[0];
+                    if (auto result = backend.renderDeferred(draw)) {
+                        EXPECT_GT(index, 0u);
+                        EXPECT_EQ(result->attachments.size(), 1u);
+                        if (result->attachments.size() != 1 || !result->readback || !result->depthReadback)
+                            return Images{};
+                        targets = {result->attachments[0], result->readback};
+                        depthTarget = result->depthReadback;
+                        if (interrupt && index == 4)
+                            targets[0]->resolve();
+                        continue;
+                    }
+                    // Its targets are not on the GPU yet: separate passes, from the first one.
+                    EXPECT_EQ(index, 0u) << backend.lastError();
+                    separated = true;
+                    pass = unsigned(-1);
+                    continue;
+                }
                 auto result = backend.renderDeferred(draw);
                 EXPECT_TRUE(result && result->readback && result->depthReadback) << backend.lastError();
                 if (!result || !result->readback)
@@ -5711,16 +5747,20 @@ TEST(VulkanDepthTest, SplitColorPassesFuseWithoutChangingTheirImages)
     };
     for (const auto &program: {plain, feedback}) {
         SCOPED_TRACE(program == feedback);
-        const auto separate = run(*program, false, false);
+        const auto separate = run(*program, Mode::Separate, false);
         EXPECT_EQ(separate.fused, 0u);
         EXPECT_FLOAT_EQ(separate.depth.at(0), .3f);
         for (const bool interrupt: {false, true}) {
             SCOPED_TRACE(interrupt);
-            const auto fused = run(*program, true, interrupt);
+            const auto fused = run(*program, Mode::Fused, interrupt);
             // The first draw uploads its attachments, so it stays split.
             EXPECT_EQ(fused.fused, interrupt ? 4u : 5u);
             EXPECT_EQ(fused.colors, separate.colors);
             EXPECT_EQ(fused.depth, separate.depth);
+            const auto combined = run(*program, Mode::Combined, interrupt);
+            EXPECT_EQ(combined.fused, 5u);
+            EXPECT_EQ(combined.colors, separate.colors);
+            EXPECT_EQ(combined.depth, separate.depth);
         }
     }
 }
