@@ -2,14 +2,12 @@
 
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <cerrno>
 #include <cstring>
+#include <sys/socket.h>
 #include <utility>
 
 #include "frontend/QtSessionProtocol.hpp"
-
-#ifdef __APPLE__
-#include <sys/socket.h>
-#endif
 
 namespace {
 #ifdef __APPLE__
@@ -63,10 +61,22 @@ namespace Core::Frontend {
         return connected();
     }
 
+    bool QtHostPresenter::quiet() const
+    {
+        if (m_socket.bytesAvailable() || m_socket.bytesToWrite())
+            return false;
+        char next{};
+        return recv(int(m_socket.socketDescriptor()), &next, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    }
+
     void QtHostPresenter::receive(std::chrono::milliseconds wait)
     {
         if (wait.count() && !m_socket.bytesAvailable() && connected())
             m_socket.waitForReadyRead(int(wait.count()));
+        // The CPU asks hundreds of times per frame, and an event pass takes tens of microseconds on
+        // Darwin, where poll() builds a kernel queue. This socket is the core's only event source.
+        if (quiet())
+            return;
         QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
         // Control messages are small, but a stalled guest lets a remote GamePad's input queue up:
         // bound each read and drain parsed messages, so only one oversized message is an error.

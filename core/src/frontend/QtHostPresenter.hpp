@@ -28,6 +28,7 @@ namespace Core::Frontend {
         private:
             bool send(const QByteArray &body, std::span<const std::uint8_t> payload = {});
             void receive(std::chrono::milliseconds wait);
+            [[nodiscard]] bool quiet() const; // connected, with nothing to read or write
             QLocalSocket m_socket;
             QByteArray m_incoming;
             std::vector<Command> m_commands;
