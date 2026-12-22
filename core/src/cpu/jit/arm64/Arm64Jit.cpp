@@ -237,6 +237,8 @@ namespace Core::Jit {
                 context.stackHost = cpu.m_memory.hostPtr(Memory::STACK_BASE, Memory::STACK_SIZE);
                 context.slowPages = cpu.m_memory.slowPages();
                 context.lockedCache = cpu.m_memory.lockedCacheData();
+                context.overlayArena = cpu.m_memory.overlayArenaData();
+                layout.overlayArena = context.overlayArena != nullptr;
                 context.codePages = cpu.m_memory.codePageBits();
                 context.pageWrites = cpu.m_memory.pageWriteCounters();
                 layout.gpr = offset(&cpu.m_gpr[0]);

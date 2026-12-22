@@ -248,6 +248,8 @@ namespace Core {
             [[nodiscard]] std::atomic<std::uint32_t> *pageWriteCounters() noexcept { return m_tracking->pageWrites.data(); }
             // The cores' locked caches, LOCKED_CACHE_SIZE bytes each, back to back.
             [[nodiscard]] std::uint8_t *lockedCacheData() noexcept { return reinterpret_cast<std::uint8_t *>(m_lockedCache.data()); }
+            // OVERLAY_ARENA_SIZE bytes no write tracking applies to; null when the host refused them.
+            [[nodiscard]] std::uint8_t *overlayArenaData() noexcept { return reinterpret_cast<std::uint8_t *>(m_overlayArena.get()); }
             [[nodiscard]] bool codeWritten() const noexcept { return m_codeWritten; }
             [[nodiscard]] std::uint64_t codeEpoch() const noexcept { return m_codeEpoch; }
             void clearCodeWritten() noexcept { m_codeWritten = false; }

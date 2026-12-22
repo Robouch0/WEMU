@@ -38,6 +38,7 @@ namespace Core::Jit {
             std::uint8_t *lockedCache{}; // host address of core 0's locked cache; the others follow
             const std::uint64_t *codePages{}; // Memory's decoded-code page bits
             std::atomic<std::uint32_t> *pageWrites{}; // Memory's per-page write counters
+            std::uint8_t *overlayArena{}; // host address of Memory::OVERLAY_ARENA_BASE, or null (AArch64)
             std::uint64_t scratch{}; // spill slot of slow paths
             ExitReason reason{};
             std::uint32_t exitPc{};

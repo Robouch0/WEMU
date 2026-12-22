@@ -622,6 +622,20 @@ namespace Core::Jit::Arm64 {
         bind(notStack);
     }
 
+    void Emitter::overlayArena(const unsigned bytes, Label &miss, const Access &access)
+    {
+        if (!m_layout.overlayArena) {
+            b(miss);
+            return;
+        }
+        mov32(3, Memory::OVERLAY_ARENA_BASE);
+        sub(false, 3, 1, 3);
+        cmpConst(3, Memory::OVERLAY_ARENA_SIZE - bytes);
+        b(HI, miss);
+        ldrOffset(3, 4, Reg::Ctx, CTX(overlayArena));
+        access(4, 3);
+    }
+
     void Emitter::lockedCache(const unsigned bytes, Label &miss, const Access &access)
     {
         // The cores' caches sit `stride` apart in guest space and back to back on the host.
@@ -696,12 +710,15 @@ namespace Core::Jit::Arm64 {
     void Emitter::emitLoadStub(const unsigned bytes, const bool signExtend)
     {
         const Access access = loadAccess(bytes, signExtend);
-        Label done, notStack, helper;
+        Label done, notStack, notOverlay, helper;
         stackCheck(bytes, notStack, access);
         bind(done);
         cmp(false, ZR, ZR); // EQ
         ret();
         bind(notStack);
+        overlayArena(bytes, notOverlay, access);
+        b(done);
+        bind(notOverlay);
         lockedCache(bytes, helper, access);
         b(done);
         bind(helper);
@@ -723,7 +740,7 @@ namespace Core::Jit::Arm64 {
         constexpr unsigned pageShift = Memory::kCodePageShift;
         constexpr std::uint32_t pageMask = (1u << pageShift) - 1;
         const Access access = storeAccess(bytes);
-        Label done, notRam, notStack, helper;
+        Label done, notRam, notStack, notOverlay, helper;
         // A watched page without decoded code: store, then advance its write counter as
         // Memory::noteStore does. Code pages and page-crossing stores take the helper.
         cmp(false, 2, Reg::RamLimit);
@@ -751,6 +768,9 @@ namespace Core::Jit::Arm64 {
         stackCheck(bytes, notStack, access);
         b(done);
         bind(notStack);
+        overlayArena(bytes, notOverlay, access);
+        b(done);
+        bind(notOverlay);
         lockedCache(bytes, helper, access);
         b(done);
         bind(helper);
