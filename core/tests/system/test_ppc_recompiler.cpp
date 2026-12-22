@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <format>
+#include <limits>
 #include <memory>
 #include <random>
 #include <span>
@@ -156,8 +159,7 @@ class HostJitTest : public InstructionTest {
             std::vector<Core::Jit::GuestInstruction> instrs;
             for (const auto &decoded: block->instrs)
                 instrs.push_back({decoded.instr.raw, decoded.id});
-            jit = Core::Jit::HostJit::create(*cpu);
-            if (!jit)
+            if (!jit && !(jit = Core::Jit::HostJit::create(*cpu)))
                 return false;
             jit->sync(cpu->m_memory.codeEpoch(), 0);
             EXPECT_TRUE(jit->compile(0, instrs, block->stores));
@@ -211,6 +213,150 @@ TEST_F(HostJitTest, StoresIntoDecodedCodeLeaveLikeTheInterpreter)
     EXPECT_EQ(exit.index, 1u);
     EXPECT_EQ(exit.pc, 4u);
     EXPECT_EQ(retired, 1u);
+}
+
+TEST_F(HostJitTest, RandomBlocksMatchInterpreter)
+{
+    using Memory = Core::Memory;
+    std::mt19937 random(0x57454D55u);
+    const auto pick = [&](unsigned count) { return static_cast<unsigned>(random() % count); };
+    const auto one = [&](std::initializer_list<unsigned> values) { return values.begin()[pick(static_cast<unsigned>(values.size()))]; };
+    // r3-r10 hold values, r20-r23 only addresses: main RAM, the overlay arena, the stack, and one that updates move.
+    const auto gpr = [&] { return 3 + pick(8); };
+    const auto form = [](unsigned opcode, unsigned a, unsigned b, unsigned c, unsigned low) {
+        return opcode << 26 | a << 21 | b << 16 | c << 11 | low;
+    };
+    const auto instruction = [&]() -> std::uint32_t {
+        const unsigned rc = pick(4) == 0;
+        switch (pick(15)) {
+            case 0:
+            case 1:
+                return form(31, gpr(), gpr(), gpr(), one({266, 10, 138, 40, 8, 136, 235, 75, 11, 491, 459}) << 1 | rc);
+            case 2:
+                return form(31, gpr(), gpr(), 0, one({202, 234, 200, 232, 104}) << 1 | rc);
+            case 3:
+            case 4:
+                return form(31, gpr(), gpr(), gpr(), one({28, 60, 444, 412, 124, 476, 316, 284, 24, 536, 792}) << 1 | rc);
+            case 5:
+                return form(31, gpr(), gpr(), 0, one({954, 922, 26}) << 1 | rc);
+            case 6:
+                return form(31, gpr(), gpr(), pick(32), 824 << 1 | rc); // srawi
+            case 7:
+                return one({14, 15, 12, 13, 8, 7, 24, 25, 26, 27, 28, 29}) << 26 | gpr() << 21 | (pick(8) ? gpr() : 0) << 16 |
+                       (random() & (pick(2) ? 0xFFFF : 0x800F));
+            case 8:
+                return form(one({21, 21, 20, 23}), gpr(), gpr(), pick(2) ? gpr() : pick(32), pick(32) << 6 | pick(32) << 1 | rc);
+            case 9:
+                return pick(2) ? form(31, pick(8) << 2, gpr(), gpr(), one({0, 32}) << 1)
+                               : one({10, 11}) << 26 | pick(8) << 23 | gpr() << 16 | (random() & 0xFFFF);
+            case 10:
+                return pick(2) ? form(31, gpr(), 0, 0, 19 << 1) : 31u << 26 | gpr() << 21 | pick(256) << 12 | 144 << 1; // mfcr, mtcrf
+            case 11:
+                return pick(2) ? form(31, gpr(), one({1, 8, 9}), 0, one({339, 467}) << 1) // XER, LR, CTR
+                               : form(31, gpr(), gpr(), gpr(), 1u << 10 | 266 << 1 | rc); // addo: handled by a call-out
+            case 12:
+            case 13: // loads and stores, plain then with update
+                return pick(6) ? one({32, 34, 40, 42, 36, 38, 44}) << 26 | gpr() << 21 | (20 + pick(3)) << 16 | pick(0x200)
+                               : one({33, 35, 41, 43, 37, 39, 45}) << 26 | gpr() << 21 | 23u << 16 | pick(32);
+            default:
+                switch (pick(5)) {
+                    case 0:
+                        return form(63, pick(4), pick(4), pick(4), one({21, 20}) << 1); // fadd, fsub: a NaN replays
+                    case 1:
+                        return form(4, pick(4), pick(4), pick(4), one({21, 20}) << 1); // ps_add, ps_sub
+                    case 2:
+                        return form(63, pick(8) << 2, pick(4), pick(4), 0); // fcmpu
+                    case 3:
+                        return one({56, 60}) << 26 | pick(4) << 21 | (20 + pick(3)) << 16 | pick(2) << 15 | pick(2) << 12 |
+                               pick(0x200); // psq_l, psq_st
+                    default:
+                        return one({46, 47}) << 26 | (29 + pick(3)) << 21 | (20 + pick(3)) << 16 | pick(0x80) << 2; // lmw, stmw
+                }
+        }
+    };
+    const auto terminator = [&](unsigned index) -> std::uint32_t {
+        switch (pick(7)) {
+            case 0:
+                return 0x48000000u | (0x400 - index * 4) | pick(2); // b, bl
+            case 1:
+                return 0x4C000020u | one({4, 12, 16, 20}) << 21 | pick(32) << 16 | pick(2); // bclr
+            case 2: // CR logic and mcrf end decoded blocks too
+                return pick(8) ? form(19, pick(32), pick(32), pick(32), one({257, 449, 193, 225, 33, 129, 417, 289}) << 1)
+                               : form(19, pick(8) << 2, pick(8) << 2, 0, 0);
+            default:
+                return 0x40000000u | one({4, 12, 12, 4, 16, 18, 0, 8}) << 21 | pick(32) << 16 | 0x100 | pick(2); // bc
+        }
+    };
+    const std::array<std::uint32_t, 4> bases{app + 0x10000, Memory::OVERLAY_ARENA_BASE + 0x1000, Memory::STACK_BASE + 0x1000, app + 0x20000};
+    constexpr unsigned areaWords = 0x100;
+    std::array<std::uint32_t, 44> seeds{};
+    std::array<std::uint32_t, areaWords> contents{};
+    const auto start = [&] {
+        for (const auto base: bases)
+            for (unsigned i = 0; i < areaWords; ++i)
+                cpu->m_memory.write<std::uint32_t>(base - 0x100 + i * 4, contents[i]);
+        for (unsigned r = 0; r < 32; ++r)
+            cpu->m_gpr[r] = seeds[r];
+        for (unsigned b = 0; b < bases.size(); ++b)
+            cpu->m_gpr[20 + b] = bases[b];
+        const std::array<double, 4> values{1.5, -2.25, std::numeric_limits<double>::quiet_NaN(), 1e30};
+        for (unsigned f = 0; f < 4; ++f) {
+            cpu->m_fpr[f] = values[seeds[32 + f] % 4];
+            cpu->m_ps1[f] = values[seeds[36 + f] % 4];
+        }
+        cpu->m_cr.raw = seeds[40];
+        cpu->m_xer.raw = seeds[41] & 0xE0000000u;
+        cpu->m_lr = app + 0x800;
+        cpu->m_ctr = seeds[43] % 3;
+        cpu->m_fpscr = {};
+        cpu->m_gqr[0] = 0;
+        cpu->m_gqr[1] = 0x00040004u; // unsigned bytes: handled by a call-out
+        cpu->m_pc = 0;
+        cpu->m_memory.clearCodeWritten();
+    };
+    const auto state = [&] {
+        std::vector<std::uint64_t> values(cpu->m_gpr, cpu->m_gpr + 32);
+        for (unsigned f = 0; f < 4; ++f) {
+            values.push_back(std::bit_cast<std::uint64_t>(double(cpu->m_fpr[f])));
+            values.push_back(std::bit_cast<std::uint64_t>(double(cpu->m_ps1[f])));
+        }
+        values.insert(values.end(), {cpu->m_cr.raw, cpu->m_xer.raw, cpu->m_lr, cpu->m_ctr, std::bit_cast<std::uint32_t>(cpu->m_fpscr)});
+        for (const auto base: bases)
+            for (unsigned i = 0; i < areaWords; ++i)
+                values.push_back(cpu->m_memory.read<std::uint32_t>(base - 0x100 + i * 4));
+        return values;
+    };
+    const auto value = [&] { return pick(3) ? static_cast<std::uint32_t>(random()) : one({0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 31}); };
+    for (unsigned round = 0; round < 4000; ++round) {
+        std::vector<std::uint32_t> words(1 + pick(14));
+        for (auto &word: words)
+            word = instruction();
+        words.push_back(terminator(static_cast<unsigned>(words.size())));
+        std::ranges::generate(seeds, value);
+        std::ranges::generate(contents, value);
+        cpu->m_memory.write<std::uint32_t>(app, 0);
+        if (!compile(words))
+            GTEST_SKIP();
+        std::string listing;
+        for (const auto word: words)
+            listing += std::format("{:08X} ", word);
+        SCOPED_TRACE(listing);
+        start();
+        ASSERT_EQ(cpu->runBlock(*block), words.size());
+        const auto expected = state();
+        const auto next = cpu->m_pc;
+        if (next == 0)
+            continue; // the compiled block would run again
+        start();
+        std::uint64_t retired = 0, lastStore = 0;
+        const auto exit = jit->run(retired, 1000, lastStore);
+        ASSERT_EQ(exit.reason, Core::Jit::ExitReason::LookupMiss);
+        ASSERT_EQ(exit.pc, next);
+        ASSERT_EQ(retired, words.size());
+        const auto actual = state();
+        for (std::size_t i = 0; i < actual.size(); ++i)
+            ASSERT_EQ(actual[i], expected[i]) << "state word " << i;
+    }
 }
 
 TEST_F(HostJitTest, MemoryAccessesMatchInterpreterInEveryRegion)

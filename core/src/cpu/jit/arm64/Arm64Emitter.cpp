@@ -7,6 +7,7 @@
 
 #include "Arm64Emitter.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <utility>
@@ -130,6 +131,81 @@ namespace Core::Jit::Arm64 {
         }
         addSigned64(Reg::Tmp, Reg::State, offset);
         strOffset(2, w, Reg::Tmp, 0);
+    }
+
+    void Emitter::loadGpr(const A64::Reg w, const unsigned r)
+    {
+        const auto cached = std::ranges::find(m_cache.gprs, r);
+        if (m_outOfLine || cached == m_cache.gprs.end())
+            loadGprMemory(w, r);
+        else
+            mov(false, w, useGpr(r));
+    }
+
+    void Emitter::storeGpr(const A64::Reg w, const unsigned r)
+    {
+        storeGprMemory(w, r);
+        if (!m_outOfLine)
+            mov(false, defGpr(r), w);
+    }
+
+    A64::Reg Emitter::useGpr(const unsigned r)
+    {
+        const bool cached = std::ranges::find(m_cache.gprs, r) != m_cache.gprs.end();
+        const A64::Reg host = defGpr(r);
+        if (!cached)
+            loadGprMemory(host, r);
+        return host;
+    }
+
+    A64::Reg Emitter::defGpr(const unsigned r)
+    {
+        auto slot = static_cast<std::size_t>(std::ranges::find(m_cache.gprs, r) - m_cache.gprs.begin());
+        if (slot == m_cache.gprs.size())
+            slot = static_cast<std::size_t>(std::ranges::min_element(m_cache.used) - m_cache.used.begin());
+        m_cache.gprs[slot] = static_cast<std::uint8_t>(r);
+        m_cache.used[slot] = ++m_cacheClock;
+        return GuestCache::hosts[slot];
+    }
+
+    void Emitter::commitGpr(const unsigned r) { storeGprMemory(defGpr(r), r); }
+
+    void Emitter::forgetGpr(const unsigned r)
+    {
+        const auto slot = static_cast<std::size_t>(std::ranges::find(m_cache.gprs, r) - m_cache.gprs.begin());
+        if (slot == m_cache.gprs.size())
+            return;
+        m_cache.gprs[slot] = GuestCache::none;
+        m_cache.used[slot] = 0;
+    }
+
+    void Emitter::loadCr()
+    {
+        if (!m_cache.cr)
+            loadField(Reg::Cr, m_layout.cr);
+        m_cache.cr = true;
+    }
+
+    void Emitter::storeCr()
+    {
+        storeField(Reg::Cr, m_layout.cr);
+        m_cache.cr = true;
+    }
+
+    void Emitter::rejoin(Label &label)
+    {
+        bind(label);
+        m_rejoins.emplace_back(&label, m_cache);
+    }
+
+    void Emitter::reload(const Label &label)
+    {
+        const GuestCache &cache = std::ranges::find(m_rejoins, &label, &decltype(m_rejoins)::value_type::first)->second;
+        for (std::size_t slot = 0; slot < cache.gprs.size(); ++slot)
+            if (cache.gprs[slot] != GuestCache::none)
+                loadGprMemory(GuestCache::hosts[slot], cache.gprs[slot]);
+        if (cache.cr)
+            loadField(Reg::Cr, m_layout.cr);
     }
 
     void Emitter::storeContext(const std::size_t offset, const std::uint32_t value)
@@ -395,8 +471,7 @@ namespace Core::Jit::Arm64 {
             m_instructionOffsets.push_back(size());
             m_pc = pc + m_index * kInstructionBytes;
             m_current = instrs[m_index];
-            m_crLive = m_crInReg;
-            m_crInReg = false;
+            m_flagsLive = std::exchange(m_flagsSet, {});
             const EncodedInstruction ei(m_current.raw);
             const InstructionID id = m_current.id;
             m_stackBased = ei.ra == 1;
@@ -405,11 +480,8 @@ namespace Core::Jit::Arm64 {
                 terminated = true;
                 break;
             }
-            m_crRecorded = false;
-            if ((mask & (FamilyInteger | FamilyCompare)) && emitInteger(ei, id)) {
-                m_crInReg = m_crRecorded;
+            if ((mask & (FamilyInteger | FamilyCompare)) && emitInteger(ei, id))
                 continue;
-            }
             const bool native = ((mask & FamilySystem) && emitSystem(ei, id)) || ((mask & (FamilyLoad | FamilyStore)) && emitMemory(ei, id)) ||
                                 ((mask & FamilyFloat) && emitFloat(ei, id)) || ((mask & FamilyPaired) && emitPaired(ei, id));
             if (!native) {
@@ -429,6 +501,7 @@ namespace Core::Jit::Arm64 {
         bind(budget);
         mov32(0, pc);
         b(m_stubs.budgetExit);
+        m_outOfLine = true;
         for (std::size_t i = 0; i < m_cold.size(); ++i)
             m_cold[i]();
     }
@@ -436,6 +509,8 @@ namespace Core::Jit::Arm64 {
     void Emitter::calloutCall(const GuestInstruction &instr, const std::uint32_t pc, const std::uint32_t index)
     {
         Label &failed = newLabel();
+        if (!m_outOfLine)
+            m_cache = {}; // the call clobbers the registers, and the handler may write their guests
         addSigned64(0, Reg::State, m_layout.cpu);
         mov32(1, instr.raw);
         mov32(2, pc);
@@ -539,10 +614,10 @@ namespace Core::Jit::Arm64 {
 
     // --- Condition register and carry -------------------------------------------------------------
 
-    void Emitter::recordCr0()
+    void Emitter::recordCr0(const A64::Reg value)
     {
         // Interpreter::updateCR0: LT/GT/EQ of the signed result, SO copied from XER.
-        cmpImm12(false, 0, 0);
+        cmpImm12(false, value, 0);
         movz(false, 1, 4);
         movz(false, 2, 8);
         csel(false, 1, 2, 1, LT);
@@ -551,14 +626,14 @@ namespace Core::Jit::Arm64 {
         loadField(2, m_layout.xer);
         bfi(false, 1, 2, 0, 1);
         setCrField(0, 1);
-        m_crRecorded = true;
+        m_flagsSet = {0, true};
     }
 
     void Emitter::setCrField(const unsigned field, const A64::Reg value)
     {
-        loadField(Reg::Cr, m_layout.cr);
+        loadCr();
         bfi(false, Reg::Cr, value, (7 - field) * 4, 4);
-        storeField(Reg::Cr, m_layout.cr);
+        storeCr();
     }
 
     void Emitter::setCarry(const Cond c)
@@ -582,18 +657,17 @@ namespace Core::Jit::Arm64 {
     {
         // Update forms always add RA, even RA=0, as the interpreter does.
         if (indexed) {
-            loadGpr(1, i.rb);
             if (update || i.ra) {
-                loadGpr(2, i.ra);
-                add(false, 1, 1, 2);
+                const A64::Reg index = useGpr(i.rb);
+                add(false, 1, index, useGpr(i.ra));
+            } else {
+                loadGpr(1, i.rb);
             }
             return;
         }
         const auto displacement = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(i.d)));
         if (update || i.ra) {
-            loadGpr(1, i.ra);
-            if (displacement)
-                addConst(1, 1, displacement);
+            addConst(1, useGpr(i.ra), displacement);
         } else {
             mov32(1, displacement);
         }
@@ -707,6 +781,24 @@ namespace Core::Jit::Arm64 {
         };
     }
 
+    void Emitter::enterHelper()
+    {
+        stpPre(FP, A64::LR, SP, -80);
+        stp(Reg::Cr, 10, SP, 16);
+        stp(11, 12, SP, 32);
+        stp(13, 14, SP, 48);
+        stp(15, 17, SP, 64);
+    }
+
+    void Emitter::leaveHelper()
+    {
+        ldp(Reg::Cr, 10, SP, 16);
+        ldp(11, 12, SP, 32);
+        ldp(13, 14, SP, 48);
+        ldp(15, 17, SP, 64);
+        ldpPost(FP, A64::LR, SP, 80);
+    }
+
     void Emitter::emitLoadStub(const unsigned bytes, const bool signExtend)
     {
         const Access access = loadAccess(bytes, signExtend);
@@ -722,7 +814,7 @@ namespace Core::Jit::Arm64 {
         lockedCache(bytes, helper, access);
         b(done);
         bind(helper);
-        stpPre(FP, A64::LR, SP, -16);
+        enterHelper();
         mov(true, Reg::SavedEa, 1);
         mov64(0, reinterpret_cast<std::uint64_t>(m_layout.memory));
         movz(false, 2, bytes);
@@ -731,7 +823,7 @@ namespace Core::Jit::Arm64 {
         if (bytes == 2 && signExtend)
             sxth(0, 0);
         mov(false, 1, Reg::SavedEa);
-        ldpPost(FP, A64::LR, SP, 16);
+        leaveHelper();
         ret();
     }
 
@@ -774,7 +866,7 @@ namespace Core::Jit::Arm64 {
         lockedCache(bytes, helper, access);
         b(done);
         bind(helper);
-        stpPre(FP, A64::LR, SP, -16);
+        enterHelper();
         mov(true, Reg::SavedEa, 1);
         mov(true, 2, 0);
         mov64(0, reinterpret_cast<std::uint64_t>(m_layout.memory));
@@ -782,7 +874,7 @@ namespace Core::Jit::Arm64 {
         callHost(reinterpret_cast<const void *>(&storeSlow));
         cmpImm12(false, 0, 0);
         mov(false, 1, Reg::SavedEa);
-        ldpPost(FP, A64::LR, SP, 16);
+        leaveHelper();
         ret();
     }
 

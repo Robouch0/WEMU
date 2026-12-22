@@ -89,12 +89,22 @@ namespace Core::Jit::Arm64 {
     //   x19 guest state (m_gpr - bias) x20 host address of main RAM   x21 retired - slice limit x22 slow-page bitmap
     //   x23 Context*    x24 lookup table               x25 host address of the stack region
     //   x26 Memory::ApplicationCode                    x27 main RAM bytes - 8   x28 saved EA
-    // w9 caches CR right after an instruction wrote it; w0-w8, w10-w16 are scratch. x18 is
-    // reserved by the platform and never touched.
+    // w9 caches CR and w10-w15, w17 guest GPRs within a block (see GuestCache); w0-w8 and w16 are
+    // scratch. x18 is reserved by the platform and never touched.
     namespace Reg {
         constexpr A64::Reg State = 19, Ram = 20, Retired = 21, SlowPages = 22, Ctx = 23, Table = 24, Stack = 25, App = 26, RamLimit = 27,
                            SavedEa = 28, Cr = 9, Tmp = 16;
     }
+
+    // Guest registers a block holds in host registers. Writes also go to the guest state at once, so
+    // memory is always current: exits store nothing and a host call only needs reload().
+    struct GuestCache {
+            static constexpr std::array<A64::Reg, 7> hosts{10, 11, 12, 13, 14, 15, 17};
+            static constexpr std::uint8_t none = 0xFF;
+            std::array<std::uint8_t, hosts.size()> gprs{none, none, none, none, none, none, none};
+            std::array<std::uint32_t, hosts.size()> used{}; // for least-recently-used replacement
+            bool cr{}; // Reg::Cr holds CR
+    };
 
     class Emitter : public A64::Assembler {
         public:
@@ -134,8 +144,20 @@ namespace Core::Jit::Arm64 {
             void calloutCall(const GuestInstruction &instr, std::uint32_t pc, std::uint32_t index);
 
             // Guest state.
-            void loadGpr(A64::Reg w, unsigned r) { ldrOffset(2, w, Reg::State, m_layout.gpr + static_cast<std::int32_t>(r * 4)); }
-            void storeGpr(A64::Reg w, unsigned r) { strOffset(2, w, Reg::State, m_layout.gpr + static_cast<std::int32_t>(r * 4)); }
+            void loadGpr(A64::Reg w, unsigned r); // copies the guest register to w
+            void storeGpr(A64::Reg w, unsigned r);
+            A64::Reg useGpr(unsigned r); // the host register that caches it, read-only for the caller
+            A64::Reg defGpr(unsigned r); // the host register to compute its new value in, before commitGpr
+            void commitGpr(unsigned r);
+            void loadGprMemory(A64::Reg w, unsigned r) { ldrOffset(2, w, Reg::State, m_layout.gpr + static_cast<std::int32_t>(r * 4)); }
+            void storeGprMemory(A64::Reg w, unsigned r) { strOffset(2, w, Reg::State, m_layout.gpr + static_cast<std::int32_t>(r * 4)); }
+            void forgetGpr(unsigned r);
+            void loadCr(); // to Reg::Cr
+            void storeCr(); // from Reg::Cr
+            // Binds a label that out-of-line code reaches after a host call; that code restores the
+            // cached registers with reload().
+            void rejoin(A64::Assembler::Label &label);
+            void reload(const A64::Assembler::Label &label);
             void loadField(A64::Reg w, std::int32_t offset);
             void storeField(A64::Reg w, std::int32_t offset);
             void storeContext(A64::Reg w, std::size_t offset) { strOffset(2, w, Reg::Ctx, static_cast<std::int64_t>(offset)); }
@@ -147,7 +169,7 @@ namespace Core::Jit::Arm64 {
             void logicConst(char op, A64::Reg rd, A64::Reg rn, std::uint32_t value); // '&', '|', '^'
             void cmpConst(A64::Reg rn, std::uint32_t value);
 
-            void recordCr0(); // CR0 from the result in w0 and XER[SO]; clobbers w1, w2
+            void recordCr0(A64::Reg value = 0); // CR0 from a result and XER[SO]; clobbers w1, w2
             void setCrField(unsigned field, A64::Reg value); // also leaves CR in w9
             void setCarry(A64::Cond c); // XER[CA] = host condition; clobbers w1, w2
             void loadCarry(); // host C = XER[CA]; clobbers w2, w3
@@ -158,6 +180,8 @@ namespace Core::Jit::Arm64 {
             [[nodiscard]] Access storeAccess(unsigned bytes);
             void emitLoadStub(unsigned bytes, bool signExtend);
             void emitStoreStub(unsigned bytes);
+            void enterHelper(); // saves LR and the registers GuestCache uses around a stub's host call
+            void leaveHelper();
             void load(unsigned bytes, bool signExtend);
             void store(unsigned bytes, const std::function<void()> &tail = {}, bool replayOnCodeWrite = false);
             void multiple(const EncodedInstruction &i, bool isStore);
@@ -190,7 +214,16 @@ namespace Core::Jit::Arm64 {
             std::size_t m_coldOffset{};
             std::uint32_t m_blockPc{}, m_pc{}, m_index{}, m_count{}, m_callouts{};
             GuestInstruction m_current{};
-            bool m_crRecorded{}, m_crInReg{}, m_crLive{};
+            GuestCache m_cache;
+            std::uint32_t m_cacheClock{};
+            bool m_outOfLine{}; // emitting out-of-line code, which does not follow the cache
+            std::vector<std::pair<const A64::Assembler::Label *, GuestCache>> m_rejoins;
+            // The host flags still hold the comparison that set this CR field (until the next instruction).
+            struct FlagsField {
+                    unsigned field{8};
+                    bool isSigned{};
+            };
+            FlagsField m_flagsSet, m_flagsLive;
             bool m_stores{};
             bool m_stackBased{};
     };

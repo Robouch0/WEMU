@@ -167,6 +167,7 @@ namespace Core::Jit::Arm64 {
         cold([this, &replay, &done, instr = m_current, pc = m_pc, index = m_index] {
             bind(replay);
             calloutCall(instr, pc, index);
+            reload(done);
             b(done);
         });
         return done;
@@ -194,7 +195,7 @@ namespace Core::Jit::Arm64 {
                 Label &done = guardNaN({0});
                 storeFpr(0, fpr(i.frt));
                 recordCr1(i);
-                bind(done);
+                rejoin(done);
                 return true;
             }
             case E_FADDS:
@@ -211,7 +212,7 @@ namespace Core::Jit::Arm64 {
                 Label &done = guardNaN({0});
                 single();
                 recordCr1(i);
-                bind(done);
+                rejoin(done);
                 return true;
             }
             case E_FRSP:
@@ -385,16 +386,16 @@ namespace Core::Jit::Arm64 {
         if (pairedArithmetic(id)) {
             // Both lanes are computed before either is written: FRT may be a source.
             arithmetic(id, fpr(i.fra), fpr(i.frb), fpr(i.frc));
-            fmovXFromD(10, 0);
+            fmovXFromD(8, 0);
             arithmetic(id, ps1(i.fra), ps1(i.frb), ps1(i.frc));
-            fmovDFromX(4, 10);
+            fmovDFromX(4, 8);
             Label &done = guardNaN({4, 0});
             roundToSingle(4);
             roundToSingle(0);
             storeFpr(4, fpr(i.frt));
             storeFpr(0, ps1(i.frt));
             recordCr1(i);
-            bind(done);
+            rejoin(done);
             return true;
         }
         switch (id) {
@@ -421,7 +422,7 @@ namespace Core::Jit::Arm64 {
                 storeFpr(4, fpr(i.frt));
                 storeFpr(0, ps1(i.frt));
                 recordCr1(i);
-                bind(done);
+                rejoin(done);
                 return true;
             }
             case E_PS_SUM0:
@@ -442,7 +443,7 @@ namespace Core::Jit::Arm64 {
                     storeFpr(0, ps1(i.frt));
                 }
                 recordCr1(i);
-                bind(done);
+                rejoin(done);
                 return true;
             }
             case E_PS_SEL:
@@ -514,9 +515,7 @@ namespace Core::Jit::Arm64 {
         tstImm(false, 0, loading ? 0x40000u : 0x4u);
         b(NE, integer);
         if (i.ra) {
-            loadGpr(1, i.ra);
-            if (displacement)
-                addConst(1, 1, static_cast<std::uint32_t>(displacement));
+            addConst(1, useGpr(i.ra), static_cast<std::uint32_t>(displacement));
         } else {
             mov32(1, static_cast<std::uint32_t>(displacement));
         }
@@ -558,10 +557,11 @@ namespace Core::Jit::Arm64 {
                                   : std::function<void()>{});
             }
         }
-        bind(done);
+        rejoin(done);
         cold([this, &integer, &done, instr = m_current, pc = m_pc, index = m_index] {
             bind(integer);
             calloutCall(instr, pc, index);
+            reload(done);
             b(done);
         });
     }

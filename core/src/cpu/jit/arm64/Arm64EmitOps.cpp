@@ -114,6 +114,14 @@ namespace Core::Jit::Arm64 {
             if (record)
                 recordCr0();
         };
+        // One host instruction from cached sources to the cached result, which may be one of them.
+        const auto direct = [&](const unsigned rd, const bool record, const auto &emitTo) {
+            const A64::Reg d = defGpr(rd);
+            emitTo(d);
+            commitGpr(rd);
+            if (record)
+                recordCr0(d);
+        };
 
         switch (id) {
             case E_CMP:
@@ -123,13 +131,11 @@ namespace Core::Jit::Arm64 {
                 if (!compare)
                     return false;
                 const bool isSigned = id == E_CMP || id == E_CMPI;
-                loadGpr(0, i.ra);
-                if (id == E_CMP || id == E_CMPL) {
-                    loadGpr(1, i.rb);
-                    cmp(false, 0, 1);
-                } else {
-                    cmpConst(0, id == E_CMPI ? simm : i.si & 0xFFFFu);
-                }
+                const A64::Reg a = useGpr(i.ra);
+                if (id == E_CMP || id == E_CMPL)
+                    cmp(false, a, useGpr(i.rb));
+                else
+                    cmpConst(a, id == E_CMPI ? simm : i.si & 0xFFFFu);
                 movz(false, 1, 4);
                 movz(false, 2, 8);
                 csel(false, 1, 2, 1, isSigned ? LT : LO);
@@ -138,7 +144,7 @@ namespace Core::Jit::Arm64 {
                 loadField(2, m_layout.xer);
                 bfi(false, 1, 2, 0, 1);
                 setCrField(i.rt >> 2, 1);
-                m_crRecorded = true;
+                m_flagsSet = {unsigned(i.rt) >> 2, isSigned};
                 return true;
             }
             default:
@@ -152,27 +158,26 @@ namespace Core::Jit::Arm64 {
             case E_ADDIS: {
                 const std::uint32_t imm = id == E_ADDI ? simm : i.si << 16;
                 if (i.ra == 0) {
-                    mov32(0, imm);
+                    mov32(defGpr(i.rt), imm);
                 } else {
-                    loadGpr(0, i.ra);
-                    if (imm)
-                        addConst(0, 0, imm);
+                    const A64::Reg a = useGpr(i.ra);
+                    addConst(defGpr(i.rt), a, imm);
                 }
-                storeGpr(0, i.rt);
+                commitGpr(i.rt);
                 return true;
             }
-            case E_ADD:
-            case E_ADDC:
-                loadGpr(0, i.ra);
-                loadGpr(1, i.rb);
-                if (id == E_ADDC) {
-                    adds(false, 0, 0, 1);
-                    setCarry(HS);
-                } else {
-                    add(false, 0, 0, 1);
-                }
+            case E_ADD: {
+                const A64::Reg a = useGpr(i.ra), b = useGpr(i.rb);
+                direct(i.rt, i.rc, [&](const A64::Reg d) { add(false, d, a, b); });
+                return true;
+            }
+            case E_ADDC: {
+                const A64::Reg a = useGpr(i.ra);
+                adds(false, 0, a, useGpr(i.rb));
+                setCarry(HS);
                 result(i.rt, i.rc);
                 return true;
+            }
             case E_ADDE:
             case E_ADDZE:
             case E_ADDME:
@@ -205,18 +210,18 @@ namespace Core::Jit::Arm64 {
                 setCarry(HS);
                 result(i.rt, id == E_ADDIC_);
                 return true;
-            case E_SUBF:
-            case E_SUBFC:
-                loadGpr(0, i.rb);
-                loadGpr(1, i.ra);
-                if (id == E_SUBFC) {
-                    subs(false, 0, 0, 1);
-                    setCarry(HS); // CA is the absence of a borrow, as AArch64's C
-                } else {
-                    sub(false, 0, 0, 1);
-                }
+            case E_SUBF: {
+                const A64::Reg a = useGpr(i.ra), b = useGpr(i.rb);
+                direct(i.rt, i.rc, [&](const A64::Reg d) { sub(false, d, b, a); });
+                return true;
+            }
+            case E_SUBFC: {
+                const A64::Reg a = useGpr(i.ra);
+                subs(false, 0, useGpr(i.rb), a);
+                setCarry(HS); // CA is the absence of a borrow, as AArch64's C
                 result(i.rt, i.rc);
                 return true;
+            }
             case E_SUBFIC:
                 mov32(0, simm);
                 loadGpr(1, i.ra);
@@ -224,23 +229,22 @@ namespace Core::Jit::Arm64 {
                 setCarry(HS);
                 result(i.rt, false);
                 return true;
-            case E_NEG:
-                loadGpr(0, i.ra);
-                neg(false, 0, 0);
-                result(i.rt, i.rc);
+            case E_NEG: {
+                const A64::Reg a = useGpr(i.ra);
+                direct(i.rt, i.rc, [&](const A64::Reg d) { neg(false, d, a); });
                 return true;
-            case E_MULLI:
-                loadGpr(0, i.ra);
+            }
+            case E_MULLI: {
+                const A64::Reg a = useGpr(i.ra);
                 mov32(1, simm);
-                mul(false, 0, 0, 1);
-                result(i.rt, false);
+                direct(i.rt, false, [&](const A64::Reg d) { mul(false, d, a, 1); });
                 return true;
-            case E_MULLW:
-                loadGpr(0, i.ra);
-                loadGpr(1, i.rb);
-                mul(false, 0, 0, 1);
-                result(i.rt, i.rc);
+            }
+            case E_MULLW: {
+                const A64::Reg a = useGpr(i.ra), b = useGpr(i.rb);
+                direct(i.rt, i.rc, [&](const A64::Reg d) { mul(false, d, a, b); });
                 return true;
+            }
             case E_MULHW:
             case E_MULHWU:
                 loadGpr(0, i.ra);
@@ -271,8 +275,9 @@ namespace Core::Jit::Arm64 {
                     bind(divide);
                     udiv(false, 0, 0, 1);
                 }
-                storeGpr(0, i.rt);
+                storeGprMemory(0, i.rt);
                 bind(skip);
+                forgetGpr(i.rt); // its cached value is the old one on one path
                 if (i.rc) {
                     loadGpr(0, i.rt);
                     recordCr0();
@@ -286,21 +291,40 @@ namespace Core::Jit::Arm64 {
             case E_NOR:
             case E_NAND:
             case E_XOR:
-            case E_EQV:
-                loadGpr(0, i.rs);
-                loadGpr(1, i.rb);
-                switch (id) {
-                    case E_AND: andr(false, 0, 0, 1); break;
-                    case E_ANDC: bic(false, 0, 0, 1); break;
-                    case E_OR: orr(false, 0, 0, 1); break;
-                    case E_ORC: orn(false, 0, 0, 1); break;
-                    case E_NOR: orr(false, 0, 0, 1); mvn(false, 0, 0); break;
-                    case E_NAND: andr(false, 0, 0, 1); mvn(false, 0, 0); break;
-                    case E_XOR: eor(false, 0, 0, 1); break;
-                    default: eon(false, 0, 0, 1); break;
-                }
-                result(i.ra, i.rc);
+            case E_EQV: {
+                const A64::Reg s = useGpr(i.rs), b = useGpr(i.rb);
+                direct(i.ra, i.rc, [&](const A64::Reg d) {
+                    switch (id) {
+                        case E_AND:
+                            andr(false, d, s, b);
+                            break;
+                        case E_ANDC:
+                            bic(false, d, s, b);
+                            break;
+                        case E_OR:
+                            orr(false, d, s, b);
+                            break;
+                        case E_ORC:
+                            orn(false, d, s, b);
+                            break;
+                        case E_NOR:
+                            orr(false, d, s, b);
+                            mvn(false, d, d);
+                            break;
+                        case E_NAND:
+                            andr(false, d, s, b);
+                            mvn(false, d, d);
+                            break;
+                        case E_XOR:
+                            eor(false, d, s, b);
+                            break;
+                        default:
+                            eon(false, d, s, b);
+                            break;
+                    }
+                });
                 return true;
+            }
             case E_ORI:
             case E_ORIS:
             case E_XORI:
@@ -310,26 +334,25 @@ namespace Core::Jit::Arm64 {
                 const std::uint32_t imm = (id == E_ORIS || id == E_XORIS || id == E_ANDIS) ? i.ui << 16 : i.ui;
                 if ((id == E_ORI || id == E_ORIS || id == E_XORI || id == E_XORIS) && !imm && i.rs == i.ra)
                     return true; // nop
-                loadGpr(0, i.rs);
+                const A64::Reg s = useGpr(i.rs);
                 const char op = (id == E_ORI || id == E_ORIS) ? '|' : (id == E_XORI || id == E_XORIS) ? '^' : '&';
-                logicConst(op, 0, 0, imm);
-                result(i.ra, id == E_ANDI || id == E_ANDIS);
+                direct(i.ra, id == E_ANDI || id == E_ANDIS, [&](const A64::Reg d) { logicConst(op, d, s, imm); });
                 return true;
             }
             case E_EXTSB:
             case E_EXTSH:
-                loadGpr(0, i.rt);
-                if (id == E_EXTSB)
-                    sxtb(0, 0);
-                else
-                    sxth(0, 0);
-                result(i.ra, i.rc);
+            case E_CNTLZW: {
+                const A64::Reg s = useGpr(i.rt);
+                direct(i.ra, i.rc, [&](const A64::Reg d) {
+                    if (id == E_EXTSB)
+                        sxtb(d, s);
+                    else if (id == E_EXTSH)
+                        sxth(d, s);
+                    else
+                        clz(false, d, s);
+                });
                 return true;
-            case E_CNTLZW:
-                loadGpr(0, i.rt);
-                clz(false, 0, 0);
-                result(i.ra, i.rc);
-                return true;
+            }
             case E_SLW:
             case E_SRW:
                 // 64-bit shift of the zero-extended source by RB mod 64: amounts 32-63 give zero.
@@ -379,6 +402,14 @@ namespace Core::Jit::Arm64 {
             case E_RLWNM:
             case E_RLWIMI: {
                 const std::uint32_t mask = rotateMask(i.mb, i.me);
+                if (id == E_RLWINM && i.mb <= i.me && (i.sh == 31 - i.me || (i.me == 31 && i.mb >= 32 - i.sh))) {
+                    // A plain field: shifted left into place (slwi, clrlwi) or extracted (srwi, extrwi).
+                    const A64::Reg s = useGpr(i.rs);
+                    const unsigned width = i.me - i.mb + 1;
+                    direct(i.ra, i.rc,
+                           [&](const A64::Reg d) { ubfm(false, d, s, (32 - i.sh) & 31, i.sh == 31 - i.me ? width - 1 : 32 - i.sh + width - 1); });
+                    return true;
+                }
                 loadGpr(0, i.rs);
                 if (id == E_RLWNM) {
                     loadGpr(1, i.rb);
@@ -418,8 +449,8 @@ namespace Core::Jit::Arm64 {
             case E_ICBI:
                 return true;
             case E_MFCR:
-                loadField(0, m_layout.cr);
-                storeGpr(0, i.rt);
+                loadCr();
+                storeGpr(Reg::Cr, i.rt);
                 return true;
             case E_MTCRF: {
                 std::uint32_t mask = 0;
@@ -427,11 +458,11 @@ namespace Core::Jit::Arm64 {
                     if ((i.fxm >> bit) & 1)
                         mask |= 0xFu << (bit * 4);
                 loadGpr(0, i.rs);
-                loadField(1, m_layout.cr);
+                loadCr();
                 logicConst('&', 0, 0, mask);
-                logicConst('&', 1, 1, ~mask);
-                orr(false, 0, 0, 1);
-                storeField(0, m_layout.cr);
+                logicConst('&', 1, Reg::Cr, ~mask);
+                orr(false, Reg::Cr, 0, 1);
+                storeCr();
                 return true;
             }
             case E_MFSPR:
@@ -457,8 +488,8 @@ namespace Core::Jit::Arm64 {
             }
             case E_MCRF: {
                 const unsigned from = (i.raw >> 18) & 7;
-                loadField(1, m_layout.cr);
-                ubfx(false, 1, 1, (7 - from) * 4, 4);
+                loadCr();
+                ubfx(false, 1, Reg::Cr, (7 - from) * 4, 4);
                 setCrField((i.raw >> 23) & 7, 1);
                 return true;
             }
@@ -471,9 +502,9 @@ namespace Core::Jit::Arm64 {
             case E_CRORC:
             case E_CREQV: {
                 // CR bit n lives at raw bit 31 - n.
-                loadField(0, m_layout.cr);
-                ubfx(false, 1, 0, 31 - i.ra, 1);
-                ubfx(false, 2, 0, 31 - i.rb, 1);
+                loadCr();
+                ubfx(false, 1, Reg::Cr, 31 - i.ra, 1);
+                ubfx(false, 2, Reg::Cr, 31 - i.rb, 1);
                 switch (id) {
                     case E_CRAND: andr(false, 1, 1, 2); break;
                     case E_CROR: orr(false, 1, 1, 2); break;
@@ -484,8 +515,8 @@ namespace Core::Jit::Arm64 {
                     case E_CRORC: orn(false, 1, 1, 2); andImm(false, 1, 1, 1); break;
                     default: eor(false, 1, 1, 2); eorImm(false, 1, 1, 1); break;
                 }
-                bfi(false, 0, 1, 31 - i.rt, 1);
-                storeField(0, m_layout.cr);
+                bfi(false, Reg::Cr, 1, 31 - i.rt, 1);
+                storeCr();
                 return true;
             }
             default:
@@ -547,12 +578,19 @@ namespace Core::Jit::Arm64 {
             b(ctrZero ? NE : EQ, notTaken);
         }
         if (testCr) {
-            if (!m_crLive)
-                loadField(Reg::Cr, m_layout.cr); // else CR was just written by the previous instruction
-            if (crValue)
-                tbz(Reg::Cr, 31 - bi, notTaken);
-            else
-                tbnz(Reg::Cr, 31 - bi, notTaken);
+            const unsigned bit = bi & 3; // LT, GT, EQ, SO
+            if (id != E_BCTR && !testCtr && bi >> 2 == m_flagsLive.field && bit != 3) {
+                // The previous instruction compared: its host flags decide, without waiting for CR.
+                const bool isSigned = m_flagsLive.isSigned;
+                const Cond holds = bit == 2 ? EQ : bit == 1 ? (isSigned ? GT : HI) : (isSigned ? LT : LO);
+                b(crValue ? invert(holds) : holds, notTaken);
+            } else {
+                loadCr();
+                if (crValue)
+                    tbz(Reg::Cr, 31 - bi, notTaken);
+                else
+                    tbnz(Reg::Cr, 31 - bi, notTaken);
+            }
         }
         // Taken.
         if (id != E_BCTR && i.lk) {
@@ -613,16 +651,17 @@ namespace Core::Jit::Arm64 {
         bind(body);
         for (unsigned r = first, offset = 0; r < 32; ++r, offset += 4) {
             if (isStore) {
-                loadGpr(0, r);
+                loadGprMemory(0, r);
                 rev(false, 0, 0);
                 strOffset(2, 0, 8, offset);
             } else {
                 ldrOffset(2, 0, 8, offset);
                 rev(false, 0, 0);
-                storeGpr(0, r);
+                storeGprMemory(0, r);
+                forgetGpr(r);
             }
         }
-        bind(done);
+        rejoin(done);
         cold([this, &stack, &body, &handler, &done, bytes, instr = m_current, pc = m_pc, index = m_index] {
             bind(stack);
             mov32(3, Memory::STACK_BASE);
@@ -634,6 +673,7 @@ namespace Core::Jit::Arm64 {
             b(body);
             bind(handler);
             calloutCall(instr, pc, index);
+            reload(done);
             b(done);
         });
     }
