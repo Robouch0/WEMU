@@ -175,9 +175,9 @@ namespace Core::Gfx {
 
     LatteVsInterp::Output LatteVsInterp::runVertex(const Program &program, std::span<const std::array<float, 4>> attribs, const float *consts,
                                                    std::uint32_t constCount, const KcacheFetch &kcache, const TextureSample &textureSample,
-                                                   unsigned vertexIndex, const TextureFetch &vertexFetch)
+                                                   unsigned vertexIndex, const TextureFetch &vertexFetch, unsigned instanceIndex)
     {
-        return execute(program, attribs, consts, constCount, kcache, textureSample, false, {}, vertexFetch, 0, vertexIndex);
+        return execute(program, attribs, consts, constCount, kcache, textureSample, false, {}, vertexFetch, 0, vertexIndex, instanceIndex);
     }
 
     LatteVsInterp::Output LatteVsInterp::runPixel(const Program &program, std::span<const std::array<float, 4>> inputs, const float *consts,
@@ -190,7 +190,7 @@ namespace Core::Gfx {
     LatteVsInterp::Output LatteVsInterp::execute(const Program &compiled, std::span<const std::array<float, 4>> attribs, const float *consts,
                                                  std::uint32_t constCount, const KcacheFetch &kcache, const TextureSample &textureSample,
                                                  bool pixelStage, const TextureGather &textureGather, const TextureFetch &textureFetch,
-                                                 unsigned colorExport, unsigned vertexIndex)
+                                                 unsigned colorExport, unsigned vertexIndex, unsigned instanceIndex)
     {
         const auto &program = compiled.words;
         Output out;
@@ -199,8 +199,10 @@ namespace Core::Gfx {
 
         Regs regs;
         std::memset(regs.gpr, 0, compiled.registerCount * sizeof(regs.gpr[0]));
-        if (!pixelStage)
+        if (!pixelStage) {
             regs.gpr[0][0] = std::bit_cast<float>(vertexIndex);
+            regs.gpr[0][3] = std::bit_cast<float>(instanceIndex);
+        }
         bool pred = true;
         bool active = true;
         std::array<int, 4> address{};

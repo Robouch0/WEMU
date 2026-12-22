@@ -2095,6 +2095,7 @@ void RegisterGx2Functions()
         cpu.m_gpr[6] = static_cast<std::uint32_t>(offset);
         cpu.m_gpr[7] = vertexOffset;
         cpu.m_gpr[8] = instances;
+        cpu.m_gpr[9] = 0; // base instance
         recordCmd(cpu, Core::Gfx::Gx2Cmd::DrawIndexedEx);
         cpu.m_gpr[3] = 0;
     });
@@ -2380,8 +2381,15 @@ void RegisterGx2Functions()
         pushCmd(cpu, command);
         cpu.m_gpr[3] = 0;
     });
-    Core::syscallHandler.registerSyscall("GX2DrawEx", gx2_rec<C::DrawEx>);
-    Core::syscallHandler.registerSyscall("GX2DrawIndexedEx", gx2_rec<C::DrawIndexedEx>);
+    // The Ex draws start at instance 0: their next argument register holds no argument.
+    Core::syscallHandler.registerSyscall("GX2DrawEx", [](Core::Interpreter &cpu) {
+        cpu.m_gpr[7] = 0;
+        gx2_rec<C::DrawEx>(cpu);
+    });
+    Core::syscallHandler.registerSyscall("GX2DrawIndexedEx", [](Core::Interpreter &cpu) {
+        cpu.m_gpr[9] = 0;
+        gx2_rec<C::DrawIndexedEx>(cpu);
+    });
     // GX2DrawEx2(mode, count, offset, instances, baseInstance) and
     // GX2DrawIndexedEx2(mode, count, indexType, indices, offset, instances, baseInstance) are the
     // Ex draws plus a base instance (SQ_VTX_START_INST_LOC). The recorded arguments keep the Ex

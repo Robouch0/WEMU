@@ -275,12 +275,35 @@ namespace Core::Gfx {
                             std::uint8_t kind{}; // decoder for the layout (AttributeKind in the .cpp)
                             std::array<std::uint8_t, 4> select{}; // mask: component 0-3, 4 zero, 5 one, else keep
                             const std::uint8_t *host{}; // set when every in-bounds element is resident
-                            std::uint64_t count{}; // vertices whose element starts in the buffer
+                            std::uint64_t count{}; // vertices (or instances) whose element starts in the buffer
+                            std::uint32_t divisor{}; // instances sharing an element; 0: one element per vertex
                     };
                     std::vector<Element> elements;
                     bool valid{};
+                    // Instanced draws number their vertices instance * vertexSpan + (index - firstVertex).
+                    // vertexSpan is 0 for a single instance, whose vertices keep their guest index.
+                    std::uint32_t firstVertex{}, vertexSpan{};
+                    std::uint32_t vertexIndex(std::uint32_t vertex) const { return vertexSpan ? firstVertex + vertex % vertexSpan : vertex; }
+                    std::uint32_t instanceIndex(std::uint32_t vertex) const { return vertexSpan ? vertex / vertexSpan : 0; }
+                    // Position of a vertex in the element's buffer, in strides from its first element.
+                    std::uint32_t row(const Element &e, std::uint32_t vertex) const
+                    {
+                        return !vertexSpan ? vertex : e.divisor ? vertex / vertexSpan / e.divisor : firstVertex + vertex % vertexSpan;
+                    }
+                    // Lowest and highest row read by vertices low..high.
+                    std::pair<std::uint32_t, std::uint32_t> rows(const Element &e, std::uint32_t low, std::uint32_t high) const
+                    {
+                        if (vertexSpan && !e.divisor && low / vertexSpan != high / vertexSpan)
+                            return {firstVertex, firstVertex + vertexSpan - 1};
+                        return {row(e, low), row(e, high)};
+                    }
             };
-            AttributeFetch prepareAttributeFetch() const;
+            // The vertex numbering of a draw's instances (see AttributeFetch).
+            struct Instancing {
+                    std::uint32_t firstInstance{}, firstVertex{}, vertexSpan{};
+            };
+            AttributeFetch prepareAttributeFetch(const Instancing &instancing) const;
+            AttributeFetch prepareAttributeFetch() const { return prepareAttributeFetch({}); }
             // version: the submitted snapshot's identity (Gx2BufferSnapshot::hash) when the range
             // is read from one, else 0. Equal versions mean equal bytes.
             const std::uint8_t *bufferBytes(std::uint32_t address, std::size_t bytes = 1, std::uint64_t *version = nullptr) const;
@@ -299,7 +322,7 @@ namespace Core::Gfx {
                     std::array<std::uint32_t, 32> semantics{};
                     std::array<Attrib, 8> attribs{};
                     unsigned attributeStride{}, mode{};
-                    bool vertexIndices{}; // the last attribute holds the guest vertex index
+                    bool vertexIndices{}; // the last attribute holds the guest vertex and instance index
                     std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> sources; // guest ranges read
                     std::vector<std::uint64_t> sourceVersions; // their snapshot versions when compared (0: none)
                     std::uint64_t indexVersion{}; // snapshot version of the index words behind sourceIndices

@@ -41,6 +41,7 @@ namespace Core::Gfx::Latte {
             bool requiresDerivativeFreeSampling{};
             bool usesGather{};
             bool readsVertexIndex{};
+            bool readsInstanceIndex{};
             bool escapedQuadWrite{};
             bool scalarReference{};
             bool exportsColor{true};
@@ -106,9 +107,9 @@ namespace Core::Gfx::Latte {
     // bufferWindow: vectors per dynamically indexed uniform block (0: the shared default budget).
     VertexShader lowerVertexShader(const Program &program, std::span<const TextureType> resourceTypes = {}, unsigned bufferWindow = 0,
                                    const UniformBufferWindows &bufferWindows = {});
-    // Variant of a program that reads its vertex index, taking it from compact attribute
-    // `slot` (as a float) so that indexed draws may renumber their vertices. The register
-    // preloaded from that slot keeps its reference default.
+    // Variant of a program that reads its vertex or instance index, taking them from X and Y of
+    // compact attribute `slot` (as floats) so that draws may renumber their vertices. The
+    // register preloaded from that slot keeps its reference default.
     VertexShader withVertexIndexAttribute(const VertexShader &shader, unsigned slot);
     class VertexShaderCache {
         public:

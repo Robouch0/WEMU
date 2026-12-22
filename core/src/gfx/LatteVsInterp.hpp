@@ -93,7 +93,7 @@ namespace Core::Gfx {
             // attributes, constants and sampler callbacks remain call-local.
             static Output runVertex(const Program &program, std::span<const std::array<float, 4>> attribs, const float *consts,
                                     std::uint32_t constCount, const KcacheFetch &kcache = {}, const TextureSample &textureSample = {},
-                                    unsigned vertexIndex = 0, const TextureFetch &vertexFetch = {});
+                                    unsigned vertexIndex = 0, const TextureFetch &vertexFetch = {}, unsigned instanceIndex = 0);
 
             // program: bytecode dwords (already byte-corrected). attribs: R1.. preloaded attribute
             // values. consts: the uniform register file (uniform-register mode / kcache-off reads).
@@ -108,7 +108,7 @@ namespace Core::Gfx {
             static Output execute(const Program &program, std::span<const std::array<float, 4>> inputs, const float *consts, std::uint32_t constCount,
                                   const KcacheFetch &kcache, const TextureSample &textureSample, bool pixelStage,
                                   const TextureGather &textureGather = {}, const TextureFetch &textureFetch = {}, unsigned colorExport = 0,
-                                  unsigned vertexIndex = 0);
+                                  unsigned vertexIndex = 0, unsigned instanceIndex = 0);
     };
 
 } // namespace Core::Gfx

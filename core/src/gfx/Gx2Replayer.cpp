@@ -217,7 +217,7 @@ namespace Core::Gfx {
                     continue;
                 withDecoder(e, [&]<AttributeKind Kind>() {
                     for (std::size_t v = 0; v < count; ++v) {
-                        const std::uint32_t vi = vertexOf(v);
+                        const std::uint32_t vi = fetch.row(e, vertexOf(v));
                         if (e.stride && vi >= e.count)
                             failed(v);
                         else
@@ -3041,12 +3041,14 @@ namespace Core::Gfx {
         return m_mem ? m_mem->hostPtr(address, bytes) : nullptr;
     }
 
-    Gx2Replayer::AttributeFetch Gx2Replayer::prepareAttributeFetch() const
+    Gx2Replayer::AttributeFetch Gx2Replayer::prepareAttributeFetch(const Instancing &instancing) const
     {
         AttributeFetch plan;
         if (!m_mem || m_fetchLayout.empty())
             return plan;
         plan.valid = true;
+        plan.firstVertex = instancing.firstVertex;
+        plan.vertexSpan = instancing.vertexSpan;
         for (std::size_t i = 0; i + 7 < m_fetchLayout.size(); i += 8) {
             const auto location = m_fetchLayout[i], buffer = m_fetchLayout[i + 1];
             const auto format = m_fetchLayout[i + 3];
@@ -3138,9 +3140,18 @@ namespace Core::Gfx {
                 e.kind = e.isSigned ? Snorm8 : Unorm8;
             else if (normalized && bytes == 2)
                 e.kind = e.isSigned ? Snorm16 : Unorm16;
-            // Per-instance elements always read the first element.
-            e.stride = m_fetchLayout[i + 4] == 1 ? 0 : binding.stride;
+            e.stride = binding.stride;
             e.offset = m_fetchLayout[i + 2];
+            // Per-instance elements start at the draw's base instance and step once every
+            // `divisor` instances. A single instance reads one element for all its vertices.
+            if (m_fetchLayout[i + 4] == 1) {
+                e.divisor = std::max(m_fetchLayout[i + 5], 1u);
+                const auto start = e.offset + std::uint64_t(instancing.firstInstance) * binding.stride;
+                e.fails |= start >= binding.size;
+                e.offset = std::uint32_t(start);
+                if (!instancing.vertexSpan)
+                    e.stride = 0;
+            }
             e.size = binding.size;
             e.address = binding.addr;
             if (e.fails || !binding.addr)
@@ -3170,12 +3181,13 @@ namespace Core::Gfx {
                 return false;
             const unsigned extent = unsigned(e.components) * e.bytes;
             const std::uint8_t *p;
+            const auto row = fetch.row(e, vertex);
             if (e.host) {
-                if (e.stride && vertex >= e.count)
+                if (e.stride && row >= e.count)
                     return false;
-                p = e.host + std::uint64_t(vertex) * e.stride;
+                p = e.host + std::uint64_t(row) * e.stride;
             } else {
-                const std::uint64_t start = std::uint64_t(vertex) * e.stride + e.offset;
+                const std::uint64_t start = std::uint64_t(row) * e.stride + e.offset;
                 if (start >= e.size || std::uint64_t(e.address) + start + extent > 0x100000000ull)
                     return false;
                 const auto addr = e.address + static_cast<std::uint32_t>(start);
@@ -3216,10 +3228,11 @@ namespace Core::Gfx {
                     ranges.emplace_back(e.address + e.offset, std::uint32_t(extent));
                 continue;
             }
-            if (low >= e.count)
+            const auto [firstRow, lastRow] = fetch.rows(e, low, high);
+            if (firstRow >= e.count)
                 continue;
-            const std::uint64_t last = std::min<std::uint64_t>(high, e.count - 1);
-            ranges.emplace_back(e.address + e.offset + low * e.stride, std::uint32_t((last - low) * e.stride + extent));
+            const std::uint64_t last = std::min<std::uint64_t>(lastRow, e.count - 1);
+            ranges.emplace_back(e.address + e.offset + firstRow * e.stride, std::uint32_t((last - firstRow) * e.stride + extent));
         }
         std::ranges::sort(ranges);
         std::size_t merged = 0;
@@ -4231,7 +4244,38 @@ namespace Core::Gfx {
             return *indexRange;
         };
 
-        const auto attributeFetch = prepareAttributeFetch();
+        // Every instance repeats the primitives with its own per-instance attributes and index.
+        // Renumber the vertices so that one list draws them all, in instance order.
+        Instancing instancing{.firstInstance = cmd.gpr[indexed ? 6 : 4]};
+        std::uint32_t instances = std::max(cmd.gpr[indexed ? 5 : 3], 1u);
+        if (instances > 1 && !idx.empty()) {
+            if (mode != 4 && triangleCount(mode, std::uint32_t(idx.size()))) {
+                std::vector<std::uint32_t> list; // strips and fans end with their instance
+                list.reserve(std::size_t(triangleCount(mode, std::uint32_t(idx.size()))) * 3);
+                assembleTriangles(mode, std::uint32_t(idx.size()),
+                                  [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) { list.insert(list.end(), {idx[a], idx[b], idx[c]}); });
+                idx = std::move(list);
+                mode = 4;
+            } else if (mode == 4)
+                idx.resize(idx.size() / 3 * 3); // an incomplete last triangle draws nothing
+        }
+        if (instances > 1 && !idx.empty()) {
+            const auto [low, high] = indexBounds();
+            const std::uint64_t span = std::uint64_t(high) - low + 1;
+            const auto vertices = idx.size();
+            constexpr std::uint64_t indexLimit = 1u << 26; // far above any real draw, bounds a corrupt count
+            instances = std::uint32_t(std::min(
+                    {std::uint64_t(instances), std::max<std::uint64_t>(0xFFFFFFFFull / span, 1), std::max<std::uint64_t>(indexLimit / vertices, 1)}));
+            if (instances > 1) {
+                instancing.firstVertex = low;
+                instancing.vertexSpan = std::uint32_t(span);
+                idx.resize(vertices * instances);
+                for (std::size_t i = idx.size(); i-- > 0;)
+                    idx[i] = idx[i % vertices] - low + std::uint32_t(i / vertices * span);
+                indexRange = std::pair{0u, std::uint32_t(span * instances - 1)};
+            }
+        }
+        const auto attributeFetch = prepareAttributeFetch(instancing);
         // Fetch one vertex: position from floats[0..1], uv heuristics by stride.
         const std::uint32_t nFloats = ab.stride / 4;
         auto fetch = [&](std::uint32_t vi, float &x, float &y, float &u, float &v) -> bool {
@@ -4245,7 +4289,7 @@ namespace Core::Gfx {
             }
             if (!m_fetchLayout.empty())
                 return false;
-            const std::uint8_t *p = bufferBytes(ab.addr + vi * ab.stride, ab.stride);
+            const std::uint8_t *p = bufferBytes(ab.addr + attributeFetch.vertexIndex(vi) * ab.stride, ab.stride);
             if (!p)
                 return false;
             auto f = [&](std::uint32_t i) {
@@ -4387,7 +4431,7 @@ namespace Core::Gfx {
                 if (!fetchAttributes(attributeFetch, vi, std::span(attribs).first(m_vertexInputCount)))
                     return false;
             } else {
-                const std::uint8_t *p = bufferBytes(ab.addr + vi * ab.stride, ab.stride);
+                const std::uint8_t *p = bufferBytes(ab.addr + attributeFetch.vertexIndex(vi) * ab.stride, ab.stride);
                 if (!p)
                     return false;
                 auto f = [&](std::uint32_t i) {
@@ -4480,7 +4524,7 @@ namespace Core::Gfx {
                 ++m_vertexShaderCacheHits;
             } else {
                 o = LatteVsInterp::runVertex(*vertexDeclaration, std::span(attribs).first(m_vertexInputCount), m_vsRegs, 64, kcache, vertexSample,
-                                             vi, vertexFetch);
+                                             attributeFetch.vertexIndex(vi), vertexFetch, attributeFetch.instanceIndex(vi));
                 ++m_vertexShaderExecutions;
                 if (cached) {
                     cached->index = vi;
@@ -4502,7 +4546,7 @@ namespace Core::Gfx {
                     const auto path = std::format("{}/vs_inputs_draw{:03}.txt", directory, m_stats.draws);
                     if (FILE *file = std::fopen(path.c_str(), "w")) {
                         std::array<std::array<float, 4>, 32> first{};
-                        const bool fetched = fetchAttributes(vi, std::span(first).first(m_vertexInputCount));
+                        const bool fetched = fetchAttributes(attributeFetch, vi, std::span(first).first(m_vertexInputCount));
                         std::fprintf(file, "%u %u %u\n", vi, m_vertexInputCount, unsigned(fetched));
                         for (const auto &attribute: first)
                             for (const auto value: attribute)
@@ -5418,9 +5462,13 @@ namespace Core::Gfx {
             // too. Software fallback re-executes the reference program per corner.
             // Compact vertices are renumbered: a program that reads its index gets the guest
             // one from an attribute after its declared inputs. Without a free slot, only an
-            // unverified sequential triangle list preserves gl_VertexIndex.
-            bool indexSupported = !candidate->readsVertexIndex || (!indexed && !cmd.gpr[2] && mode == 4 && !verifyVertices);
-            if (*candidate && candidate->readsVertexIndex && mode != 1 && !verifyVertices && m_vertexInputCount < 16 && m_vsShader) {
+            // unverified sequential triangle list preserves gl_VertexIndex. The same attribute
+            // carries the instance index of draws with several instances.
+            const bool readsInstance = candidate->readsInstanceIndex && instances > 1;
+            bool indexSupported =
+                    !readsInstance && (!candidate->readsVertexIndex || (!indexed && !cmd.gpr[2] && mode == 4 && instances == 1 && !verifyVertices));
+            if (*candidate && (candidate->readsVertexIndex || readsInstance) && mode != 1 && !verifyVertices && m_vertexInputCount < 16 &&
+                m_vsShader) {
                 auto &variant = m_vsShader->indexedVertexShaders[{candidate, m_vertexInputCount}];
                 if (!variant)
                     variant = std::make_shared<const Latte::VertexShader>(Latte::withVertexIndexAttribute(*candidate, m_vertexInputCount));
@@ -5923,8 +5971,9 @@ namespace Core::Gfx {
                             preshadedReady[slot] = 0; // runShader reports the failure as before
                             continue;
                         }
-                        preshaded[slot] = LatteVsInterp::runVertex(*vertexDeclaration, std::span(attribs).first(m_vertexInputCount), m_vsRegs, 64,
-                                                                   kcache, {}, unique[k]);
+                        preshaded[slot] =
+                                LatteVsInterp::runVertex(*vertexDeclaration, std::span(attribs).first(m_vertexInputCount), m_vsRegs, 64, kcache, {},
+                                                         attributeFetch.vertexIndex(unique[k]), {}, attributeFetch.instanceIndex(unique[k]));
                         preshadedReady[slot] = 1;
                     }
                 };
@@ -5979,7 +6028,7 @@ namespace Core::Gfx {
                 // the conversion only depends on the bytes each element reads, relative to them.
                 // Only what the read elements see of their bindings: the others' state changes
                 // between frames without affecting this draw.
-                directLayout.clear();
+                directLayout.assign({attributeFetch.firstVertex, attributeFetch.vertexSpan});
                 for (const auto &e: attributeFetch.elements) {
                     if (e.out >= attributeStride)
                         continue;
@@ -5988,11 +6037,14 @@ namespace Core::Gfx {
                         continue;
                     directLayout.push_back(e.stride);
                     directLayout.push_back(e.size);
-                    if (e.stride && low >= e.count) {
+                    // The base instance moves these elements without changing the state above.
+                    directLayout.push_back(e.divisor ? std::uint32_t(std::min<std::uint64_t>(e.count, instances)) : 0);
+                    const auto firstRow = attributeFetch.rows(e, low, high).first;
+                    if (e.stride && firstRow >= e.count) {
                         directLayout.push_back(~0u);
                         continue;
                     }
-                    const auto start = std::uint64_t(e.address) + e.offset + (e.stride ? std::uint64_t(low) * e.stride : 0);
+                    const auto start = std::uint64_t(e.address) + e.offset + (e.stride ? std::uint64_t(firstRow) * e.stride : 0);
                     std::uint32_t source = 0;
                     while (source + 1 < directSources.size() && directSources[source + 1].first <= start)
                         ++source;
@@ -6113,7 +6165,8 @@ namespace Core::Gfx {
                     directAttributes.resize(base + stride);
                     // A program without declared inputs still gets slot 0's default.
                     if (vertexIndexAttribute)
-                        directAttributes[base + attributeStride] = {float(vi), 0, 0, 1};
+                        directAttributes[base + attributeStride] = {float(attributeFetch.vertexIndex(vi)), float(attributeFetch.instanceIndex(vi)), 0,
+                                                                    1};
                     else if (!attributeStride)
                         directAttributes[base] = {1, 1, 1, 1};
                     slot = fetchAttributes(attributeFetch, vi, std::span(directAttributes).subspan(base, attributeStride))
@@ -6138,8 +6191,10 @@ namespace Core::Gfx {
                     }
                 directAttributes.assign(used.size() * stride, std::array<float, 4>{0, 0, 0, 1});
                 if (vertexIndexAttribute)
-                    for (std::size_t v = 0; v < used.size(); ++v)
-                        directAttributes[v * stride + attributeStride][0] = float(used[v]);
+                    for (std::size_t v = 0; v < used.size(); ++v) {
+                        directAttributes[v * stride + attributeStride][0] = float(attributeFetch.vertexIndex(used[v]));
+                        directAttributes[v * stride + attributeStride][1] = float(attributeFetch.instanceIndex(used[v]));
+                    }
                 std::vector<std::uint8_t> failed(used.size());
                 decodeBatch(
                         attributeFetch, attributeStride, used.size(), stride, [&](std::size_t v) { return used[v]; }, directAttributes.data(),

@@ -175,7 +175,8 @@ namespace Core::Gfx::Latte {
                 FragmentShader &shader;
                 std::array<unsigned, 2> bank{}, address{}, mode{};
                 std::array<bool, 4> addressValid{};
-                bool indexLive{};
+                // R0.x and R0.w still hold the vertex and instance index.
+                bool indexLive{}, instanceLive{};
                 std::string read(const Src &src)
                 {
                     if (src.sel >= 128 && src.sel < 192 && mode[(src.sel - 128) / 32]) {
@@ -202,6 +203,8 @@ namespace Core::Gfx::Latte {
             // encode R0.x in the operands they ignore.
             if (constants.indexLive && !s.chan && s.sel < 128 && s.rel)
                 constants.shader.readsVertexIndex = true;
+            if (constants.instanceLive && s.chan == 3 && s.sel < 128 && s.rel)
+                constants.shader.readsInstanceIndex = true;
             std::string value;
             if (s.rel) {
                 const auto indexMode = (instruction.raw0 >> 26) & 7;
@@ -534,7 +537,7 @@ namespace Core::Gfx::Latte {
         result.exportsColor = false;
         result.constantRegisters = 0;
         LoweringConstants constants{result, {}, {}, {}};
-        constants.indexLive = vertexStage && !streamStrides;
+        constants.indexLive = constants.instanceLive = vertexStage && !streamStrides;
         try {
             if (!program.valid || program.words.size() < 2 || colorExport >= 8 || (!onlyColorZero && colorExport) ||
                 (!colorSlots.empty() && !onlyColorZero) || std::ranges::any_of(colorSlots, [](unsigned slot) { return slot >= 8; }))
@@ -594,21 +597,25 @@ namespace Core::Gfx::Latte {
                 if ((!isAluClause(words[cf + 1]) && cfEop(words[cf + 1])) || (!isAluClause(words[cf + 1]) && cfInst(words[cf + 1]) == CF_RETURN))
                     break;
             }
-            // R0.x holds the vertex index until its first unconditional overwrite.
-            // Look for it as a source in the code emitted since `begin`.
+            // R0.x holds the vertex index and R0.w the instance index until their first
+            // unconditional overwrite. Look for them as sources in the code emitted since `begin`.
             std::size_t clauseStart = body.size();
             const auto noteIndexReads = [&](std::size_t begin) {
-                constexpr std::string_view reg = "r[0][0]";
-                for (auto at = body.find(reg, begin); constants.indexLive && at != std::string::npos; at = body.find(reg, at + reg.size()))
-                    result.readsVertexIndex |= !std::string_view(body).substr(at + reg.size()).starts_with('=');
+                const auto note = [&](std::string_view reg, bool live, bool &reads) {
+                    for (auto at = body.find(reg, begin); live && at != std::string::npos; at = body.find(reg, at + reg.size()))
+                        reads |= !std::string_view(body).substr(at + reg.size()).starts_with('=');
+                };
+                note("r[0][0]", constants.indexLive, result.readsVertexIndex);
+                note("r[0][3]", constants.instanceLive, result.readsInstanceIndex);
             };
-            // Fetches write R0.x after reading their operands, already emitted by then.
+            // Fetches write R0 after reading their operands, already emitted by then.
             const auto fetched = [&](unsigned gpr, unsigned channel, std::size_t cf) {
-                if (gpr || channel || !constants.indexLive || (depth ? !allActive : rootMaskChanged) ||
+                auto &live = channel ? constants.instanceLive : constants.indexLive;
+                if (gpr || (channel && channel != 3) || !live || (depth ? !allActive : rootMaskChanged) ||
                     std::ranges::any_of(jumpTargets, [&](const auto &target) { return target.first > cf / 2; }))
                     return;
                 noteIndexReads(clauseStart);
-                constants.indexLive = false;
+                live = false;
             };
             for (std::size_t cf = 0; cf + 1 < words.size(); cf += 2) {
                 noteIndexReads(std::exchange(clauseStart, body.size()));
@@ -739,8 +746,9 @@ namespace Core::Gfx::Latte {
                         for (unsigned i = 0; i < group.size(); ++i) {
                             const auto &in = group[i];
                             // A pushed region whose lanes are all still active overwrites it as well.
-                            if ((unconditional || (allActive && noPendingJump)) && !in.predSel && in.writeMask && !in.dstGpr && !in.dstChan)
-                                constants.indexLive = false;
+                            if ((unconditional || (allActive && noPendingJump)) && !in.predSel && in.writeMask && !in.dstGpr &&
+                                (!in.dstChan || in.dstChan == 3))
+                                (in.dstChan ? constants.instanceLive : constants.indexLive) = false;
                             wholeQuadWrites.write(in, depth, !scalarReference && wholeQuad && !clauseMaskUniform, unconditional);
                             uniformValues.write(in, uniformResults[i], clauseAllActive, clauseMaskUniform && (!in.predSel || groupPredicateUniform));
                             if (!in.op3 && (in.raw1 & 8u))
@@ -1462,6 +1470,8 @@ vec3 cubeDirectionReference(vec3 coord) {
             // need the complete register file, including zero-initialized gaps.
             if (result.readsVertexIndex)
                 body.insert(body.find('\n') + 1, "r[0][0]=uintBitsToFloat(uint(gl_VertexIndex));\n");
+            if (result.readsInstanceIndex)
+                body.insert(body.find('\n') + 1, "r[0][3]=uintBitsToFloat(uint(gl_InstanceIndex));\n");
             bool dynamicGpr = false;
             for (const auto &[key, groups]: program.clauses)
                 for (const auto &group: groups)
@@ -1530,8 +1540,11 @@ vec3 cubeDirectionReference(vec3 coord) {
             return at != std::string::npos;
         };
         if (!shader || slot >= 16 ||
-            !replace(std::format("=attributes[{}];", slot), slot == 0 ? "=vec4(1.0);" : slot < 4 ? "=vec4(0.0,0.0,0.0,1.0);" : "=vec4(0.0);") ||
-            !replace("uint(gl_VertexIndex)", std::format("uint(attributes[{}].x)", slot))) {
+            !replace(std::format("=attributes[{}];", slot), slot == 0  ? "=vec4(1.0);"
+                                                            : slot < 4 ? "=vec4(0.0,0.0,0.0,1.0);"
+                                                                       : "=vec4(0.0);") ||
+            (shader.readsVertexIndex && !replace("uint(gl_VertexIndex)", std::format("uint(attributes[{}].x)", slot))) ||
+            (shader.readsInstanceIndex && !replace("uint(gl_InstanceIndex)", std::format("uint(attributes[{}].y)", slot)))) {
             result = {};
             result.error = "vertex index attribute unavailable";
             return result;

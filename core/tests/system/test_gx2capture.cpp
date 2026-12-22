@@ -5316,6 +5316,88 @@ class Gx2SceneTest : public Gx2CaptureTest {
         }
 };
 
+TEST_F(Gx2SceneTest, InstancedDrawsRepeatTheirPrimitivesWithPerInstanceAttributes)
+{
+    using namespace Core::Gfx::Latte;
+    // Position = corner + instance offset; the color is the instance attribute.
+    const auto vertex = vertexProgram({alu(0, 1, 0, 1, 0, 2, 0), alu(0, 1, 1, 1, 1, 2, 1)}, 2);
+    for (const bool indexed: {false, true})
+        for (const unsigned mode: {4u, 5u, 6u, 0x13u})
+            for (const unsigned divisor: {1u, 2u}) {
+                SCOPED_TRACE(std::format("indexed={} mode={} divisor={}", indexed, mode, divisor));
+                begin(vertex, {0, DONE | 0x688u}, 2);
+                fetch({0, 0, 0, 0x813, 0, 0, 0x00010203, 3, 1, 1, 0, 0x813, 1, divisor, 0x00010203, 3});
+                // One quadrant, starting at vertex 2 to check the base vertex too.
+                const float corners[4][2]{{-1, 1}, {0, 1}, {-1, 0}, {0, 0}};
+                const auto order = mode == 4                   ? std::vector<unsigned>{0, 1, 2, 2, 1, 3}
+                                   : mode == 5 || mode == 0x13 ? std::vector<unsigned>{0, 1, 3, 2}
+                                                               : std::vector<unsigned>{0, 1, 2, 3};
+                for (unsigned i = 0; i < order.size(); ++i) {
+                    floats(VERTICES + (i + 2) * 16, {corners[order[i]][0], corners[order[i]][1], 0, 1});
+                    cpu->m_memory.write<std::uint16_t>(INDICES + i * 2, std::uint16_t(i));
+                }
+                // The draw starts at instance 3; the first three elements would cover the target.
+                for (unsigned i = 0; i < 3; ++i)
+                    floats(INSTANCES + i * 16, {0, 0, 0, 1});
+                floats(INSTANCES + 3 * 16, {0, 0, .2f, 1, 1, 0, .4f, 1, 0, -1, .6f, 1, 1, -1, .8f, 1});
+                record("GX2SetAttribBuffer", {0, 8 * 16, 16, VERTICES});
+                record("GX2SetAttribBuffer", {1, 7 * 16, 16, INSTANCES});
+                const auto count = unsigned(order.size()), instances = 4 * divisor;
+                if (indexed)
+                    record("GX2DrawIndexedEx2", {mode, count, 4, INDICES, 2, instances, 3});
+                else
+                    record("GX2DrawEx2", {mode, count, 2, instances, 3});
+                present();
+                const auto replayer = replayBoth(1);
+                for (unsigned y = 0; y < 8; ++y)
+                    for (unsigned x = 0; x < 8; ++x) {
+                        const unsigned right = x / 4, quadrant = right + y / 4 * 2;
+                        ASSERT_EQ(pixel(*replayer, x, y), (std::array{right * 255, 0u, 51 * (quadrant + 1)})) << x << ',' << y;
+                    }
+            }
+}
+
+TEST_F(Gx2SceneTest, DrawsWithoutABaseInstanceStartAtTheFirstInstance)
+{
+    begin(vertexProgram({}, 2), {0, DONE | 0x688u}, 2);
+    floats(VERTICES, {-1, 1, 0, 1, 3, 1, 0, 1, -1, -3, 0, 1});
+    floats(INSTANCES, {.2f, .4f, .6f, 1, 1, 1, 1, 1});
+    for (unsigned i = 0; i < 3; ++i)
+        cpu->m_memory.write<std::uint16_t>(INDICES + i * 2, std::uint16_t(i));
+    for (const bool indexed: {false, true}) {
+        SCOPED_TRACE(indexed);
+        target();
+        fetch({0, 0, 0, 0x813, 0, 0, 0x00010203, 3, 1, 1, 0, 0x813, 1, 1, 0x00010203, 3});
+        record("GX2SetAttribBuffer", {0, 48, 16, VERTICES});
+        record("GX2SetAttribBuffer", {1, 32, 16, INSTANCES});
+        // The registers after the last argument hold whatever the title left there.
+        if (indexed)
+            record("GX2DrawIndexedEx", {4, 3, 4, INDICES, 0, 1, 1, 1});
+        else
+            record("GX2DrawEx", {4, 3, 0, 1, 1, 1});
+        present();
+        EXPECT_EQ(pixel(*replayBoth(1), 4, 4), (std::array{51u, 102u, 153u}));
+    }
+}
+
+TEST_F(Gx2SceneTest, VertexProgramsReadTheirInstanceIndex)
+{
+    using namespace Core::Gfx::Latte;
+    // R2.x = float(instance index) moves the second instance right and colors it red.
+    auto vertex = vertexProgram({alu(OP2_INT_TO_FLT, 2, 0, 0, 3), alu(0, 1, 0, 1, 0, 2, 0)}, 2);
+    vertex[5] = DONE | 0xB20u; // (x, 0, 0, 1)
+    begin(vertex, {0, DONE | 0x688u}, 1);
+    fetch({0, 0, 0, 0x813, 0, 0, 0x00010203, 3});
+    floats(VERTICES, {-1, 1, 0, 1, 0, 1, 0, 1, -1, -1, 0, 1, 0, -1, 0, 1});
+    record("GX2SetAttribBuffer", {0, 64, 16, VERTICES});
+    record("GX2DrawEx", {6, 4, 0, 2});
+    present();
+    const auto replayer = replayBoth(1);
+    for (unsigned y = 0; y < 8; ++y)
+        for (unsigned x = 0; x < 8; ++x)
+            ASSERT_EQ(pixel(*replayer, x, y), (std::array{x < 4 ? 0u : 255u, 0u, 0u})) << x << ',' << y;
+}
+
 TEST_F(Gx2SceneTest, ShadersLoadedOverFreedOnesReplaceThem)
 {
     using namespace Core::Gfx;
