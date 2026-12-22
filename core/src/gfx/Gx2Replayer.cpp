@@ -6194,8 +6194,6 @@ namespace Core::Gfx {
             std::vector<std::shared_ptr<ArraySnapshot>> arrays;
             std::vector<std::shared_ptr<DecodedTexture>> decodedTextures;
             std::vector<std::shared_ptr<MipSnapshot>> mipTextures;
-            ownedTextures.reserve(shader.textures.size());
-            ownedFloatTextures.reserve(shader.textures.size());
             auto allBindings = shader.textures;
             if (nativeVertexShader)
                 for (auto binding: nativeVertexShader->textures) {
@@ -6204,6 +6202,10 @@ namespace Core::Gfx {
                 }
             ownedTextures.reserve(allBindings.size());
             ownedFloatTextures.reserve(allBindings.size());
+            textures.reserve(allBindings.size());
+            // What the texel readers refer to: two pointers fit std::function without an allocation.
+            std::vector<std::pair<const Surface *, const std::vector<std::uint8_t> *>> texelSources;
+            texelSources.reserve(allBindings.size());
             // Reject derivative-dependent draws before resolving large texture
             // arrays. The backend checks the same constraints at submission.
             if (shader.requiresDerivativeFreeSampling && dynamic_cast<VulkanRasterBackend *>(m_rasterBackend.get()))
@@ -6230,7 +6232,8 @@ namespace Core::Gfx {
                     unsupportedReason = "replayer#1";
                     break;
                 }
-                const auto surface = boundSurfaces[binding.resource];
+                // The texel readers below keep a reference: bound state does not change during a draw.
+                const Surface &surface = boundSurfaces[binding.resource];
                 if (surface.dimension == 5 && (!binding.explicitLod || surface.mipCount <= 1)) {
                     // Arrays whose layers were rendered as separate surfaces (MK8's cascaded shadow
                     // maps, HDR and volume slices): pass each layer's current version, so resident
@@ -6238,11 +6241,10 @@ namespace Core::Gfx {
                     // Explicit LODs of a single-level view always select that level.
                     bool depthLayers = false;
                     if (auto layers = renderedArrayLayers(surface, depthLayers); !layers.empty()) {
-                        textures.push_back(
-                                {binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
-                                     return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
-                                                          (float(y) + 0.5f) / float(surface.height), 0, nullptr);
-                                 }});
+                        textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&](unsigned x, unsigned y) {
+                                                return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
+                                                                     (float(y) + 0.5f) / float(surface.height), 0, nullptr);
+                                            }});
                         textures.back().renderedLayers = std::move(layers);
                         textures.back().layers = surface.sliceCount;
                         textures.back().unorm8Pitch = surface.pitch;
@@ -6254,11 +6256,10 @@ namespace Core::Gfx {
                         continue;
                     }
                     if (const auto layers = layerSnapshot(surface)) {
-                        textures.push_back(
-                                {binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
-                                     return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
-                                                          (float(y) + 0.5f) / float(surface.height), 0, nullptr);
-                                 }});
+                        textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&](unsigned x, unsigned y) {
+                                                return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
+                                                                     (float(y) + 0.5f) / float(surface.height), 0, nullptr);
+                                            }});
                         auto &texture = textures.back();
                         if (surface.format == 0x816) {
                             texture.r11g11b10Bytes = *layers;
@@ -6298,11 +6299,10 @@ namespace Core::Gfx {
                                             : vertexChain                         ? vertexChains[binding.resource]
                                                                                   : renderedSubresources(surface, levels);
                         !subresources.empty()) {
-                        textures.push_back(
-                                {binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
-                                     return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
-                                                          (float(y) + 0.5f) / float(surface.height), 0, nullptr);
-                                 }});
+                        textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&](unsigned x, unsigned y) {
+                                                return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
+                                                                     (float(y) + 0.5f) / float(surface.height), 0, nullptr);
+                                            }});
                         auto &texture = textures.back();
                         texture.renderedLayers = std::move(subresources);
                         texture.renderedLevels = levels;
@@ -6417,7 +6417,7 @@ namespace Core::Gfx {
                                                         surface.format, surface.aa);
                         break;
                     }
-                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
+                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&](unsigned x, unsigned y) {
                                             return sampleTexture(surface, TextureSampler{}, (float(x) + .5f) / float(surface.width),
                                                                  (float(y) + .5f) / float(surface.height));
                                         }});
@@ -6465,7 +6465,7 @@ namespace Core::Gfx {
                                                                  key.format, bool(backing.pending));
                         break;
                     }
-                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
+                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&](unsigned x, unsigned y) {
                                             return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
                                                                  (float(y) + 0.5f) / float(surface.height), 0, nullptr);
                                         }});
@@ -6496,7 +6496,7 @@ namespace Core::Gfx {
                                                         surface.height, surface.depth, surface.format, surface.tileMode);
                         break;
                     }
-                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
+                    textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [&](unsigned x, unsigned y) {
                                             return sampleTexture(surface, TextureSampler{}, (float(x) + .5f) / float(surface.width),
                                                                  (float(y) + .5f) / float(surface.height));
                                         }});
@@ -6509,7 +6509,7 @@ namespace Core::Gfx {
                     // Unbound slot: sampleTexture() returns zero texels through the
                     // component selectors, so a 1x1 zero texture matches the reference.
                     textures.push_back({binding, 1, 1, boundSamplers[binding.sampler],
-                                        [&, surface](unsigned, unsigned) { return sampleTexture(surface, TextureSampler{}, .5f, .5f); }});
+                                        [&](unsigned, unsigned) { return sampleTexture(surface, TextureSampler{}, .5f, .5f); }});
                     textures.back().unorm8 = ownedTextures.emplace_back(4, std::uint8_t{0});
                     textures.back().unorm8Pitch = 1;
                     textures.back().unorm8Map = surface.compMap;
@@ -6524,7 +6524,7 @@ namespace Core::Gfx {
                     if (!m_zeroTexels || m_zeroTexels->size() < bytes)
                         m_zeroTexels = std::make_shared<const std::vector<std::uint8_t>>(bytes, std::uint8_t{0});
                     textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler],
-                                        [&, surface](unsigned, unsigned) { return sampleTexture(surface, TextureSampler{}, .5f, .5f); }});
+                                        [&](unsigned, unsigned) { return sampleTexture(surface, TextureSampler{}, .5f, .5f); }});
                     textures.back().unorm8 = std::span(*m_zeroTexels).first(bytes);
                     textures.back().unorm8Pitch = surface.width;
                     textures.back().unorm8Map = surface.compMap;
@@ -6545,13 +6545,14 @@ namespace Core::Gfx {
                 // conversion below. Other float/integer formats remain incomplete.
                 const bool rawBytes = format != 2 && format != 8 && (format < 0x31 || format > 0x35);
                 const unsigned texelBytes = format == 1 ? 1 : format == 7 ? 2 : 4;
-                textures.push_back(
-                        {binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface, backing](unsigned x, unsigned y) {
-                             if (x >= surface.width || y >= surface.height)
-                                 throw std::out_of_range("Raster backend texel coordinate");
-                             return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
-                                                  (float(y) + 0.5f) / float(surface.height), 0, backing);
-                         }});
+                const auto &source = texelSources.emplace_back(&surface, backing);
+                textures.push_back({binding, surface.width, surface.height, boundSamplers[binding.sampler], [this, &source](unsigned x, unsigned y) {
+                                        const auto &[view, pixels] = source;
+                                        if (x >= view->width || y >= view->height)
+                                            throw std::out_of_range("Raster backend texel coordinate");
+                                        return sampleTexture(*view, TextureSampler{}, (float(x) + 0.5f) / float(view->width),
+                                                             (float(y) + 0.5f) / float(view->height), 0, pixels);
+                                    }});
                 if (surface.format == 0xF && !backing) {
                     const auto decoded = decodedTexture(surface, false, true);
                     if (!decoded) {
