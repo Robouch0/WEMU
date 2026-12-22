@@ -642,6 +642,10 @@ namespace Core::Gfx {
                     // Resource types, color slots, position register, scalar reference: all targets in one pass.
                     std::map<std::tuple<std::uint64_t, std::vector<unsigned>, unsigned, bool>, std::shared_ptr<const Latte::FragmentShader>> splitShaders;
             };
+            using ShaderCache = std::unordered_map<std::uint32_t, std::shared_ptr<ShaderProgram>>;
+            // The program of the shader structure at `shader`, captured again when its bytecode changed.
+            std::shared_ptr<ShaderProgram> shaderProgram(ShaderCache &cache, std::uint32_t shader, std::uint32_t program, std::uint32_t buffer,
+                                                         const char *stage);
             [[nodiscard]] static const std::vector<std::uint32_t> &programWords(const std::shared_ptr<ShaderProgram> &program);
             [[nodiscard]] const std::vector<std::uint32_t> &vsProgram() const { return programWords(m_vsShader); }
             [[nodiscard]] const std::vector<std::uint32_t> &psProgram() const { return programWords(m_psShader); }
@@ -675,7 +679,7 @@ namespace Core::Gfx {
             std::shared_ptr<ShaderProgram> m_vsShader;
             std::optional<unsigned> m_streamOutVerifyEvery;
             std::uint64_t m_nativeStreamOutPasses{}, m_comparedStreamOutPasses{};
-            std::unordered_map<std::uint32_t, std::shared_ptr<ShaderProgram>> m_vsCache;
+            ShaderCache m_vsCache;
             // Vertex uniform BLOCKS (GX2SetVertexUniformBlock): payload snapshots per binding —
             // read through the shader's kcache windows in uniform-block mode.
             std::array<std::vector<std::uint32_t>, 16> m_vsBlocks{};
@@ -685,7 +689,7 @@ namespace Core::Gfx {
             float m_psRegs[256]{};
             bool m_psRegsFresh{false};
             std::shared_ptr<ShaderProgram> m_psShader;
-            std::unordered_map<std::uint32_t, std::shared_ptr<ShaderProgram>> m_psCache;
+            ShaderCache m_psCache;
             // Opt-in translation audit only; no native dispatch authorization.
             std::map<std::pair<std::vector<std::uint32_t>, bool>, Latte::FragmentShader> m_nativeAuditCache;
             Latte::FragmentShaderCache m_fragmentShaderCache;

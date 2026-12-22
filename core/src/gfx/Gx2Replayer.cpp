@@ -2447,6 +2447,59 @@ namespace Core::Gfx {
         return out;
     }
 
+    std::shared_ptr<Gx2Replayer::ShaderProgram> Gx2Replayer::shaderProgram(ShaderCache &cache, std::uint32_t shader, std::uint32_t program,
+                                                                           std::uint32_t buffer, const char *stage)
+    {
+        // The program is a size and an address, or a GX2R buffer when the address is null.
+        const std::uint8_t *code = nullptr;
+        std::uint32_t size = 0, address = 0;
+        try {
+            size = m_mem->read<std::uint32_t>(program);
+            address = m_mem->read<std::uint32_t>(program + 4);
+            if (!address) {
+                const auto bytes = std::uint64_t(m_mem->read<std::uint32_t>(buffer)) * m_mem->read<std::uint32_t>(buffer + 4);
+                size = bytes <= 0x10000 ? std::uint32_t(bytes) : 0;
+                address = m_mem->read<std::uint32_t>(buffer + 8);
+            }
+        } catch (const Core::MemoryException &) {
+            address = 0;
+        }
+        if (address && size >= 8 && size <= 0x10000) {
+            flushStreamOut(address, size);
+            code = std::as_const(*m_mem).hostPtr(address, size);
+        }
+        // Shader bytecode is little-endian in guest memory.
+        const auto wordAt = [&](std::size_t i) {
+            std::uint32_t word;
+            std::memcpy(&word, code + i * 4, 4);
+            if constexpr (std::endian::native == std::endian::big)
+                word = std::byteswap(word);
+            return word;
+        };
+        const std::size_t count = code ? size / 4 : 0;
+        // Titles load other shaders over freed ones: an address names a program only while memory
+        // still holds the same bytecode.
+        auto &cached = cache[shader];
+        if (cached && cached->words.size() == count) {
+            bool same = true;
+            if constexpr (std::endian::native == std::endian::little)
+                same = !count || std::memcmp(cached->words.data(), code, count * 4) == 0;
+            else
+                for (std::size_t i = 0; same && i < count; ++i)
+                    same = cached->words[i] == wordAt(i);
+            if (same)
+                return cached;
+        }
+        std::vector<std::uint32_t> words(count);
+        for (std::size_t i = 0; i < count; ++i)
+            words[i] = wordAt(i);
+        Utils::Log::error("[GX2] {} 0x{:08X}: size={} program=0x{:08X} -> {} dwords captured", stage, shader, size, address, words.size());
+        if (&cache == &m_psCache)
+            summarizePixelShaderBytecode(words, shader);
+        cached = std::make_shared<ShaderProgram>(ShaderProgram{std::move(words)});
+        return cached;
+    }
+
     const std::vector<std::uint32_t> &Gx2Replayer::programWords(const std::shared_ptr<ShaderProgram> &program)
     {
         static const std::vector<std::uint32_t> none;
@@ -8045,32 +8098,7 @@ namespace Core::Gfx {
                         for (unsigned i = 0; i < 4; ++i)
                             m_vertexOutputSemantics[word * 4 + i] = (ids >> (i * 8)) & 0xFF;
                     }
-                    auto it = m_vsCache.find(sh);
-                    if (it == m_vsCache.end()) {
-                        std::vector<std::uint32_t> prog;
-                        std::uint32_t size = 0, ptr = 0;
-                        try {
-                            size = m_mem->read<std::uint32_t>(sh + 0xD0);
-                            ptr = m_mem->read<std::uint32_t>(sh + 0xD4);
-                            if (!ptr) {
-                                const auto bytes = std::uint64_t(m_mem->read<std::uint32_t>(sh + 0x128)) * m_mem->read<std::uint32_t>(sh + 0x12C);
-                                size = bytes <= 0x10000 ? std::uint32_t(bytes) : 0;
-                                ptr = m_mem->read<std::uint32_t>(sh + 0x130);
-                            }
-                            // Shader bytecode is little-endian in guest memory; read<> assumes
-                            // big-endian, so swap back.
-                            if (ptr && size >= 8 && size <= 0x10000)
-                                flushStreamOut(ptr, size);
-                            if (ptr && size >= 8 && size <= 0x10000)
-                                for (std::uint32_t i = 0; i < size / 4; i++)
-                                    prog.push_back(std::byteswap(m_mem->read<std::uint32_t>(ptr + i * 4)));
-                        } catch (const Core::MemoryException &) {
-                            prog.clear();
-                        }
-                        Utils::Log::error("[GX2] VS 0x{:08X}: size={} program=0x{:08X} -> {} dwords captured", sh, size, ptr, prog.size());
-                        it = m_vsCache.emplace(sh, std::make_shared<ShaderProgram>(ShaderProgram{std::move(prog)})).first;
-                    }
-                    m_vsShader = it->second;
+                    m_vsShader = shaderProgram(m_vsCache, sh, sh + 0xD0, sh + 0x128, "VS");
                     if (m_dumpSurfaces && !vsProgram().empty()) {
                         const char *dir = std::getenv("WEMU_FB_DUMP_DIR");
                         char path[512];
@@ -8107,31 +8135,7 @@ namespace Core::Gfx {
                             m_pixelInputSemantics[i] = i;
                     for (unsigned i = 0; i < inputCount; ++i)
                         m_pixelInputSemantics[i] = m_mem->read<std::uint32_t>(sh + 0x14 + i * 4) & 0xFF;
-                    auto it = m_psCache.find(sh);
-                    if (it == m_psCache.end()) {
-                        std::vector<std::uint32_t> prog;
-                        std::uint32_t size = 0, ptr = 0;
-                        try {
-                            size = m_mem->read<std::uint32_t>(sh + 0xA4);
-                            ptr = m_mem->read<std::uint32_t>(sh + 0xA8);
-                            if (!ptr) {
-                                const auto bytes = std::uint64_t(m_mem->read<std::uint32_t>(sh + 0xDC)) * m_mem->read<std::uint32_t>(sh + 0xE0);
-                                size = bytes <= 0x10000 ? std::uint32_t(bytes) : 0;
-                                ptr = m_mem->read<std::uint32_t>(sh + 0xE4);
-                            }
-                            if (ptr && size >= 8 && size <= 0x10000)
-                                flushStreamOut(ptr, size);
-                            if (ptr && size >= 8 && size <= 0x10000)
-                                for (std::uint32_t i = 0; i < size / 4; i++)
-                                    prog.push_back(std::byteswap(m_mem->read<std::uint32_t>(ptr + i * 4)));
-                        } catch (const Core::MemoryException &) {
-                            prog.clear();
-                        }
-                        Utils::Log::error("[GX2] PS 0x{:08X}: size={} program=0x{:08X} -> {} dwords captured", sh, size, ptr, prog.size());
-                        summarizePixelShaderBytecode(prog, sh);
-                        it = m_psCache.emplace(sh, std::make_shared<ShaderProgram>(ShaderProgram{std::move(prog)})).first;
-                    }
-                    m_psShader = it->second;
+                    m_psShader = shaderProgram(m_psCache, sh, sh + 0xA4, sh + 0xDC, "PS");
                     if (m_dumpSurfaces && !psProgram().empty()) {
                         const char *dir = std::getenv("WEMU_FB_DUMP_DIR");
                         char path[512];

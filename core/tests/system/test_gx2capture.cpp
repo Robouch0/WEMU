@@ -5316,6 +5316,38 @@ class Gx2SceneTest : public Gx2CaptureTest {
         }
 };
 
+TEST_F(Gx2SceneTest, ShadersLoadedOverFreedOnesReplaceThem)
+{
+    using namespace Core::Gfx;
+    begin(vertexProgram({}, 1), {0, DONE | 0x688u}, 1);
+    const auto draw = [&] {
+        target();
+        fetch({0, 0, 0, 0x813, 0, 0, 0x00010203, 3});
+        floats(VERTICES, {-1, 1, 0, 1, 3, 1, 0, 1, -1, -3, 0, 1});
+        record("GX2SetAttribBuffer", {0, 48, 16, VERTICES});
+        record("GX2DrawEx", {4, 3, 0, 1});
+        present();
+    };
+    Gx2Replayer replayer;
+    replayer.setRasterBackend(backend);
+    draw();
+    replayer.replay(gx2Stream(), &cpu->m_memory);
+    // The color is the position: blue holds Z, which is 0.
+    EXPECT_EQ(pixel(replayer, 7, 0)[2], 0u);
+    // Same structures and addresses, new bytecode: blue reads W instead, then red does as well.
+    code(PS_CODE, {0, DONE | 0x6C8u});
+    draw();
+    replayer.replay(gx2Stream(), &cpu->m_memory);
+    EXPECT_EQ(pixel(replayer, 7, 0)[2], 255u);
+    EXPECT_EQ(pixel(replayer, 0, 7)[0], 0u);
+    auto vertex = vertexProgram({}, 1);
+    vertex[3] = DONE | 0x68Bu; // X takes W
+    code(VS_CODE, vertex);
+    draw();
+    replayer.replay(gx2Stream(), &cpu->m_memory);
+    EXPECT_EQ(pixel(replayer, 0, 7)[0], 255u);
+}
+
 TEST_F(Gx2SceneTest, FetchShadersLoadedOverFreedOnesReplaceTheirLayout)
 {
     using namespace Core::Gfx;
