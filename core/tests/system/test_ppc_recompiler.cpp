@@ -1,6 +1,9 @@
+#include <memory>
 #include <random>
+#include <span>
 
 #include "TestFixture.hpp"
+#include "cpu/jit/HostJit.hpp"
 #include "cpu/recompiler/Block.hpp"
 #ifdef WEMU_HAS_LLVM
     #include "cpu/recompiler/Dispatcher.hpp"
@@ -132,6 +135,149 @@ TEST_F(PpcFetchInterpreterTest, DataStoresDoNotEndDecodedBlocks)
     EXPECT_EQ(cpu->m_pc, 12u);
     EXPECT_EQ(&cpu->getBlock(reader, 0), &block); // unchanged words reuse the cached version
 }
+
+#ifdef WEMU_HAS_HOST_JIT
+class HostJitTest : public InstructionTest {
+    protected:
+        static constexpr unsigned app = Core::Memory::MemoryMap::ApplicationCode;
+        std::unique_ptr<Core::Jit::HostJit> jit;
+        const Core::Interpreter::Block *block{};
+
+        void TearDown() override { jit.reset(); }
+
+        // Decodes and compiles `words` at pc 0; false when the host has no recompiler.
+        bool compile(std::span<const std::uint32_t> words)
+        {
+            Utils::BeDecoder reader{std::span<const char>(cpu->m_memory.getMemory())};
+            for (unsigned i = 0; i < words.size(); ++i)
+                cpu->m_memory.write<std::uint32_t>(app + i * 4, words[i]);
+            block = &cpu->getBlock(reader, 0);
+            EXPECT_EQ(block->instrs.size(), words.size());
+            std::vector<Core::Jit::GuestInstruction> instrs;
+            for (const auto &decoded: block->instrs)
+                instrs.push_back({decoded.instr.raw, decoded.id});
+            jit = Core::Jit::HostJit::create(*cpu);
+            if (!jit)
+                return false;
+            jit->sync(cpu->m_memory.codeEpoch(), 0);
+            EXPECT_TRUE(jit->compile(0, instrs, block->stores));
+            cpu->m_memory.clearCodeWritten();
+            return true;
+        }
+};
+
+TEST_F(HostJitTest, StoresIntoDecodedCodeLeaveLikeTheInterpreter)
+{
+    const std::array<std::uint32_t, 4> update{0x38A00001, 0x94640008, 0x38C00002, 0x48000004}; // li r5; stwu r3,8(r4); li r6; b
+    if (!compile(update))
+        GTEST_SKIP();
+    const std::uint32_t base = app + 0x200; // on the decoded page
+    const auto start = [&] {
+        cpu->m_pc = 0;
+        cpu->m_gpr[3] = 0x12345678u;
+        cpu->m_gpr[4] = base;
+        cpu->m_gpr[5] = cpu->m_gpr[6] = 0;
+        cpu->m_memory.clearCodeWritten();
+    };
+    const auto check = [&] {
+        EXPECT_EQ(cpu->m_memory.read<std::uint32_t>(base + 8), 0x12345678u);
+        EXPECT_EQ(cpu->m_gpr[4], base + 8);
+        EXPECT_EQ(cpu->m_gpr[5], 1u);
+        EXPECT_EQ(cpu->m_gpr[6], 0u);
+        cpu->m_memory.write<std::uint32_t>(base + 8, 0);
+    };
+    start();
+    EXPECT_EQ(cpu->runBlock(*block), 2u);
+    EXPECT_EQ(cpu->m_pc, 8u);
+    check();
+    start();
+    std::uint64_t retired = 0, lastStore = 0;
+    auto exit = jit->run(retired, 1000, lastStore);
+    EXPECT_EQ(exit.reason, Core::Jit::ExitReason::Done);
+    EXPECT_EQ(exit.pc, 8u);
+    EXPECT_TRUE(exit.stores);
+    EXPECT_EQ(retired, 2u);
+    check();
+
+    // The first lane of a paired store that hits code is replayed whole by the interpreter.
+    const std::array<std::uint32_t, 4> paired{0x38A00001, 0xF0240000, 0x38C00002, 0x48000004}; // li r5; psq_st f1,0(r4),0,qr0; li r6; b
+    ASSERT_TRUE(compile(paired));
+    start();
+    cpu->m_gqr[0] = 0;
+    retired = 0;
+    exit = jit->run(retired, 1000, lastStore);
+    EXPECT_EQ(exit.reason, Core::Jit::ExitReason::Suffix);
+    EXPECT_EQ(exit.blockPc, 0u);
+    EXPECT_EQ(exit.index, 1u);
+    EXPECT_EQ(exit.pc, 4u);
+    EXPECT_EQ(retired, 1u);
+}
+
+TEST_F(HostJitTest, MemoryAccessesMatchInterpreterInEveryRegion)
+{
+    using Memory = Core::Memory;
+    const auto form = [](unsigned opcode, unsigned rt, unsigned offset) { return opcode << 26 | rt << 21 | 4u << 16 | offset; };
+    const std::array<std::uint32_t, 13> words{form(36, 3, 0),  form(44, 3, 6),  form(38, 3, 9),  form(54, 1, 12), // stw, sth, stb, stfd
+                                              form(32, 5, 0),  form(40, 6, 6),  form(42, 7, 6),  form(34, 8, 9), // lwz, lhz, lha, lbz
+                                              form(50, 2, 12), form(48, 3, 12), form(52, 1, 20), form(32, 9, 20), // lfd, lfs, stfs, lwz
+                                              0x48000004u}; // b +4
+    if (!compile(words))
+        GTEST_SKIP();
+
+    constexpr unsigned span = 24;
+    std::vector<std::uint32_t> bases{app + 0x10000, app + 0x10FF3, Memory::STACK_BASE, Memory::STACK_BASE + 0x101,
+                                     std::uint32_t(Memory::STACK_BASE + Memory::STACK_SIZE - span)};
+    for (const auto cache: Memory::LOCKED_CACHE_BASES)
+        bases.insert(bases.end(), {cache, cache + Memory::LOCKED_CACHE_SIZE - span});
+    bases.insert(bases.end(), {Memory::OVERLAY_ARENA_BASE, Memory::OVERLAY_ARENA_BASE + 0x18859D75u,
+                               Memory::OVERLAY_ARENA_BASE + Memory::OVERLAY_ARENA_SIZE - span});
+    const auto start = [&](std::uint32_t base, bool other) {
+        cpu->m_pc = 0;
+        for (unsigned r = 5; r < 10; ++r)
+            cpu->m_gpr[r] = 0xDEADBEEFu;
+        cpu->m_gpr[3] = other ? 0x0BADF00Du : 0x81F2E3D4u;
+        cpu->m_gpr[4] = base;
+        cpu->m_fpr[1] = other ? 7.5 : -1234.625;
+        cpu->m_fpr[2] = cpu->m_fpr[3] = 0;
+    };
+    const auto state = [&](std::uint32_t base) {
+        std::vector<std::uint64_t> values(cpu->m_gpr + 3, cpu->m_gpr + 10);
+        for (unsigned f = 1; f < 4; ++f)
+            values.push_back(std::bit_cast<std::uint64_t>(double(cpu->m_fpr[f])));
+        for (unsigned i = 0; i < span; ++i)
+            values.push_back(cpu->m_memory.read<std::uint8_t>(base + i));
+        return values;
+    };
+    for (const auto base: bases) {
+        SCOPED_TRACE(base);
+        start(base, false);
+        cpu->m_memory.clearCodeWritten();
+        ASSERT_EQ(cpu->runBlock(*block), words.size());
+        const auto expected = state(base);
+        start(base, true); // other contents, so that stale memory or registers would show
+        cpu->runBlock(*block);
+        ASSERT_NE(state(base), expected);
+        start(base, false);
+        std::uint64_t retired = 0, lastStore = 0;
+        const auto exit = jit->run(retired, 1000, lastStore);
+        EXPECT_EQ(exit.reason, Core::Jit::ExitReason::LookupMiss);
+        EXPECT_EQ(exit.pc, words.size() * 4);
+        EXPECT_EQ(retired, words.size());
+        EXPECT_EQ(state(base), expected);
+    }
+    // An access crossing the end of its region is left to the interpreter, which reports the fault.
+    for (const auto base: {std::uint32_t(Memory::STACK_BASE + Memory::STACK_SIZE - 2), Memory::OVERLAY_ARENA_BASE - 2,
+                           Memory::OVERLAY_ARENA_BASE + Memory::OVERLAY_ARENA_SIZE - 2}) {
+        SCOPED_TRACE(base);
+        start(base, false);
+        std::uint64_t retired = 0, lastStore = 0;
+        const auto exit = jit->run(retired, 1000, lastStore);
+        EXPECT_EQ(exit.reason, Core::Jit::ExitReason::Suffix);
+        EXPECT_EQ(exit.index, 0u);
+        EXPECT_EQ(retired, 0u);
+    }
+}
+#endif
 
 TEST(PpcBlockTest, RejectsUnsupportedAndInvalidBlocks)
 {

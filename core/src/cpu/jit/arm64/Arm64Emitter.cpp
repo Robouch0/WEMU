@@ -25,6 +25,13 @@ namespace Core::Jit::Arm64 {
 
         static_assert(Memory::STACK_SIZE % 4096 == 0 && (Memory::STACK_SIZE >> 12) < 4096, "the stack bound is a shifted imm12");
 
+        // Indices in Stubs::load and Stubs::store.
+        constexpr std::size_t loadStub(const unsigned bytes, const bool signExtend)
+        {
+            return bytes == 2 && signExtend ? 4 : static_cast<std::size_t>(std::countr_zero(bytes));
+        }
+        constexpr std::size_t storeStub(const unsigned bytes) { return static_cast<std::size_t>(std::countr_zero(bytes)); }
+
         struct LoadResult {
                 std::uint64_t value;
                 std::uint64_t fault;
@@ -305,6 +312,44 @@ namespace Core::Jit::Arm64 {
         storeContext(ZR, CTX(blockStores));
         b(exit);
 
+        // budgetExit: w0 = pc of a block a due service tick stops.
+        stubs.budgetExit = current();
+        storeContext(0, CTX(exitPc));
+        storeContext(CTX(reason), code(ExitReason::Budget));
+        b(exit);
+
+        // exitBefore, exitAfter: the instructions from the one that left (or after it) did not retire.
+        const auto leaveStub = [&](const bool after) {
+            const std::uint8_t *at = current();
+            lsr(false, 3, 2, 15);
+            storeContext(3, CTX(blockStores));
+            andImm(false, 2, 2, 0x7FFF);
+            if (after) {
+                addImm12(false, 0, 0, 1);
+            } else {
+                storeContext(1, CTX(blockPc));
+                storeContext(0, CTX(index));
+            }
+            sub(false, 2, 2, 0);
+            sub(true, Reg::Retired, Reg::Retired, 2);
+            add(false, 1, 1, 0, Shift::LSL, 2);
+            storeContext(1, CTX(exitPc));
+            storeContext(CTX(reason), code(after ? ExitReason::Done : ExitReason::Suffix));
+            b(exit);
+            return at;
+        };
+        stubs.exitBefore = leaveStub(false);
+        stubs.exitAfter = leaveStub(true);
+
+        for (const unsigned bytes: {1u, 2u, 4u, 8u}) {
+            stubs.load[loadStub(bytes, false)] = current();
+            emitLoadStub(bytes, false);
+            stubs.store[storeStub(bytes)] = current();
+            emitStoreStub(bytes);
+        }
+        stubs.load[loadStub(2, true)] = current();
+        emitLoadStub(2, true);
+
         // hook: w0 = a hooked pc, reached through the lookup table. A due service tick leaves
         // first, as in the interpreter loop. The hook returns to LR (m_pc).
         Label hookLeft;
@@ -382,9 +427,8 @@ namespace Core::Jit::Arm64 {
 
         m_coldOffset = size();
         bind(budget);
-        storeContext(CTX(exitPc), pc);
-        storeContext(CTX(reason), code(ExitReason::Budget));
-        b(m_stubs.exit);
+        mov32(0, pc);
+        b(m_stubs.budgetExit);
         for (std::size_t i = 0; i < m_cold.size(); ++i)
             m_cold[i]();
     }
@@ -477,35 +521,20 @@ namespace Core::Jit::Arm64 {
         return out;
     }
 
-    Assembler::Label &Emitter::exitBefore()
+    void Emitter::leave(const unsigned index, const bool after)
     {
-        Label &label = newLabel();
-        cold([this, &label, pc = m_pc, index = m_index] {
-            bind(label);
-            subImm12(true, Reg::Retired, Reg::Retired, m_count - index);
-            storeContext(CTX(exitPc), pc);
-            storeContext(CTX(blockPc), m_blockPc);
-            storeContext(CTX(index), index);
-            storeContext(CTX(blockStores), m_stores ? 1 : 0);
-            storeContext(CTX(reason), code(ExitReason::Suffix));
-            b(m_stubs.exit);
-        });
-        return label;
-    }
-
-    Assembler::Label &Emitter::exitAfter()
-    {
-        Label &label = newLabel();
-        cold([this, &label, pc = m_pc, index = m_index] {
-            bind(label);
-            if (const auto skipped = m_count - index - 1)
-                subImm12(true, Reg::Retired, Reg::Retired, skipped);
-            storeContext(CTX(exitPc), pc + kInstructionBytes);
-            storeContext(CTX(blockStores), m_stores ? 1 : 0);
-            storeContext(CTX(reason), code(ExitReason::Done));
-            b(m_stubs.exit);
-        });
-        return label;
+        Label *&shared = m_leave[after];
+        if (!shared) {
+            shared = &newLabel();
+            cold([this, &tail = *shared, after] {
+                bind(tail);
+                mov32(1, m_blockPc);
+                mov32(2, m_count | (m_stores ? 1u << 15 : 0u));
+                b(after ? m_stubs.exitAfter : m_stubs.exitBefore);
+            });
+        }
+        mov32(0, index);
+        b(*shared);
     }
 
     // --- Condition register and carry -------------------------------------------------------------
@@ -615,11 +644,9 @@ namespace Core::Jit::Arm64 {
         access(4, 3);
     }
 
-    void Emitter::load(const unsigned bytes, const bool signExtend)
+    Emitter::Access Emitter::loadAccess(const unsigned bytes, const bool signExtend)
     {
-        Label &other = newLabel();
-        Label &done = newLabel();
-        const Access access = [this, bytes, signExtend](const A64::Reg base, const A64::Reg index) {
+        return [this, bytes, signExtend](const A64::Reg base, const A64::Reg index) {
             switch (bytes) {
                 case 1:
                     ldrUxtw(0, 0, base, index);
@@ -640,40 +667,12 @@ namespace Core::Jit::Arm64 {
                     break;
             }
         };
-        stackFirst(bytes, done, access);
-        sub(false, 2, 1, Reg::App);
-        cmp(false, 2, Reg::RamLimit);
-        b(HI, other);
-        access(Reg::Ram, 2);
-        bind(done);
-        Label &fault = exitBefore();
-        cold([this, &other, &done, &fault, access, bytes, signExtend] {
-            Label helper, notStack;
-            bind(other);
-            stackCheck(bytes, notStack, access);
-            b(done);
-            bind(notStack);
-            lockedCache(bytes, helper, access);
-            b(done);
-            bind(helper);
-            mov(true, Reg::SavedEa, 1);
-            mov64(0, reinterpret_cast<std::uint64_t>(m_layout.memory));
-            movz(false, 2, bytes);
-            callHost(reinterpret_cast<const void *>(&loadSlow));
-            cbnz(true, 1, fault);
-            if (bytes == 2 && signExtend)
-                sxth(0, 0);
-            mov(false, 1, Reg::SavedEa);
-            b(done);
-        });
     }
 
-    void Emitter::store(const unsigned bytes, const std::function<void()> &tail, const bool replayOnCodeWrite)
+    Emitter::Access Emitter::storeAccess(const unsigned bytes)
     {
-        Label &slow = newLabel();
-        Label &done = newLabel();
         // The value stays in w0/x0 for the helper.
-        const Access access = [this, bytes](const A64::Reg base, const A64::Reg index) {
+        return [this, bytes](const A64::Reg base, const A64::Reg index) {
             switch (bytes) {
                 case 1:
                     strUxtw(0, 0, base, index);
@@ -692,8 +691,107 @@ namespace Core::Jit::Arm64 {
                     break;
             }
         };
+    }
+
+    void Emitter::emitLoadStub(const unsigned bytes, const bool signExtend)
+    {
+        const Access access = loadAccess(bytes, signExtend);
+        Label done, notStack, helper;
+        stackCheck(bytes, notStack, access);
+        bind(done);
+        cmp(false, ZR, ZR); // EQ
+        ret();
+        bind(notStack);
+        lockedCache(bytes, helper, access);
+        b(done);
+        bind(helper);
+        stpPre(FP, A64::LR, SP, -16);
+        mov(true, Reg::SavedEa, 1);
+        mov64(0, reinterpret_cast<std::uint64_t>(m_layout.memory));
+        movz(false, 2, bytes);
+        callHost(reinterpret_cast<const void *>(&loadSlow));
+        cmpImm12(true, 1, 0); // NE: unmapped
+        if (bytes == 2 && signExtend)
+            sxth(0, 0);
+        mov(false, 1, Reg::SavedEa);
+        ldpPost(FP, A64::LR, SP, 16);
+        ret();
+    }
+
+    void Emitter::emitStoreStub(const unsigned bytes)
+    {
         constexpr unsigned pageShift = Memory::kCodePageShift;
         constexpr std::uint32_t pageMask = (1u << pageShift) - 1;
+        const Access access = storeAccess(bytes);
+        Label done, notRam, notStack, helper;
+        // A watched page without decoded code: store, then advance its write counter as
+        // Memory::noteStore does. Code pages and page-crossing stores take the helper.
+        cmp(false, 2, Reg::RamLimit);
+        b(HI, notRam);
+        lsr(false, 3, 2, pageShift);
+        if (bytes > 1) {
+            andImm(false, 4, 2, pageMask);
+            cmpImm12(false, 4, (1u << pageShift) - bytes);
+            b(HI, helper);
+        }
+        ldrOffset(3, 4, Reg::Ctx, CTX(codePages));
+        lsr(false, 6, 2, pageShift + 6);
+        ldrX(3, 4, 4, 6, true);
+        lsrv(true, 4, 4, 3);
+        tbnz(4, 0, helper);
+        access(Reg::Ram, 2);
+        ldrOffset(3, 4, Reg::Ctx, CTX(pageWrites));
+        add(true, 4, 4, 3, Shift::LSL, 2);
+        movz(false, 6, 1);
+        ldaddal(6, 6, 4); // fetch_add(1, acq_rel)
+        bind(done);
+        cmp(false, ZR, ZR); // EQ
+        ret();
+        bind(notRam);
+        stackCheck(bytes, notStack, access);
+        b(done);
+        bind(notStack);
+        lockedCache(bytes, helper, access);
+        b(done);
+        bind(helper);
+        stpPre(FP, A64::LR, SP, -16);
+        mov(true, Reg::SavedEa, 1);
+        mov(true, 2, 0);
+        mov64(0, reinterpret_cast<std::uint64_t>(m_layout.memory));
+        movz(false, 3, bytes);
+        callHost(reinterpret_cast<const void *>(&storeSlow));
+        cmpImm12(false, 0, 0);
+        mov(false, 1, Reg::SavedEa);
+        ldpPost(FP, A64::LR, SP, 16);
+        ret();
+    }
+
+    void Emitter::load(const unsigned bytes, const bool signExtend)
+    {
+        Label &other = newLabel();
+        Label &done = newLabel();
+        const Access access = loadAccess(bytes, signExtend);
+        stackFirst(bytes, done, access);
+        sub(false, 2, 1, Reg::App);
+        cmp(false, 2, Reg::RamLimit);
+        b(HI, other);
+        access(Reg::Ram, 2);
+        bind(done);
+        cold([this, &other, &done, stub = m_stubs.load[loadStub(bytes, signExtend)], index = m_index] {
+            bind(other);
+            callHost(stub);
+            b(EQ, done);
+            leave(index, false);
+        });
+    }
+
+    void Emitter::store(const unsigned bytes, const std::function<void()> &tail, const bool replayOnCodeWrite)
+    {
+        constexpr unsigned pageShift = Memory::kCodePageShift;
+        constexpr std::uint32_t pageMask = (1u << pageShift) - 1;
+        Label &slow = newLabel();
+        Label &done = newLabel();
+        const Access access = storeAccess(bytes);
         stackFirst(bytes, done, access);
         sub(false, 2, 1, Reg::App);
         cmp(false, 2, Reg::RamLimit);
@@ -714,52 +812,21 @@ namespace Core::Jit::Arm64 {
         bind(done);
         if (tail)
             tail();
-        Label &fault = exitBefore();
-        Label &after = replayOnCodeWrite ? fault : exitAfter();
-        cold([this, &slow, &done, &fault, &after, access, bytes, tail, replayOnCodeWrite] {
-            Label helper, notRam, notStack;
+        cold([this, &slow, &done, stub = m_stubs.store[storeStub(bytes)], tail, replayOnCodeWrite, index = m_index] {
             bind(slow);
-            // A watched page without decoded code: store, then advance its write counter as
-            // Memory::noteStore does. Code pages and page-crossing stores take the helper.
-            cmp(false, 2, Reg::RamLimit);
-            b(HI, notRam);
-            lsr(false, 3, 2, pageShift);
-            if (bytes > 1) {
-                andImm(false, 4, 2, pageMask);
-                cmpImm12(false, 4, (1u << pageShift) - bytes);
-                b(HI, helper);
+            callHost(stub);
+            b(EQ, done);
+            if (!replayOnCodeWrite) {
+                Label fault;
+                cmpImm12(false, 0, 1);
+                b(HI, fault);
+                // Decoded code was written: finish the instruction, then leave right after it.
+                if (tail)
+                    tail();
+                leave(index, true);
+                bind(fault);
             }
-            ldrOffset(3, 4, Reg::Ctx, CTX(codePages));
-            lsr(false, 6, 2, pageShift + 6);
-            ldrX(3, 4, 4, 6, true);
-            lsrv(true, 4, 4, 3);
-            tbnz(4, 0, helper);
-            access(Reg::Ram, 2);
-            ldrOffset(3, 4, Reg::Ctx, CTX(pageWrites));
-            add(true, 4, 4, 3, Shift::LSL, 2);
-            movz(false, 6, 1);
-            ldaddal(6, 6, 4); // fetch_add(1, acq_rel)
-            b(done);
-            bind(notRam);
-            stackCheck(bytes, notStack, access);
-            b(done);
-            bind(notStack);
-            lockedCache(bytes, helper, access);
-            b(done);
-            bind(helper);
-            mov(true, Reg::SavedEa, 1);
-            mov(true, 2, 0);
-            mov64(0, reinterpret_cast<std::uint64_t>(m_layout.memory));
-            movz(false, 3, bytes);
-            callHost(reinterpret_cast<const void *>(&storeSlow));
-            mov(false, 1, Reg::SavedEa);
-            cmpImm12(false, 0, 1);
-            b(HI, fault);
-            b(NE, done);
-            // Decoded code was written: finish the instruction, then leave right after it.
-            if (tail && !replayOnCodeWrite)
-                tail();
-            b(after);
+            leave(index, false);
         });
     }
 } // namespace Core::Jit::Arm64

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -50,7 +51,14 @@ namespace Core::Jit::Arm64 {
     // Shared code at the start of the buffer, kept across flushes.
     struct Stubs {
             void (*enter)(Context *, std::uint32_t){};
-            const std::uint8_t *lookup{}, *exit{}, *miss{}, *calloutExit{}, *spinExit{}, *hook{};
+            const std::uint8_t *lookup{}, *exit{}, *miss{}, *calloutExit{}, *spinExit{}, *hook{}, *budgetExit{};
+            // Exits around one instruction: w0 = its index, w1 = block pc, w2 = instruction count | stores << 15.
+            const std::uint8_t *exitBefore{}, *exitAfter{};
+            // Accesses outside plain main RAM, reached by BL with the EA in w1, which they keep. Loads
+            // (by width, then 16-bit sign-extended) leave the value in x0 and EQ, or NE when unmapped.
+            // Stores take x0 and w2 = EA - ApplicationCode and leave EQ, or NE with storeSlow's status in w0.
+            std::array<const std::uint8_t *, 5> load{};
+            std::array<const std::uint8_t *, 4> store{};
     };
 
     // Displacements of the guest state from the State register (&Interpreter::m_gpr[0] - bias, so the
@@ -145,6 +153,10 @@ namespace Core::Jit::Arm64 {
 
             // EA in w1, kept across every path. Loads leave the value in w0.
             void effectiveAddress(const EncodedInstruction &i, bool indexed, bool update);
+            [[nodiscard]] Access loadAccess(unsigned bytes, bool signExtend);
+            [[nodiscard]] Access storeAccess(unsigned bytes);
+            void emitLoadStub(unsigned bytes, bool signExtend);
+            void emitStoreStub(unsigned bytes);
             void load(unsigned bytes, bool signExtend);
             void store(unsigned bytes, const std::function<void()> &tail = {}, bool replayOnCodeWrite = false);
             void multiple(const EncodedInstruction &i, bool isStore);
@@ -158,8 +170,7 @@ namespace Core::Jit::Arm64 {
             void branchFar(A64::Cond c, const void *target); // conditional branch to a stub
             void callHost(const void *fn);
 
-            A64::Assembler::Label &exitBefore();
-            A64::Assembler::Label &exitAfter();
+            void leave(unsigned index, bool after); // to the interpreter, before or after an instruction
             A64::Assembler::Label &newLabel() { return m_labels.emplace_back(); }
             void cold(std::function<void()> code) { m_cold.push_back(std::move(code)); }
 
@@ -172,6 +183,7 @@ namespace Core::Jit::Arm64 {
                     const A64::Assembler::Label *jump, *fallback;
             };
             std::vector<PendingLink> m_pendingLinks;
+            std::array<A64::Assembler::Label *, 2> m_leave{}; // leave()'s code shared by the block: before, after
             std::vector<std::size_t> m_instructionOffsets;
             std::size_t m_coldOffset{};
             std::uint32_t m_blockPc{}, m_pc{}, m_index{}, m_count{}, m_callouts{};

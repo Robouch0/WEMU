@@ -99,8 +99,8 @@ namespace Core::Jit {
             }
             return true;
         }
-        constexpr std::size_t kStubReserve = 4096;
-        constexpr std::size_t kBlockSlots = std::size_t{1} << 18;
+        constexpr std::size_t kStubReserve = 8192;
+        constexpr std::size_t kBlockSlots = std::size_t{1} << 19; // more than the code buffer holds
         constexpr std::size_t kInstructionCount = std::size(INSTRUCTIONARRAY);
 
         constexpr std::size_t slotOf(const std::uint32_t pc) { return (pc >> 2) & kTableMask; }
