@@ -5632,6 +5632,36 @@ TEST(VulkanDepthTest, DrawsWritingFewerTargetsShareThePassWithoutTouchingTheOthe
     EXPECT_GT(sharedMerges, 0u);
 }
 
+// The context saves the pipeline cache when it is destroyed, which draws left in the record queue
+// used to prevent.
+TEST(VulkanRasterBackendTest, QueuedDrawsAreReleasedWithTheBackend)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN") || !SpirvCompiler::available())
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {8, 0, {}}, {0, 8, {}}}};
+    const std::vector<std::uint8_t> target(4 * 4 * 4);
+    auto backend = std::make_unique<VulkanRasterBackend>(true, true);
+    std::vector<std::weak_ptr<RasterReadback>> versions;
+    {
+        std::shared_ptr<RasterReadback> previous;
+        for (unsigned index = 0; index < 4; ++index) {
+            RasterDraw draw{shader, vertices, {}, {}, target, 4, 4, 4, {0, 0, 4, 4}, 15, {}};
+            draw.renderedTarget = previous;
+            draw.supersedesTarget = true;
+            const auto result = backend->renderDeferred(draw);
+            ASSERT_TRUE(result && result->readback) << backend->lastError();
+            previous = result->readback;
+            versions.push_back(previous);
+        }
+        ASSERT_TRUE(previous->stage()); // hands the draws over without waiting for them
+    }
+    backend.reset();
+    for (const auto &version: versions)
+        EXPECT_TRUE(version.expired());
+}
+
 TEST(VulkanRasterBackendTest, StagedReadbackKeepsItsVersionWhileTheTargetIsOverwritten)
 {
     using namespace Core::Gfx;

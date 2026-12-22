@@ -3313,6 +3313,16 @@ void main() {
                         ++releasedDraws;
                     }
                 }
+                // Once the record thread stopped. Queued draws refer to readbacks that own this renderer:
+                // the ones left would keep it, and its context, alive after the backend.
+                void releaseDraws() noexcept
+                {
+                    batch.clear();
+                    held.clear();
+                    inFlight.clear();
+                    spare.clear();
+                    releasedDraws = recordedDraws.load(std::memory_order_acquire);
+                }
                 // Draws not handed over yet are recorded before the queue drains.
                 void drainRecorder()
                 {
@@ -4963,10 +4973,18 @@ void main() {
                 // Queued recordings use the renderer, context and caches below: record what is
                 // batched, then stop. Later recordings (from tickets) run on their caller.
                 if (recorder) {
-                    if (direct)
+                    if (direct) {
+                        try {
+                            direct->flushHeld();
+                        } catch (...) {
+                            // The draws left are dropped with the backend.
+                        }
                         direct->handOver(false);
+                    }
                     recorder->settle();
                     recorder->stop();
+                    if (direct)
+                        direct->releaseDraws();
                 }
             }
             // Statistics written while recording are read once the queued draws have run.
