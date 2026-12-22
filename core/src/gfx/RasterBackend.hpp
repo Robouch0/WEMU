@@ -96,6 +96,10 @@ namespace Core::Gfx {
                     // Optional rendered typed color/depth source. Overrides CPU snapshots;
                     // unorm8Pitch/Map describe its layout and component mapping.
                     std::shared_ptr<RasterReadback> rendered;
+                    // Nonzero while the guest has not flushed its render caches: draws of one epoch
+                    // that sample a color target they write may all see the first one's input, the
+                    // only contents the console guarantees. Zero: always the version before the draw.
+                    std::uint64_t feedbackEpoch{};
                     // Array snapshots are layer-major, with identical row pitches.
                     // Arrays require explicit CPU snapshots or renderedLayers.
                     unsigned layers{1};

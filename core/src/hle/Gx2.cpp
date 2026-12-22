@@ -991,7 +991,8 @@ namespace {
                                                         "SetStreamOutContext",
                                                         "SaveStreamOutContext",
                                                         "SetAlphaTest",
-                                                        "SetAlphaToMask"};
+                                                        "SetAlphaToMask",
+                                                        "Invalidate"};
             std::size_t idx = 0;
             for (const auto &c: Core::Gfx::gx2Stream().commands()) {
                 const auto ti = static_cast<std::size_t>(c.type);
@@ -1169,6 +1170,24 @@ namespace {
     }
 
     void gx2_noop(Core::Interpreter &cpu) { cpu.m_gpr[3] = 0; }
+
+    // Only the flushes that let textures observe rendering matter to the replay, which otherwise
+    // reads guest memory coherently.
+    constexpr std::uint32_t kInvalidateTexture = 0x2, kInvalidateColorBuffer = 0x10, kInvalidateDepthBuffer = 0x20;
+    constexpr std::uint32_t kInvalidateRendering = kInvalidateTexture | kInvalidateColorBuffer | kInvalidateDepthBuffer;
+    void gx2_Invalidate(Core::Interpreter &cpu)
+    {
+        if (cpu.m_gpr[3] & kInvalidateRendering)
+            recordCmd(cpu, Core::Gfx::Gx2Cmd::Invalidate);
+        cpu.m_gpr[3] = 0;
+    }
+    // Waits for the GPU, whose end-of-pipe event flushes every cache.
+    void gx2_DrawDone(Core::Interpreter &cpu)
+    {
+        cpu.m_gpr[3] = kInvalidateRendering;
+        recordCmd(cpu, Core::Gfx::Gx2Cmd::Invalidate);
+        cpu.m_gpr[3] = 0;
+    }
 
     template<bool Stack>
     void gx2_ShaderResources(Core::Interpreter &cpu)
@@ -1719,7 +1738,6 @@ namespace {
 
     // No-op GX2 functions (the title fills these structs itself; only the GPU reads the registers).
     const char *const kNoops[] = {
-            "GX2DrawDone",
             "GX2ExpandAAColorBuffer",
             "GX2ExpandDepthBuffer",
             "GX2Flush",
@@ -1734,7 +1752,6 @@ namespace {
             "GX2InitSamplerXYFilter",
             "GX2InitSamplerZMFilter",
             "GX2InitTextureRegs",
-            "GX2Invalidate",
             "GX2QueryBegin",
             "GX2QueryBeginConditionalRender",
             "GX2QueryEnd",
@@ -2108,6 +2125,8 @@ void RegisterGx2Functions()
     Core::syscallHandler.registerSyscall("GX2TempGetGPUVersion", gx2_TempGpuVersion);
 
     // Captured render commands -> command stream.
+    Core::syscallHandler.registerSyscall("GX2Invalidate", gx2_Invalidate);
+    Core::syscallHandler.registerSyscall("GX2DrawDone", gx2_DrawDone);
     Core::syscallHandler.registerSyscall("GX2SetContextState", gx2_rec<C::SetContextState>);
     // Setup makes the new context current, so following state belongs to it.
     Core::syscallHandler.registerSyscall("GX2SetupContextStateEx", gx2_rec<C::SetContextState>);

@@ -69,6 +69,8 @@ namespace Core::Gfx {
         SetAlphaTest,
         // Alpha to coverage: gpr[0] enable.
         SetAlphaToMask,
+        // Cache flush making earlier color or depth writes visible to texture reads: gpr[0] mode.
+        Invalidate,
 
     };
 

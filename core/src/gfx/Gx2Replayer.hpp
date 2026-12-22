@@ -664,6 +664,9 @@ namespace Core::Gfx {
             CombinedPass *m_combinedPass{};
             bool combinedTarget(const Surface &color) const;
             [[nodiscard]] RasterDraw::Blend blendOf(unsigned slot) const;
+            // Advances whenever rendering may become visible to texture reads: see Texture::feedbackEpoch.
+            std::uint64_t m_renderEpoch{1};
+            void trackRenderEpoch(const Gx2Command &cmd);
             // Tracks a color target about to be written by a draw.
             void noteColorWrite(const Surface &color);
             [[nodiscard]] bool colorOnlyEffects();

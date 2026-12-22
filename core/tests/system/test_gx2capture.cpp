@@ -3883,6 +3883,16 @@ TEST_F(Gx2CaptureTest, RecordingAdditionalListsPreservesLiveShaderBindings)
     ASSERT_EQ(gx2Stream().commands().size(), 1u);
     EXPECT_EQ(gx2Stream().commands()[0].type, Gx2Cmd::SetVertexShader);
     EXPECT_EQ(gx2Stream().commands()[0].gpr[0], shader);
+    // Flushes of rendered surfaces keep their place among the commands; others do not matter.
+    gx2Stream().clear();
+    record("GX2Invalidate", {0x8, 0, 0xFFFFFFFFu});
+    EXPECT_TRUE(gx2Stream().commands().empty());
+    record("GX2Invalidate", {0x12, 0x20000000, 0x1000});
+    record("GX2DrawDone", {});
+    ASSERT_EQ(gx2Stream().commands().size(), 2u);
+    EXPECT_EQ(gx2Stream().commands()[0].type, Gx2Cmd::Invalidate);
+    EXPECT_EQ(gx2Stream().commands()[0].gpr[1], 0x20000000u);
+    EXPECT_EQ(gx2Stream().commands()[1].type, Gx2Cmd::Invalidate);
     gx2Stream().clear();
     record("GX2BeginDisplayListEx", {first, 256, 0});
     record("GX2SetPixelShader", {shader + 0x200});

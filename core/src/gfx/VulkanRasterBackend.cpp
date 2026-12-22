@@ -1236,6 +1236,8 @@ void main() {
                 bool direct{}; // created by DirectRenderer and not adopted by a bundle since: rendered in place
                 unsigned width{}, height{};
                 std::uint64_t version{};
+                // The version draws of feedbackEpoch sample while they render into this image.
+                std::uint64_t feedbackEpoch{}, feedbackVersion{};
                 VkFormat format{VK_FORMAT_R8G8B8A8_UNORM};
                 DepthFormat depthFormat{DepthFormat::Float32};
                 std::map<std::array<unsigned, 4>, VkImageView> samplingViews;
@@ -1335,7 +1337,20 @@ void main() {
                         // Version sampled, fixed when the draw is queued: later draws advance the
                         // image's own counter before this one is recorded.
                         std::uint64_t renderedVersion{};
+                        std::uint64_t feedbackEpoch{};
                         void captureVersion() { renderedVersion = rendered ? rendered->version : 0; }
+                        // Samples a copy of an image the draw renders into: the one an earlier draw of the
+                        // same epoch made, found by its version, or a new one.
+                        void captureFeedback()
+                        {
+                            if (!feedbackEpoch)
+                                return;
+                            if (rendered->feedbackEpoch != feedbackEpoch) {
+                                rendered->feedbackEpoch = feedbackEpoch;
+                                rendered->feedbackVersion = rendered->version;
+                            }
+                            renderedVersion = rendered->feedbackVersion;
+                        }
                         unsigned renderedLevels{1};
                         unsigned levelCount() const { return std::max(unsigned(mips.size() + 1), renderedLevels); }
                         std::shared_ptr<const void> snapshotOwner;
@@ -3095,8 +3110,13 @@ void main() {
 
                 RasterResult queue(std::shared_ptr<QueuedDraw> queued)
                 {
-                    for (auto &texture: queued->textures)
+                    for (auto &texture: queued->textures) {
                         texture.captureVersion();
+                        if (texture.rendered &&
+                            ((!depthOnly(*queued->draw) && queued->supersedes && texture.rendered == queued->targetSource) ||
+                             std::ranges::any_of(queued->fused, [&](const auto &target) { return texture.rendered == target.color; })))
+                            texture.captureFeedback();
+                    }
                     const auto &split = queued->draw->split;
                     // Another draw, or a pass out of sequence: the held passes render on their own.
                     if (!held.empty() && (!queued->fused.empty() || !queued->fusedFragment || split.index != held.size() ||
@@ -4287,6 +4307,7 @@ void main() {
                             entry.used = ++targetImageClock;
                             entry.image->initialized = false;
                             entry.image->direct = true;
+                            entry.image->feedbackEpoch = 0;
                             ++entry.image->version;
                             ++reusedTargetImages;
                             return entry.image;
@@ -6118,6 +6139,7 @@ void main() {
                 }
             }
             uploaded.rendered = resident;
+            uploaded.feedbackEpoch = texture.feedbackEpoch;
             uploaded.renderedLevels = layerSet ? texture.renderedLevels : 1u;
             uploaded.layerSet = std::move(layerSet);
             if (compressedFormat != VK_FORMAT_UNDEFINED) {

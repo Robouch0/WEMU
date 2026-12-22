@@ -3671,6 +3671,54 @@ namespace Core::Gfx {
                 m_blendConstant};
     }
 
+    // Color writes stay in the render caches until the guest flushes them. Everything but state and
+    // draws counts as a flush, a target change included.
+    void Gx2Replayer::trackRenderEpoch(const Gx2Command &cmd)
+    {
+        switch (cmd.type) {
+            case Gx2Cmd::SetVertexShader:
+            case Gx2Cmd::SetPixelShader:
+            case Gx2Cmd::SetFetchShader:
+            case Gx2Cmd::SetAttribBuffer:
+            case Gx2Cmd::SetVertexUniformBlock:
+            case Gx2Cmd::SetPixelUniformBlock:
+            case Gx2Cmd::SetVertexUniformReg:
+            case Gx2Cmd::SetPixelUniformReg:
+            case Gx2Cmd::SetVertexTexture:
+            case Gx2Cmd::SetPixelTexture:
+            case Gx2Cmd::SetVertexSampler:
+            case Gx2Cmd::SetPixelSampler:
+            case Gx2Cmd::SetVertexSamplerBorderColor:
+            case Gx2Cmd::SetPixelSamplerBorderColor:
+            case Gx2Cmd::SetViewport:
+            case Gx2Cmd::SetScissor:
+            case Gx2Cmd::SetPolygonControl:
+            case Gx2Cmd::SetPolygonOffset:
+            case Gx2Cmd::SetRasterizerClipControl:
+            case Gx2Cmd::SetAlphaTest:
+            case Gx2Cmd::SetAlphaToMask:
+            case Gx2Cmd::SetBlendControl:
+            case Gx2Cmd::SetBlendConstantColor:
+            case Gx2Cmd::SetColorControl:
+            case Gx2Cmd::SetTargetChannelMasks:
+            case Gx2Cmd::SetDepthStencilControl:
+            case Gx2Cmd::SetStencilMask:
+            case Gx2Cmd::DrawEx:
+            case Gx2Cmd::DrawIndexedEx:
+                return;
+            case Gx2Cmd::SetColorBuffer: {
+                const auto &bound = m_colorBuffers[cmd.gpr[1] & 7];
+                const auto color = attachmentSurface(parseSurface(cmd));
+                if (bound.imagePtr == color.imagePtr && makeSurfaceKey(bound) == makeSurfaceKey(color))
+                    return;
+                break;
+            }
+            default:
+                break;
+        }
+        ++m_renderEpoch;
+    }
+
     void Gx2Replayer::noteColorWrite(const Surface &color)
     {
         m_cpuWritten.insert(color.imagePtr);
@@ -4674,6 +4722,12 @@ namespace Core::Gfx {
             return value && std::string_view(value) == "1";
         }();
         const bool residentTextures = residentTexturesEnabled && m_rasterBackend && m_rasterBackend->supportsRenderedTextures();
+        static const bool feedbackEpochs = [] {
+            const auto *value = std::getenv("WEMU_NATIVE_FEEDBACK_EPOCHS");
+            return (!value || value[0] != '0') && !std::getenv("WEMU_NATIVE_VERIFY_EVERY");
+        }();
+        // The CPU reference samples the version before each draw.
+        const auto feedbackEpoch = feedbackEpochs && !m_nativeVerifyEvery ? m_renderEpoch : 0;
         const auto textureBacking = [&](const Surface &surface) -> const std::vector<std::uint8_t> * {
             if (!residentTextures)
                 return findViewBacking(surface);
@@ -6515,9 +6569,10 @@ namespace Core::Gfx {
                     textures.back().unorm8Map = surface.compMap;
                     textures.back().unorm8Pitch = surface.pitch;
                     const auto *pending = renderedVersion(surface);
-                    if (residentTextures && pending)
+                    if (residentTextures && pending) {
                         textures.back().rendered = *pending;
-                    else if (backing) {
+                        textures.back().feedbackEpoch = feedbackEpoch;
+                    } else if (backing) {
                         resolveViewBacking(surface);
                         if (surface.format == 0x816) {
                             textures.back().r11g11b10Bytes = *backing;
@@ -6557,6 +6612,7 @@ namespace Core::Gfx {
                 if (residentTextures) {
                     if (const auto *pending = renderedVersion(surface)) {
                         textures.back().rendered = *pending;
+                        textures.back().feedbackEpoch = feedbackEpoch;
                         textures.back().unorm8Pitch = surface.pitch;
                         textures.back().unorm8Map = surface.compMap;
                         continue;
@@ -7761,12 +7817,14 @@ namespace Core::Gfx {
                     case Gx2Cmd::SetDepthStencilControl:
                     case Gx2Cmd::DrawEx:
                     case Gx2Cmd::DrawIndexedEx:
+                    case Gx2Cmd::Invalidate:
                         break;
                     default:
                         flushStreamOut();
                         break;
                 }
             }
+            trackRenderEpoch(cmd);
             switch (cmd.type) {
                 case Gx2Cmd::SetDepthBuffer:
                     m_depth = attachmentSurface(parseSurface(cmd));

@@ -5765,6 +5765,70 @@ TEST(VulkanDepthTest, SplitColorPassesFuseWithoutChangingTheirImages)
     }
 }
 
+TEST(VulkanDepthTest, DrawsSamplingTheirTargetSeeItsLastFlushedVersion)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN") || !SpirvCompiler::available())
+        GTEST_SKIP();
+    constexpr unsigned size = 4;
+    // Writes the target's own texels, channels rotated: r <- g, g <- b, b <- a, a <- r.
+    const auto rotate = lowerFragmentShader(
+            *decodeProgram({2, 1u << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x10u, 0x30000000u | (0x0D1u << 9), 1u << 23, 0}));
+    ASSERT_TRUE(rotate) << rotate.error;
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {8, 0, {}}, {0, 8, {}}}};
+    for (auto &vertex: vertices)
+        vertex.inputs[0] = {vertex.x / float(size), vertex.y / float(size), 0, 0};
+    std::vector<std::uint8_t> initial;
+    for (unsigned i = 0; i < size * size; ++i)
+        initial.insert(initial.end(), {10, 20, 30, 40});
+    VulkanRasterBackend backend(true, true);
+    std::shared_ptr<RasterReadback> target;
+    const auto render = [&](std::uint64_t epoch) {
+        std::vector<RasterDraw::Texture> textures;
+        for (const auto &binding: rotate.textures) {
+            auto &texture = textures.emplace_back(RasterDraw::Texture{binding, size, size, {}, [&](unsigned x, unsigned y) {
+                                                                          const auto *p = initial.data() + (y * size + x) * 4;
+                                                                          return std::array{p[0] / 255.f, p[1] / 255.f, p[2] / 255.f, p[3] / 255.f};
+                                                                      }});
+            texture.sampler.regs[0] = 2u | (2u << 3);
+            texture.sourceMipCount = 1;
+            texture.rendered = target;
+            texture.unorm8Pitch = size;
+            texture.unorm8Map = 0x00010203;
+            texture.feedbackEpoch = epoch;
+        }
+        RasterDraw draw{rotate, vertices, {}, textures, initial, size, size, size, {0, 0, int(size), int(size)}, 15, {}};
+        draw.renderedTarget = target;
+        draw.supersedesTarget = true;
+        auto result = backend.renderDeferred(draw);
+        ASSERT_TRUE(result && result->readback) << backend.lastError();
+        target = result->readback;
+    };
+    const auto pixel = [&] {
+        const auto &bytes = target->resolve();
+        return std::array{bytes[0], bytes[1], bytes[2], bytes[3]};
+    };
+    using Pixel = std::array<std::uint8_t, 4>;
+    render(0); // uploads the target
+    EXPECT_EQ(pixel(), (Pixel{20, 30, 40, 10}));
+    // Without an epoch every draw samples what the previous one wrote.
+    render(0);
+    render(0);
+    EXPECT_EQ(pixel(), (Pixel{40, 10, 20, 30}));
+    // Draws of one epoch sample its first input, in a single render pass.
+    const auto merged = backend.mergedRenderPasses();
+    render(5);
+    render(5);
+    render(5);
+    EXPECT_EQ(backend.mergedRenderPasses(), merged + 2);
+    EXPECT_EQ(pixel(), (Pixel{10, 20, 30, 40}));
+    // A flush lets them see the result.
+    render(6);
+    EXPECT_EQ(pixel(), (Pixel{20, 30, 40, 10}));
+    render(0);
+    EXPECT_EQ(pixel(), (Pixel{30, 40, 10, 20}));
+}
+
 TEST(VulkanDepthTest, DrawsWritingFewerTargetsShareThePassWithoutTouchingTheOthers)
 {
     using namespace Core::Gfx;
