@@ -198,6 +198,7 @@ namespace Core::Gfx::Latte {
             unsigned registerCount{5};
             // Possible direct color exports, including consecutive burst targets.
             unsigned colorExportMask{};
+            bool exportsDepth{};
     };
 
     // The canonical CUBE operand pairs are (z,y), (z,x), (x,z), (y,z).

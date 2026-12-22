@@ -264,6 +264,16 @@ TEST(TextureFormatTest, SignedBc4PreservesNegativeEndpointsAndBothInterpolationM
     }
 }
 
+TEST(LatteTextureTest, BaseLevelAnisotropicModesRetainSpatialFilter)
+{
+    TextureSampler sampler;
+    const auto fetch = [](unsigned x, unsigned y) { return std::array<float, 4>{float(x), float(y), 0, 1}; };
+    sampler.regs[0] = (4u << 9) | (1u << 19);
+    EXPECT_EQ(sampler.sample(2, 2, .5f, .5f, fetch), (std::array<float, 4>{1, 1, 0, 1}));
+    sampler.regs[0] = (5u << 9) | (1u << 19);
+    EXPECT_EQ(sampler.sample(2, 2, .5f, .5f, fetch), (std::array<float, 4>{.5f, .5f, 0, 1}));
+}
+
 TEST(LatteTextureTest, VolumeFilteringUsesNormalizedZAndIndependentAddressModes)
 {
     TextureSampler sampler;
@@ -464,4 +474,34 @@ TEST(VulkanCubeTest, CompressedMipChainsKeepTailBlocksAndSelectEveryLevel)
             mips.back().blocks = levels.back();
         }
     }
+}
+
+TEST(VulkanCubeTest, CompressedArraySelectsLayerAndRejectsShortPayload)
+{
+    if (!std::getenv("WEMU_TEST_VULKAN") || !SpirvCompiler::available())
+        GTEST_SKIP();
+    using namespace Latte;
+    const std::array types{TextureType::TwoDArray};
+    const auto shader = lowerFragmentShader(
+            *decodeProgram({2, CF_TEX << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x10,
+                            0x30000000u | (0x688u << 9), (1u << 23) | (2u << 26), 0}), types);
+    ASSERT_TRUE(shader) << shader.error;
+    std::array<std::uint8_t, 16> blocks{0, 248, 0, 0, 0, 0, 0, 0, 224, 7};
+    std::array<RasterDraw::Texture, 1> textures{{{shader.textures.at(0), 4, 4, {}, [](unsigned, unsigned) { return std::array<float, 4>{}; }}}};
+    textures[0].blocks = blocks;
+    textures[0].blockFormat = TextureBlockFormat::BC1;
+    textures[0].layers = 2;
+    std::array<RasterDraw::Vertex, 1> vertices{{{.5f, .5f, {{{.5f, .5f, 0, 1}}}}}};
+    std::array<std::uint8_t, 4> target{};
+    RasterDraw draw{shader, vertices, {}, textures, target, 1, 1, 1, {0, 0, 1, 1}, 15, {}};
+    draw.topology = RasterDraw::Topology::Points;
+    VulkanRasterBackend backend;
+    for (unsigned layer = 0; layer < 2; ++layer) {
+        vertices[0].inputs[0][2] = float(layer);
+        auto result = backend.render(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        EXPECT_EQ(result->rgba, (layer ? std::vector<std::uint8_t>{0, 255, 0, 255} : std::vector<std::uint8_t>{255, 0, 0, 255}));
+    }
+    textures[0].blocks = std::span(blocks).first(15);
+    EXPECT_FALSE(backend.render(draw));
 }

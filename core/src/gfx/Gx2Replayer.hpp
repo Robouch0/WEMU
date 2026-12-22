@@ -180,6 +180,7 @@ namespace Core::Gfx {
                     std::optional<float> clear;
                     // Every pixel holds this value; a repeated clear then needs no fill.
                     std::optional<float> uniform;
+                    std::optional<std::array<float, 2>> bounds;
                     std::vector<std::uint8_t> stencil;
                     std::shared_ptr<RasterReadback> pendingStencil;
                     std::optional<std::uint8_t> stencilClear;
@@ -194,6 +195,7 @@ namespace Core::Gfx {
                     void changed()
                     {
                         uniform.reset();
+                        bounds.reset();
                         version.reset();
                         snapshot.reset();
                     }
@@ -205,7 +207,7 @@ namespace Core::Gfx {
             DepthBacking *depthBacking(const Surface &s, bool resolve = true, bool applyClear = true) const;
             // Current versions of an array view's layers when at least one was rendered as its own
             // surface (a pending GPU version); layers never rendered come from guest memory.
-            std::vector<std::shared_ptr<RasterReadback>> renderedArrayLayers(const Surface &surface);
+            std::vector<std::shared_ptr<RasterReadback>> renderedArrayLayers(const Surface &surface, bool &depthLayers);
             struct CpuLayerVersion {
                     std::uint64_t generation{};
                     std::shared_ptr<const void> owner;
@@ -219,7 +221,7 @@ namespace Core::Gfx {
             std::vector<std::shared_ptr<RasterReadback>> renderedSubresources(const Surface &surface, unsigned levels) const;
             void clearDepthSurface(const Surface &s, float depth, unsigned flags, unsigned stencil = 0);
             void drawImage(const Gx2Command &cmd);
-            void drawPrimitives(const Gx2Command &cmd, bool indexed, int selectedColor = -1);
+            void drawPrimitives(const Gx2Command &cmd, bool indexed, int selectedColor = -1, bool preserveColor = false, bool preserveDepth = false);
             bool streamOut(const Gx2Command &cmd, bool indexed);
             // The bound fetch shader resolved against the attribute buffers once per draw, so
             // fetching a vertex no longer decodes formats, semantics or memory regions.
@@ -380,6 +382,8 @@ namespace Core::Gfx {
             bool unchangedSinceValidation(WriteValidation &validation, std::uint32_t address, std::size_t bytes, std::uint64_t stagger) const;
             void validated(WriteValidation &validation, std::uint32_t address, std::size_t bytes, bool unchanged) const;
             struct ArraySnapshot {
+                    std::vector<float> r32;
+                    std::vector<std::uint8_t> blocks;
                     Surface surface;
                     std::vector<std::uint8_t> source, rgba;
                     std::uint32_t validatedFrame{~0u}; // source compared against guest memory during this present
@@ -510,7 +514,7 @@ namespace Core::Gfx {
             mutable std::unordered_map<SurfaceKey, DepthBacking, SurfaceKeyHash> m_depthBackings;
             std::uint32_t m_colorTarget{0}; // GX2 render target slot for the bound colour target
             Surface m_texture; // texture selected by the current pixel shader
-            std::array<Surface, 16> m_pixelTextures{}, m_vertexTextures{};
+            std::array<Surface, 18> m_pixelTextures{}, m_vertexTextures{};
             Surface m_lastScan; // last surface scanned out to the TV (re-presented when a frame swaps without a copy)
             Surface m_lastDrcScan; // same for the GamePad
             std::vector<std::uint8_t> m_drcFb; // RGBX, kDrcWidth*kDrcHeight*4
@@ -548,9 +552,11 @@ namespace Core::Gfx {
                     std::map<std::pair<std::array<unsigned, 4>, Latte::UniformBufferWindows>, std::shared_ptr<const Latte::FragmentShader>>
                             streamShaders;
                     std::map<std::pair<unsigned, Latte::UniformBufferWindows>, std::shared_ptr<const Latte::VertexShader>> windowedVertexShaders;
+                    std::map<std::pair<unsigned, Latte::UniformBufferWindows>, std::shared_ptr<const Latte::VertexShader>> arrayVertexShaders;
                     std::optional<bool> colorOnlyEffects, rejectsEveryPixel;
                     // Resource types (two bits each), onlyColorZero, colorExport.
                     std::map<std::tuple<std::uint64_t, bool, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>> fragmentShaders;
+                    std::map<std::tuple<std::uint64_t, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>> scalarShaders;
             };
             [[nodiscard]] static const std::vector<std::uint32_t> &programWords(const std::shared_ptr<ShaderProgram> &program);
             [[nodiscard]] const std::vector<std::uint32_t> &vsProgram() const { return programWords(m_vsShader); }
@@ -612,7 +618,7 @@ namespace Core::Gfx {
                     std::optional<std::array<std::uint32_t, 2>> stencilMasks;
                     unsigned depthCompare{7};
                     std::uint32_t colorTarget{};
-                    std::array<Surface, 16> pixelTextures{}, vertexTextures{};
+                    std::array<Surface, 18> pixelTextures{}, vertexTextures{};
                     std::array<TextureSampler, 18> pixelSamplers{}, vertexSamplers{};
                     std::array<BlendState, 8> blend{};
                     std::array<std::uint8_t, 4> blendConstant{};

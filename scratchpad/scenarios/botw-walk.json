@@ -1,0 +1,18 @@
+[
+    {"frame": 360, "buttons": 32768},
+    {"frame": 366, "buttons": 0},
+    {"frame": 520, "buttons": 32768},
+    {"frame": 526, "buttons": 0},
+    {"frame": 700, "buttons": 32768},
+    {"frame": 706, "buttons": 0},
+    {"frame": 900, "buttons": 32768},
+    {"frame": 906, "buttons": 0},
+    {"frame": 1200, "buttons": 32768},
+    {"frame": 1206, "buttons": 0},
+    {"frame": 1500, "buttons": 32768},
+    {"frame": 1506, "buttons": 0},
+    {"frame": 1680, "left_stick": [0, 1]},
+    {"frame": 1740, "left_stick": [0, 0]},
+    {"frame": 1750, "right_stick": [0.6, 0]},
+    {"frame": 1770, "right_stick": [0, 0]}
+]

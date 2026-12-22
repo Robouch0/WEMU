@@ -19,7 +19,7 @@
 namespace Core::Gfx::PipelineCacheStore {
 #ifdef __APPLE__
     namespace {
-        constexpr const char *kFilename = "vk-pipeline.cache";
+        std::string filename = "vk-pipeline.cache";
         constexpr std::uint64_t kMaxBytes = std::uint64_t{256} * 1024 * 1024;
 
         struct Descriptor {
@@ -60,12 +60,22 @@ namespace Core::Gfx::PipelineCacheStore {
         }
     } // namespace
 
+    void selectExecutable(const std::string &path)
+    {
+        // MoltenVK compiles every library at cache load, even for unrelated games.
+        // Keep SPIR-V shared but partition the driver cache by canonical RPX path.
+        std::uint64_t hash = 14695981039346656037ull;
+        for (unsigned char byte : path)
+            hash = (hash ^ byte) * 1099511628211ull;
+        filename = "vk-pipeline-" + std::to_string(hash) + ".cache";
+    }
+
     std::vector<std::uint8_t> load(const std::string &directory, const VkPhysicalDeviceProperties &device)
     {
         Descriptor dir{openDirectory(directory)};
         if (dir.fd < 0)
             return {};
-        Descriptor file{::openat(dir.fd, kFilename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+        Descriptor file{::openat(dir.fd, filename.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
         struct stat info{};
         if (file.fd < 0 || ::fstat(file.fd, &info) || !S_ISREG(info.st_mode) || !privateOwner(info) || info.st_nlink != 1 ||
             std::uint64_t(info.st_size) > kMaxBytes)
@@ -103,7 +113,7 @@ namespace Core::Gfx::PipelineCacheStore {
             if (written)
                 done += std::size_t(n);
         }
-        if (!written || ::renameat(dir.fd, temporary.c_str(), dir.fd, kFilename))
+        if (!written || ::renameat(dir.fd, temporary.c_str(), dir.fd, filename.c_str()))
             ::unlinkat(dir.fd, temporary.c_str(), 0);
     }
 #else

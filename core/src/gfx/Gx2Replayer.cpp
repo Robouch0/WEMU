@@ -263,22 +263,20 @@ namespace Core::Gfx {
 
         std::uint8_t decodeBc4Value(const std::uint8_t *b, std::uint32_t pixel)
         {
-            std::uint8_t pal[8];
-            pal[0] = b[0];
-            pal[1] = b[1];
-            if (pal[0] > pal[1]) {
-                for (int i = 1; i <= 6; i++)
-                    pal[i + 1] = static_cast<std::uint8_t>(((7 - i) * pal[0] + i * pal[1]) / 7);
-            } else {
-                for (int i = 1; i <= 4; i++)
-                    pal[i + 1] = static_cast<std::uint8_t>(((5 - i) * pal[0] + i * pal[1]) / 5);
-                pal[6] = 0;
-                pal[7] = 255;
-            }
-            std::uint64_t bits = 0;
-            for (int i = 0; i < 6; i++)
-                bits |= static_cast<std::uint64_t>(b[2 + i]) << (8 * i);
-            return pal[(bits >> (pixel * 3)) & 7];
+            // The six selector bytes follow the two endpoints. Extract one
+            // selector without building an eight-entry palette per tap.
+            std::uint64_t bits;
+            std::memcpy(&bits, b, sizeof(bits));
+            if constexpr (std::endian::native == std::endian::big)
+                bits = std::byteswap(bits);
+            const unsigned index = (bits >> (16 + pixel * 3)) & 7;
+            if (index < 2)
+                return b[index];
+            if (b[0] > b[1])
+                return ((8 - index) * b[0] + (index - 1) * b[1]) / 7;
+            if (index >= 6)
+                return index == 6 ? 0 : 255;
+            return ((6 - index) * b[0] + (index - 1) * b[1]) / 5;
         }
 
         // The 16 RGBA texels of one BC1/2/3/4/5 block (format 0x31..0x35), as sample() reads them.
@@ -927,11 +925,11 @@ namespace Core::Gfx {
         const auto fmt = original.format & 0x3F;
         const bool compressed = fmt >= 0x31 && fmt <= 0x35;
         if (!compressed && fmt != 1 && fmt != 5 && fmt != 7 && fmt != 8 && fmt != 0xE && fmt != 0xF && fmt != 0x11 && fmt != 0x16 && fmt != 0x1A &&
-            fmt != 0x22 && original.format != 0x820 && original.format != 0x823)
+            fmt != 0x22 && original.format != 0x1F && original.format != 0x820 && original.format != 0x823)
             return {};
         const unsigned bytes = compressed                                ? (fmt == 0x31 || fmt == 0x34 ? 8 : 16)
                                : original.format == 0x823 || fmt == 0x22 ? 16
-                               : original.format == 0x820                ? 8
+                               : original.format == 0x820 || original.format == 0x1F ? 8
                                : fmt == 1                                ? 1
                                : fmt == 5 || fmt == 7 || fmt == 8        ? 2
                                                                          : 4;
@@ -972,11 +970,44 @@ namespace Core::Gfx {
         return selected;
     }
 
-    std::vector<std::shared_ptr<RasterReadback>> Gx2Replayer::renderedArrayLayers(const Surface &surface)
+    std::vector<std::shared_ptr<RasterReadback>> Gx2Replayer::renderedArrayLayers(const Surface &surface, bool &depthLayers)
     {
         // Every layer must have been rendered (or cleared) as its own surface; otherwise the guest
         // memory snapshot paths keep the array.
-        const bool depthLayers = surface.format == 0x80E || surface.format == 5 || surface.format == 0x11;
+        depthLayers = surface.format == 0x80E || surface.format == 5 || surface.format == 0x11;
+        // R16_UNORM is also a color attachment. Use the same view as the
+        // reference sampler, refusing mixed color/depth arrays.
+        bool colorR16 = false;
+        if (surface.format == 5) {
+            for (unsigned layer = 0; layer < surface.sliceCount; ++layer) {
+                const auto view = arraySlice(surface, layer);
+                if (!view)
+                    return {};
+                auto key = makeSurfaceKey(*view);
+                const bool color = m_viewBackings.contains(key);
+                key.format = surface.format;
+                const bool depth = liveDepthBacking(key);
+                if (!depth && !color)
+                    return {};
+                if (layer && depth != depthLayers)
+                    return {};
+                depthLayers = depth;
+            }
+            colorR16 = !depthLayers;
+        }
+        // Avoid decoding every guest layer just to discard the whole array
+        // when there is no resident image. Keep depth on its separate path.
+        if (!depthLayers && !colorR16) {
+            for (unsigned layer = 0;; ++layer) {
+                if (layer >= surface.sliceCount)
+                    return {};
+                const auto view = arraySlice(surface, layer);
+                if (!view)
+                    return {};
+                if (m_pendingReadbacks.contains(makeSurfaceKey(*view)))
+                    break;
+            }
+        }
         std::vector<std::shared_ptr<RasterReadback>> layers;
         bool rendered = false;
         for (unsigned layer = 0; layer < surface.sliceCount; ++layer) {
@@ -1054,7 +1085,9 @@ namespace Core::Gfx {
         }
         // Without a GPU layer, layerSnapshot() (CPU-rendered layers, possibly with guest ones) or
         // arraySnapshot() (never rendered) share one upload per version instead.
-        return rendered ? layers : std::vector<std::shared_ptr<RasterReadback>>{};
+        if (rendered || colorR16 || depthLayers)
+            return layers;
+        return {};
     }
 
     std::vector<std::shared_ptr<RasterReadback>> Gx2Replayer::renderedSubresources(const Surface &surface, unsigned levels) const
@@ -1099,6 +1132,17 @@ namespace Core::Gfx {
         if (surface.dimension != 5 || !surface.sliceCount || surface.sliceCount > 256 || !surface.width || !surface.height || surface.format == 5 ||
             surface.format == 0x11 || surface.format == 0x80E)
             return {};
+        // An entirely guest-backed array goes directly to arraySnapshot().
+        // Probe keys before allocating or decoding any of its slices.
+        for (unsigned layer = 0;; ++layer) {
+            if (layer >= surface.sliceCount)
+                return {};
+            const auto view = arraySlice(surface, layer);
+            if (!view || renderedVersion(*view))
+                return {};
+            if (m_viewBackings.contains(makeSurfaceKey(*view)))
+                break;
+        }
         std::vector<const std::vector<std::uint8_t> *> backings;
         std::vector<unsigned> pitches;
         std::vector<std::shared_ptr<DecodedTexture>> guestLayers; // keeps decoded layers alive while packing
@@ -1229,7 +1273,7 @@ namespace Core::Gfx {
             return {};
         const bool knownUnorm =
                 !(surface.format & 0x300u) && (format == 1 || format == 7 || format == 8 || format == 0x1A || (format >= 0x31 && format <= 0x35));
-        if (!knownUnorm && surface.format != 0x234 && surface.format != 0x235 && surface.format != 0x80E && surface.format != 0x816 &&
+        if (!knownUnorm && surface.format != 5 && surface.format != 0x234 && surface.format != 0x235 && surface.format != 0x80E && surface.format != 0x816 &&
             surface.format != 0x820 && surface.format != 0x823)
             return {}; // Do not turn the legacy decoder's unknown-format placeholder into a native texture.
         if (!m_mem || surface.aa || (surface.dimension != 1 && surface.dimension != 3 && surface.dimension != 5) || !surface.sliceCount ||
@@ -1240,7 +1284,8 @@ namespace Core::Gfx {
                                                   std::max(1u, surface.mipCount) - surface.firstMip)
                                        : 1u;
         constexpr std::uint64_t budget = 256ull * 1024 * 1024;
-        const std::uint64_t entryBudget = blocksOnly ? budget : 64ull * 1024 * 1024;
+        const bool singleChannel = surface.format == 5;
+        const std::uint64_t entryBudget = blocksOnly ? budget : singleChannel ? 96ull * 1024 * 1024 : 64ull * 1024 * 1024;
         std::vector<Surface> levels, slices;
         std::uint64_t generation = 0, decodedBytes = 0;
         const auto overlaps = [](unsigned base, std::uint64_t size, unsigned other, std::uint64_t otherSize) {
@@ -1324,7 +1369,7 @@ namespace Core::Gfx {
                 view.dimension = 5;
             levels.push_back(view);
             decodedBytes += blocksOnly ? std::uint64_t((view.width + 3) / 4) * ((view.height + 3) / 4) * (format == 0x31 || format == 0x34 ? 8 : 16)
-                                       : std::uint64_t(view.width) * view.height * surface.sliceCount * 16;
+                                       : std::uint64_t(view.width) * view.height * surface.sliceCount * (singleChannel ? 4 : 16);
             if (decodedBytes > entryBudget)
                 return {};
             for (unsigned layer = 0; layer < surface.sliceCount; ++layer) {
@@ -1333,6 +1378,14 @@ namespace Core::Gfx {
                 // guest-memory half floats have no CPU decoder.
                 if (!slice || (surface.format == 0x820 && !findViewBacking(*slice)))
                     return {};
+                // Live depth images have their own version tracking. Only color
+                // layers and guest bytes participate in this mip cache.
+                if (singleChannel) {
+                    auto key = makeSurfaceKey(*slice);
+                    key.format = slice->format;
+                    if (liveDepthBacking(key))
+                        return {};
+                }
                 slices.push_back(*slice);
                 if (const auto written = m_cpuWrittenSurfaces.find(slice->imagePtr); written != m_cpuWrittenSurfaces.end())
                     generation = (generation ^ written->second.writes ^ slice->imagePtr) * 1099511628211ull;
@@ -1404,7 +1457,7 @@ namespace Core::Gfx {
                 continue;
             }
             auto &values = result->texels.emplace_back();
-            values.reserve(std::size_t(view.width) * view.height * surface.sliceCount * 4);
+            values.reserve(std::size_t(view.width) * view.height * surface.sliceCount * (singleChannel ? 1 : 4));
             // WEMU_VERIFY_SLICE_DECODE=1 also decodes texel by texel and counts differing values.
             static const bool verifyDecode = [] {
                 const auto *value = std::getenv("WEMU_VERIFY_SLICE_DECODE");
@@ -1412,6 +1465,30 @@ namespace Core::Gfx {
             }();
             for (unsigned layer = 0; layer < surface.sliceCount; ++layer) {
                 const auto &slice = slices[level * surface.sliceCount + layer];
+                if (singleChannel) {
+                    // Preserve R16_UNORM precision and defer the component map to
+                    // the image view. Mixed chains may include color passes
+                    // rendered into the replayer's canonical RGBA8 backing.
+                    if (const auto *backing = findViewBacking(slice)) {
+                        if (slice.pitch < view.width || std::uint64_t(slice.pitch) * view.height * 4 > backing->size())
+                            return {};
+                        for (unsigned y = 0; y < view.height; ++y)
+                            for (unsigned x = 0; x < view.width; ++x)
+                                values.push_back(float((*backing)[(std::size_t(y) * slice.pitch + x) * 4]) / 255.f);
+                        continue;
+                    }
+                    const auto *pixels = m_mem->hostPtr(slice.imagePtr, slice.imageSize);
+                    if (!pixels)
+                        return {};
+                    for (unsigned y = 0; y < view.height; ++y)
+                        for (unsigned x = 0; x < view.width; ++x) {
+                            const auto offset = tiledElementOffset(x, y, slice.pitch, 16, slice.tileMode, slice.swizzle);
+                            if (offset + 2ull > slice.imageSize)
+                                return {};
+                            values.push_back(float(pixels[offset] | (pixels[offset + 1] << 8)) / 65535.f);
+                        }
+                    continue;
+                }
                 const auto start = values.size();
                 const bool decoded = decodeUnormSlice(slice, view.width, view.height, values);
                 if (decoded && !verifyDecode)
@@ -1446,8 +1523,9 @@ namespace Core::Gfx {
         }
         for (unsigned level = 1; level < count; ++level)
             result->mips.push_back({result->levels[level].width, result->levels[level].height,
-                                    blocksOnly ? std::span<const float>{} : result->texels[level],
-                                    blocksOnly ? std::span<const std::uint8_t>(result->blockTexels[level]) : std::span<const std::uint8_t>{}});
+                                    blocksOnly || singleChannel ? std::span<const float>{} : result->texels[level],
+                                    blocksOnly ? std::span<const std::uint8_t>(result->blockTexels[level]) : std::span<const std::uint8_t>{},
+                                    singleChannel ? std::span<const float>(result->texels[level]) : std::span<const float>{}});
         if (!feedback) {
             std::erase_if(m_mipSnapshots, [&](const auto &entry) {
                 return entry->surface == surface && entry->levelCount == count && entry->blocksOnly == blocksOnly;
@@ -1498,7 +1576,14 @@ namespace Core::Gfx {
             const auto texel = [&](unsigned layer, unsigned x, unsigned y) {
                 const auto offset = ((std::size_t(layer) * view.height + y) * view.width + x) * 4;
                 std::array<float, 4> value{};
-                std::copy_n(snapshot.texels[level].data() + offset, 4, value.begin());
+                if (surface.format == 5) {
+                    const auto red = snapshot.texels[level][offset / 4];
+                    for (unsigned c = 0; c < 4; ++c) {
+                        const auto component = (surface.compMap >> (24 - c * 8)) & 7;
+                        value[c] = component == 0 ? red : component == 5 ? 1.f : 0.f;
+                    }
+                } else
+                    std::copy_n(snapshot.texels[level].data() + offset, 4, value.begin());
                 return value;
             };
             if (cube) {
@@ -1526,12 +1611,30 @@ namespace Core::Gfx {
         // Canonical depth and HDR values need typed array uploads. Keep them
         // on reference sampling until native uploads can consume their per-layer
         // versions without reading stale bytes or clamping brightness to UNORM8.
-        if (surface.format == 5 || surface.format == 0x11 || surface.format == 0x80E || colorFormat(surface.format) != ColorFormat::RGBA8)
+        const bool r16 = surface.format == 5;
+        if (r16) {
+            // Only raw guest R16_UNORM is eligible. A depth attachment can
+            // supersede guest memory even after validation within this frame.
+            const auto end = std::uint64_t(surface.imagePtr) + surface.imageSize;
+            for (const auto &[key, backing]: m_depthBackings)
+                if (key.imagePtr < end && std::uint64_t(key.imagePtr) + std::uint64_t(key.pitch) * key.height * 4 > surface.imagePtr)
+                    return {};
+        }
+        if (!r16 && (surface.format == 0x11 || surface.format == 0x80E || colorFormat(surface.format) != ColorFormat::RGBA8))
             return {};
-        constexpr std::uint64_t budget = 64ull * 1024 * 1024;
-        const std::uint64_t decodedBytes = std::uint64_t(surface.width) * surface.height * surface.sliceCount * 4;
+        // Arrays may mix a few large block-compressed atlases with many small
+        // immutable material maps. Bound both retained copies by bytes first.
+        constexpr std::uint64_t budget = 256ull * 1024 * 1024;
         if (!surface.width || !surface.height || surface.width > 4096 || surface.height > 4096 || !surface.sliceCount || surface.sliceCount > 256 ||
-            decodedBytes + surface.imageSize > budget || !useViewBacking())
+            !useViewBacking())
+            return {};
+        const auto format = textureBlockFormat(surface.format);
+        const bool blocks = format != TextureBlockFormat::None && m_rasterBackend && m_rasterBackend->supportsBlockTextures();
+        const unsigned blockBytes = (surface.format & 0x3f) == 0x31 || (surface.format & 0x3f) == 0x34 ? 8 : 16;
+        const unsigned width = blocks ? (surface.width + 3) / 4 : surface.width;
+        const unsigned height = blocks ? (surface.height + 3) / 4 : surface.height;
+        const std::uint64_t decodedBytes = std::uint64_t(width) * height * surface.sliceCount * (blocks ? blockBytes : 4);
+        if (decodedBytes + surface.imageSize > budget)
             return {};
         // Alias checks only depend on the backing layout and the CPU-written images, so their
         // outcome holds across presents until either changes.
@@ -1598,10 +1701,35 @@ namespace Core::Gfx {
         result->checkedCpuWrites = m_cpuWritten.size();
         validated(result->writes, surface.imagePtr, surface.imageSize, false);
         result->source.assign(begin, begin + surface.imageSize);
-        result->rgba.resize(decodedBytes);
+        if (blocks)
+            result->blocks.resize(decodedBytes);
+        else if (r16)
+            result->r32.resize(decodedBytes / sizeof(float));
+        else
+            result->rgba.resize(decodedBytes);
         for (unsigned layer = 0; layer < slices.size(); ++layer)
-            for (unsigned y = 0; y < surface.height; ++y)
-                for (unsigned x = 0; x < surface.width; ++x) {
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x) {
+                    if (blocks) {
+                        const auto &view = slices[layer];
+                        const auto offset = tiledElementOffset(x, y, view.pitch, blockBytes * 8, view.tileMode, view.swizzle);
+                        if (std::uint64_t(offset) + blockBytes > view.imageSize)
+                            return {};
+                        const auto *block = begin + (view.imagePtr - surface.imagePtr) + offset;
+                        const auto index = (std::size_t(layer) * height + y) * width + x;
+                        std::memcpy(result->blocks.data() + index * blockBytes, block, blockBytes);
+                        continue;
+                    }
+                    if (r16) {
+                        const auto &view = slices[layer];
+                        const auto offset = tiledElementOffset(x, y, view.pitch, 16, view.tileMode, view.swizzle);
+                        if (offset + 2ull > view.imageSize)
+                            return {};
+                        const auto *pixel = begin + (view.imagePtr - surface.imagePtr) + offset;
+                        result->r32[(std::size_t(layer) * surface.height + y) * surface.width + x] =
+                                float(pixel[0] | (pixel[1] << 8)) / 65535.f;
+                        continue;
+                    }
                     const auto color = sample(slices[layer], (float(x) + 0.5f) / float(surface.width), (float(y) + 0.5f) / float(surface.height));
                     const auto offset = ((std::size_t(layer) * surface.height + y) * surface.width + x) * 4;
                     std::copy(color.begin(), color.end(), result->rgba.data() + offset);
@@ -1609,10 +1737,12 @@ namespace Core::Gfx {
         std::erase_if(m_arraySnapshots, [&](const auto &entry) { return entry->surface == surface; });
         auto bytes = decodedBytes + surface.imageSize;
         for (const auto &entry: m_arraySnapshots)
-            bytes += entry->source.size() + entry->rgba.size();
-        while (!m_arraySnapshots.empty() && (bytes > budget || m_arraySnapshots.size() >= 8)) {
-            bytes -= m_arraySnapshots.front()->source.size() + m_arraySnapshots.front()->rgba.size();
-            m_arraySnapshots.erase(m_arraySnapshots.begin());
+            bytes += entry->source.size() + entry->blocks.size() + entry->rgba.size() + entry->r32.size() * sizeof(float);
+        while (!m_arraySnapshots.empty() && (bytes > budget || m_arraySnapshots.size() >= 48)) {
+            const auto oldest = std::ranges::min_element(m_arraySnapshots, {}, [](const auto &entry) { return entry->validatedFrame; });
+            const auto &old = *oldest;
+            bytes -= old->source.size() + old->blocks.size() + old->rgba.size() + old->r32.size() * sizeof(float);
+            m_arraySnapshots.erase(oldest);
         }
         m_arraySnapshots.push_back(result);
         return result;
@@ -1811,10 +1941,12 @@ namespace Core::Gfx {
     {
         const auto format = surface.format & 0x3F;
         const bool linear = surface.tileMode <= 1 || surface.tileMode == 16;
+        const bool bc4 = linear && surface.format == 0x34;
         if (!m_mem || !surface.imagePtr || !surface.width || !surface.height || !surface.depth || surface.depth > 256 || surface.firstMip ||
-            surface.pitch < surface.width || !surface.imageSize || surface.imageSize % surface.depth ||
+            surface.pitch < (bc4 ? (surface.width - 1) / 4 + 1 : surface.width) || !surface.imageSize || surface.imageSize % surface.depth ||
             std::uint64_t(surface.width) * surface.height * surface.depth > 4ull * 1024 * 1024 ||
-            (!linear && surface.tileMode != 2 && surface.tileMode != 4) || (format != 0x16 && format != 0x1A && format != 0x06 && format != 0x20))
+            (!linear && surface.tileMode != 2 && surface.tileMode != 4) ||
+            (!bc4 && surface.format != 1 && format != 0x16 && format != 0x1A && format != 0x06 && format != 0x20))
             return {};
         const auto *base = m_mem->hostPtr(surface.imagePtr);
         const auto *last = std::uint64_t(surface.imagePtr) + surface.imageSize <= 0x100000000ull
@@ -1831,8 +1963,7 @@ namespace Core::Gfx {
                 return mantissa ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
             return std::ldexp(1.0f + fraction, int(exponent) - 15);
         };
-        // 16_16_16_16_FLOAT volumes (colour grading LUTs) have 8-byte elements; the others 4.
-        const unsigned elementBytes = format == 0x20 ? 8 : 4;
+        const unsigned elementBytes = format == 1 ? 1 : (bc4 || format == 0x20) ? 8 : 4;
         const std::uint32_t stride = surface.imageSize / surface.depth;
         std::vector<float> texels(std::size_t(surface.width) * surface.height * surface.depth * 4);
         for (unsigned z = 0; z < surface.depth; ++z) {
@@ -1851,14 +1982,17 @@ namespace Core::Gfx {
             for (unsigned y = 0; y < surface.height; ++y)
                 for (unsigned x = 0; x < surface.width; ++x) {
                     const std::uint64_t offset =
-                            std::uint64_t(z) * stride + (linear ? (std::uint64_t(y) * surface.pitch + x) * elementBytes
+                            std::uint64_t(z) * stride + (bc4 ? (std::uint64_t(y / 4) * surface.pitch + x / 4) * elementBytes
+                                                                : linear ? (std::uint64_t(y) * surface.pitch + x) * elementBytes
                                                                 : tiledElementOffset(x, y, surface.pitch, elementBytes * 8, surface.tileMode, swizzle));
                     if (offset + elementBytes > std::uint64_t(z + 1) * stride)
                         return {};
-                    const std::uint32_t word =
+                    const std::uint32_t word = elementBytes == 1 ? base[offset] :
                             base[offset] | (base[offset + 1] << 8) | (base[offset + 2] << 16) | (std::uint32_t(base[offset + 3]) << 24);
                     std::array<float, 4> raw{0, 0, 0, 1};
-                    if (rendered) {
+                    if (bc4) {
+                        raw[0] = float(decodeBc4Value(base + offset, (y % 4) * 4 + x % 4)) / 255.f;
+                    } else if (rendered) {
                         // Rendered backings keep RGBA8, or the colour target's own float layout.
                         const std::size_t texelsPerSlice = std::size_t(surface.pitch) * surface.height;
                         const bool halfBacking = format == 0x20 && rendered->size() == texelsPerSlice * 8;
@@ -1872,6 +2006,8 @@ namespace Core::Gfx {
                         else
                             for (unsigned c = 0; c < 4; ++c)
                                 raw[c] = float((*rendered)[local + c]) / 255.f;
+                    } else if (format == 1) { // R8_UNORM
+                        raw[0] = float(word) / 255.f;
                     } else if (format == 0x16) { // R11G11B10_FLOAT
                         raw = {smallFloat(word & 0x7FF, 6), smallFloat((word >> 11) & 0x7FF, 6), smallFloat(word >> 22, 5), 1.0f};
                     } else if (format == 0x20) { // 16_16_16_16_FLOAT, little-endian halves
@@ -1895,8 +2031,11 @@ namespace Core::Gfx {
     bool Gx2Replayer::supportsGather(const Surface &surface, const TextureSampler &sampler)
     {
         const auto state = sampler.regs[0];
-        return surface.dimension == 1 && surface.mipCount == 1 && !surface.firstMip && !surface.aa && !surface.firstSlice &&
-               surface.sliceCount == 1 && surface.imagePtr && surface.width && surface.height && (state & 7) <= 2 && ((state >> 3) & 7) <= 2 &&
+        const bool planar = surface.dimension == 1 && !surface.firstSlice && surface.sliceCount == 1;
+        const bool array = surface.dimension == 5 && surface.sliceCount && surface.firstSlice < surface.depth &&
+                           surface.sliceCount <= surface.depth - surface.firstSlice;
+        return (planar || array) && surface.mipCount == 1 && !surface.firstMip && !surface.aa && surface.imagePtr && surface.width && surface.height &&
+               (state & 7) <= 2 && ((state >> 3) & 7) <= 2 &&
                ((state >> 9) & 7) <= 1 && ((state >> 12) & 7) <= 1 && !((state >> 19) & 7);
     }
 
@@ -1923,7 +2062,7 @@ namespace Core::Gfx {
             const auto &selected = *slice;
             // Only the base slice can reuse this draw's base-layer feedback snapshot.
             const auto *selectedFeedback = selected.imagePtr == original.imagePtr && selected.swizzle == original.swizzle ? feedback : nullptr;
-            return sampleTexture(selected, sampler, u, v, 0, selectedFeedback);
+            return sampleTexture(selected, sampler, u, v, 0, selectedFeedback, gather);
         }
         const Surface &s = original;
         auto depthKey = makeSurfaceKey(s);
@@ -1990,6 +2129,21 @@ namespace Core::Gfx {
             }
             if (depthPixels && x < s.width && y < s.height) {
                 const std::array raw{(*depthPixels)[std::size_t(y) * s.pitch + x], 0.f, 0.f, 1.f};
+                std::array<float, 4> mapped{};
+                for (unsigned c = 0; c < 4; ++c) {
+                    const auto selector = (s.compMap >> (24 - c * 8)) & 7;
+                    mapped[c] = selector < 4 ? raw[selector] : selector == 5 ? 1.f : 0.f;
+                }
+                return mapped;
+            }
+            if (s.format == 5 && !feedback && !findViewBacking(s) && m_mem && s.imagePtr) {
+                const auto offset = tiledElementOffset(x, y, s.pitch, 16, s.tileMode, s.swizzle);
+                if (offset + 2ull > s.imageSize || std::uint64_t(s.imagePtr) + offset + 2 > 0x100000000ull)
+                    return sampler.border();
+                const auto *p = m_mem->hostPtr(s.imagePtr + offset, 2);
+                if (!p)
+                    return sampler.border();
+                const std::array raw{float(p[0] | (p[1] << 8)) / 65535.f, 0.f, 0.f, 1.f};
                 std::array<float, 4> mapped{};
                 for (unsigned c = 0; c < 4; ++c) {
                     const auto selector = (s.compMap >> (24 - c * 8)) & 7;
@@ -2136,8 +2290,28 @@ namespace Core::Gfx {
         for (std::size_t i = 0; i < resourceTypes.size(); ++i)
             types |= std::uint64_t(resourceTypes[i]) << (i * 2);
         auto &shader = m_psShader->fragmentShaders[{types, onlyColorZero, colorExport, m_pixelPositionRegister}];
-        if (!shader)
+        if (!shader) {
             shader = m_fragmentShaderCache.get(m_psShader->words, resourceTypes, onlyColorZero, colorExport, m_pixelPositionRegister);
+        }
+        // The reference interpreter executes masked lanes separately and
+        // samples implicit textures at base LOD. Use that algorithm on the
+        // GPU for ordinary reads and for each output of a split burst.
+        const bool mipFallback = shader->requiresDerivativeFreeSampling &&
+                                 std::ranges::any_of(shader->textures, [&](const auto &binding) {
+                                     return binding.implicitLod && binding.resource < m_pixelTextures.size() &&
+                                            m_pixelTextures[binding.resource].mipCount > 1;
+                                 });
+        if (onlyColorZero && (shader->escapedQuadWrite || mipFallback)) {
+            auto &scalar = m_psShader->scalarShaders[{types, colorExport, m_pixelPositionRegister}];
+            if (!scalar)
+                scalar = std::make_shared<const Latte::FragmentShader>(
+                        Latte::lowerReferenceColor(*declaration(m_psShader), resourceTypes, colorExport, m_pixelPositionRegister));
+            if (*scalar && std::ranges::all_of(scalar->textures, [](const auto &binding) {
+                    return (binding.type == Latte::TextureType::TwoD || binding.type == Latte::TextureType::TwoDArray) &&
+                           !binding.comparison && !binding.gather && !binding.explicitLod;
+                }))
+                return scalar;
+        }
         return shader;
     }
 
@@ -2498,7 +2672,24 @@ namespace Core::Gfx {
             const std::uint8_t *block = m_mem->hostPtr(s.imagePtr + off);
             if (!block || !m_mem->hostPtr(s.imagePtr + off + blockSize - 1))
                 return {128, 128, 128, 255};
-            return decodeBcTexels(block, fmt)[(ty & 3) * 4 + (tx & 3)];
+            const auto pixel = (ty & 3) * 4 + (tx & 3);
+            if (fmt == 0x34 || fmt == 0x35)
+                return {decodeBc4Value(block, pixel), fmt == 0x35 ? decodeBc4Value(block + 8, pixel) : std::uint8_t(0), 0, 255};
+            // Bilinear samples often revisit the same block. Compare its
+            // contents as guest memory can change between draws.
+            struct Block {
+                    std::array<std::uint8_t, 16> bytes;
+                    std::array<std::array<std::uint8_t, 4>, 16> texels;
+                    unsigned format{};
+            };
+            static thread_local std::array<Block, 32> cache{};
+            auto &entry = cache[((off >> 3) ^ (s.imagePtr >> 8) ^ (off >> 8)) % cache.size()];
+            if (entry.format != fmt || std::memcmp(entry.bytes.data(), block, blockSize)) {
+                std::memcpy(entry.bytes.data(), block, blockSize);
+                entry.format = fmt;
+                entry.texels = decodeBcTexels(block, fmt);
+            }
+            return entry.texels[pixel];
         }
         if (fmt == 0x02) { // R4_G4_UNORM, one byte per texel (not RGBA8).
             const auto off = tiledElementOffset(tx, ty, s.pitch, 8, tile, s.swizzle);
@@ -3258,7 +3449,7 @@ namespace Core::Gfx {
         return true;
     }
 
-    void Gx2Replayer::drawPrimitives(const Gx2Command &cmd, const bool indexed, int selectedColor)
+    void Gx2Replayer::drawPrimitives(const Gx2Command &cmd, const bool indexed, int selectedColor, bool preserveColor, bool preserveDepth)
     {
         if (!m_streamOutEnabled || m_rasterizerEnabled)
             flushStreamOut();
@@ -3356,26 +3547,34 @@ namespace Core::Gfx {
         for (unsigned slot = 0; slot < m_colorBuffers.size(); ++slot)
             if ((colorExports & (1u << slot)) && m_colorWriteEnable && m_channelMask[slot] && m_colorBuffers[slot].imagePtr)
                 writableColors |= 1u << slot;
+        const auto vertexProgram = m_rasterBackend && !vsProgram().empty() ? vertexShader() : nullptr;
+        const auto scannedResources =
+                vertexProgram && !*vertexProgram ? Latte::sampledTextureResources(vsProgram()) : std::optional<std::vector<unsigned>>{};
+        const auto vertexSamples = [&](const Surface &surface) {
+            const auto resource = static_cast<unsigned>(&surface - m_vertexTextures.data());
+            if (vertexProgram && *vertexProgram)
+                return std::ranges::any_of(vertexProgram->textures, [&](const auto &binding) { return binding.resource == resource; });
+            return !scannedResources || std::ranges::find(*scannedResources, resource) != scannedResources->end();
+        };
         // Independent color attachments can use separate native passes while the
-        // backend exposes one attachment. A read-only depth test gives every pass the
-        // same coverage; depth writes, stencil and framebuffer feedback need a
-        // simultaneous MRT path, so retain fallback for those. Only the pixel units the
-        // shader samples count as feedback: titles leave earlier draws' textures bound
-        // (Pikmin 3's light passes keep the array they render into on an unused unit).
-        if (selectedColor < 0 && std::popcount(writableColors) > 1 && (!m_depthTest || !m_depthWrite) && !m_stencilTest && !m_multiWriteEnable &&
-            !m_gpuRenderer) {
+        // backend exposes one attachment. Each pass must start from the same
+        // depth version, including when overlapping primitives write depth.
+        // Draw sampled attachments last. Keep their original versions visible
+        // until all passes finish. Partial aliases still require the reference path.
+        if (selectedColor < 0 && std::popcount(writableColors) > 1 && !m_stencilTest && !m_multiWriteEnable && !m_gpuRenderer) {
             bool independent = true;
+            unsigned feedbackMask = 0;
             const auto aliases = [](const Surface &a, const Surface &b) {
                 return a.imagePtr && b.imagePtr && std::uint64_t(a.imagePtr) < std::uint64_t(b.imagePtr) + b.imageSize &&
                        std::uint64_t(b.imagePtr) < std::uint64_t(a.imagePtr) + a.imageSize;
             };
-            // Every pass's samples count against every attachment: a later pass must not read
-            // what an earlier one wrote.
             std::vector<const Surface *> sampled;
             for (unsigned slot = 0; slot < 8 && independent; ++slot)
                 if (writableColors & (1u << slot)) {
                     const auto shader = fragmentShader({}, true, slot);
                     independent = bool(*shader);
+                    if (nativeAudit && !independent)
+                        Utils::Log::error("[MRT] draw={} slot={} shader={}", m_stats.draws, slot, shader->error);
                     for (const auto &binding: shader->textures)
                         if (binding.resource < m_pixelTextures.size())
                             sampled.push_back(&m_pixelTextures[binding.resource]);
@@ -3389,13 +3588,34 @@ namespace Core::Gfx {
                         independent = false;
                     for (const auto *surface: sampled) {
                         const auto &texture = *surface;
-                        independent &= !aliases(m_colorBuffers[slot], texture);
+                        if (aliases(m_colorBuffers[slot], texture)) {
+                            if (useViewBacking() && texture.dimension == 1 && makeSurfaceKey(texture) == makeSurfaceKey(m_colorBuffers[slot]))
+                                feedbackMask |= 1u << slot;
+                            else if (useViewBacking() && texture.dimension == 5 && texture.sliceCount && texture.sliceCount <= 256 &&
+                                     texture.mipCount <= 1 && texture.format != 5 && texture.format != 0x80E && texture.format != 0x11) {
+                                for (unsigned layer = 0; layer < texture.sliceCount; ++layer) {
+                                    const auto view = arraySlice(texture, layer);
+                                    if (!view) {
+                                        independent = false;
+                                        break;
+                                    }
+                                    if (!aliases(m_colorBuffers[slot], *view))
+                                        continue;
+                                    if (makeSurfaceKey(*view) != makeSurfaceKey(m_colorBuffers[slot]))
+                                        independent = false;
+                                    feedbackMask |= 1u << slot;
+                                }
+                            } else
+                                independent = false;
+                        }
                         auto mips = texture;
                         mips.imagePtr = texture.mipImagePtr;
                         mips.imageSize = texture.mipImageSize;
                         independent &= !aliases(m_colorBuffers[slot], mips);
                     }
                     for (const auto &texture: m_vertexTextures) {
+                        if (!texture.imagePtr || !vertexSamples(texture))
+                            continue;
                         independent &= !aliases(m_colorBuffers[slot], texture);
                         auto mips = texture;
                         mips.imagePtr = texture.mipImagePtr;
@@ -3403,13 +3623,79 @@ namespace Core::Gfx {
                         independent &= !aliases(m_colorBuffers[slot], mips);
                     }
                 }
-            if (independent) {
+            // Preserve only existing views. A first write would create a new
+            // backing and hide guest-memory texture data from subsequent passes.
+            if (std::popcount(feedbackMask) > 1)
+                for (auto mask = feedbackMask; mask; mask &= mask - 1)
+                    independent &= m_viewBackings.contains(makeSurfaceKey(m_colorBuffers[std::countr_zero(mask)]));
+            const bool writesDepth = m_depthTest && m_depthWrite;
+            auto *depth = independent && writesDepth ? depthBacking(m_depth, false, false) : nullptr;
+            if (independent && (!writesDepth || depth)) {
                 const auto savedColor = m_color;
                 const auto savedTarget = m_colorTarget;
                 --m_stats.draws;
-                for (unsigned slot = 0; slot < 8; ++slot)
-                    if (writableColors & (1u << slot))
-                        drawPrimitives(cmd, indexed, int(slot));
+                struct ColorVersion {
+                    SurfaceKey key;
+                    std::shared_ptr<RasterReadback> pending;
+                    std::vector<std::uint8_t> pixels;
+                };
+                std::vector<ColorVersion> results;
+                for (auto remaining = writableColors; remaining;) {
+                    const auto others = remaining & ~feedbackMask;
+                    const auto slot = std::countr_zero(others ? others : remaining);
+                    remaining &= ~(1u << slot);
+                    // Keep the last pass's depth result. Earlier passes can
+                    // share the immutable GPU version or deferred clear.
+                    const bool restore = depth && remaining;
+                    const auto pending = restore ? depth->pending : nullptr;
+                    const auto clear = restore ? depth->clear : std::nullopt;
+                    std::vector<float> pixels;
+                    if (restore && !pending && !clear)
+                        pixels = depth->pixels;
+                    const bool defer = remaining && (feedbackMask & (1u << slot));
+                    if (defer) {
+                        const auto key = makeSurfaceKey(m_colorBuffers[slot]);
+                        auto &version = results.emplace_back(ColorVersion{key, {}, {}});
+                        if (auto it = m_pendingReadbacks.find(key); it != m_pendingReadbacks.end())
+                            version.pending = it->second;
+                        else
+                            version.pixels = m_viewBackings.at(key);
+                    }
+                    // In-place Vulkan writes would mutate the saved depth or color.
+                    drawPrimitives(cmd, indexed, int(slot), defer, restore);
+                    if (defer) {
+                        auto &version = results.back();
+                        auto &pendingColor = m_pendingReadbacks[version.key];
+                        auto &backing = m_viewBackings.at(version.key);
+                        if (!pendingColor && version.pending)
+                            version.pixels = backing;
+                        else if (pendingColor && !version.pending) {
+                            backing.swap(version.pixels);
+                            version.pixels.clear();
+                        } else if (!pendingColor)
+                            backing.swap(version.pixels);
+                        version.pending.swap(pendingColor);
+                        if (!pendingColor)
+                            m_pendingReadbacks.erase(version.key);
+                        touchBacking(version.key);
+                    }
+                    if (restore) {
+                        depth->changed();
+                        depth->pending = pending;
+                        depth->clear = clear;
+                        if (!pixels.empty())
+                            depth->pixels.swap(pixels);
+                    }
+                }
+                for (auto &version: results) {
+                    if (version.pending)
+                        m_pendingReadbacks[version.key] = std::move(version.pending);
+                    else {
+                        m_pendingReadbacks.erase(version.key);
+                        m_viewBackings.at(version.key).swap(version.pixels);
+                    }
+                    touchBacking(version.key);
+                }
                 m_color = savedColor;
                 m_colorTarget = savedTarget;
                 return;
@@ -3604,9 +3890,8 @@ namespace Core::Gfx {
 
         bool nativeVertexExecution = false, forceVertexReference = false;
         // Repeated indices reuse the same shader result within a draw. Bound the
-        // cache independently of guest index values. Texture-reading shaders stay
-        // uncached because software rasterization can change an aliased resource
-        // between primitives. Each new draw starts with fresh uniforms/attributes.
+        // cache independently of guest index values. A texture read is stable
+        // only if none of its storage overlaps a destination of this draw.
         struct CachedVertex {
                 std::uint32_t index{};
                 bool valid{};
@@ -3635,12 +3920,67 @@ namespace Core::Gfx {
             }
         }
         // Allocated on the first CPU shading: 128 outputs are ~77 KB, wasted on GPU vertex draws.
-        const bool vertexCacheWanted = indexed && count >= 6 && m_vertexCacheEnabled && vertexDeclaration->valid && !vertexShaderReadsTextures;
+        const auto vertexInputsStable = [&] {
+            if (!vertexShaderReadsTextures)
+                return true;
+            if (m_trace || rawTarget)
+                return false;
+            const auto overlaps = [](const Surface &target, std::uint64_t address, std::uint64_t size) {
+                if (!target.imagePtr || !address)
+                    return false;
+                return !size || !target.imageSize || (address < std::uint64_t(target.imagePtr) + target.imageSize &&
+                                                       target.imagePtr < address + size);
+            };
+            for (const auto &texture : m_vertexTextures) {
+                const auto aliases = [&](const Surface &target) {
+                    return overlaps(target, texture.imagePtr, texture.imageSize) ||
+                           overlaps(target, texture.mipImagePtr, texture.mipImageSize);
+                };
+                if (aliases(m_color) || ((m_depthWrite || m_stencilTest) && aliases(m_depth)))
+                    return false;
+            }
+            return true;
+        };
+        const bool vertexCacheWanted = indexed && count >= 6 && m_vertexCacheEnabled && vertexDeclaration->valid && vertexInputsStable();
         // Outputs of the pre-shading pass (filled below, once the draw's vertex path is known),
         // indexed by vertex index - preshadedBase. preshadedReady marks computed entries.
         std::vector<LatteVsInterp::Output> preshaded;
         std::vector<std::uint8_t> preshadedReady;
         std::uint32_t preshadedBase = 0;
+        std::array<std::shared_ptr<MipSnapshot>, 18> vertexMips{};
+        std::array<bool, 18> vertexMipChecked{};
+        const LatteVsInterp::TextureFetch vertexFetch = [&](const LatteVsInterp::TextureRequest &request, std::array<float, 4> &rgba) {
+            if (request.resource >= m_vertexTextures.size() || request.resource >= vertexMips.size() || request.sampler >= m_vertexSamplers.size())
+                return false;
+            const auto &surface = m_vertexTextures[request.resource];
+            if (request.resourceInfo) {
+                if (!surface.width || !surface.height || surface.dimension != 1 || surface.aa)
+                    return false;
+                const auto levels = std::max(1u, surface.mipCount);
+                if (surface.firstMip >= levels)
+                    return false;
+                const auto count = std::min(surface.viewMipCount ? surface.viewMipCount : levels, levels - surface.firstMip);
+                const auto level = std::bit_cast<unsigned>(request.coords[0]);
+                const auto shift = std::min(31u, surface.firstMip + level);
+                rgba = {asFloat(level < count ? std::max(1u, surface.width >> shift) : 0u),
+                        asFloat(level < count ? std::max(1u, surface.height >> shift) : 0u), asFloat(1u), asFloat(count)};
+                return true;
+            }
+            const auto &sampler = m_vertexSamplers[request.sampler];
+            const auto &coord = request.coords;
+            if (surface.mipCount <= 1 && !surface.firstMip && surface.dimension != 3) {
+                rgba = sampleTexture(surface, sampler, coord[0], coord[1], coord[2]);
+                return true;
+            }
+            auto &snapshot = vertexMips[request.resource];
+            // The bound view is fixed for the duration of a draw, including
+            // unsupported chains. Never retry a failed decode for each vertex.
+            if (!vertexMipChecked[request.resource]) {
+                vertexMipChecked[request.resource] = true;
+                snapshot = mipSnapshot(surface, true);
+            }
+            return snapshot && sampleMipSnapshot(*snapshot, sampler, coord, request.cubeIndex, true, rgba);
+        };
         // Execute the real vertex shader for one vertex; returns false if unavailable so the
         // caller falls back to the [0,1]/matrix heuristics. PARAM exports are optionally returned
         // because the pixel shader consumes them as interpolated inputs.
@@ -3760,7 +4100,7 @@ namespace Core::Gfx {
                 ++m_vertexShaderCacheHits;
             } else {
                 o = LatteVsInterp::runVertex(*vertexDeclaration, std::span(attribs).first(m_vertexInputCount), m_vsRegs, 64, kcache, vertexSample,
-                                             vi);
+                                             vi, vertexFetch);
                 ++m_vertexShaderExecutions;
                 if (cached) {
                     cached->index = vi;
@@ -4110,18 +4450,27 @@ namespace Core::Gfx {
         const bool skipColorShader = pixelProgram && writableColors == 0 && !m_multiWriteEnable &&
                                      (!m_colorWriteEnable || !m_channelMask[m_colorTarget & 7]) && colorOnlyEffects();
         const bool pixelAlwaysRejected = pixelProgram && !skipColorShader && rejectsEveryPixel();
-        // Rejected coverage has no shader side effects in the translated subset.
-        // Depth exports must execute before comparison; unsupported shaders retain
-        // the late test until their effects are understood.
+        // The reference pixel interpreter can discard or write color/depth.
+        // Even when native lowering failed, a fragment that fails depth cannot
+        // affect any attachment if there is no depth export or stencil test.
         const auto depthShader = drawDepth && pixelProgram && m_depthCompare != 7 ? colorShader : nullptr;
         const bool earlyDepth =
                 drawDepth && !m_stencilTest && m_depthCompare != 7 &&
-                (skipColorShader || (depthShader && *depthShader && !depthShader->writesDepth) || (pixelProgram && colorOnlyEffects()));
+                (skipColorShader || (depthShader && *depthShader && !depthShader->writesDepth) ||
+                 (pixelProgram && pixelProgram->valid && !pixelProgram->exportsDepth));
         std::optional<std::array<float, 2>> depthBounds;
-        const auto rejectConstantDepth = [&](float incoming) {
+        const auto rejectConstantDepth = [&](float incoming, std::uint64_t area) {
             if (!earlyDepth)
                 return false;
+            if (!depthBounds && drawDepth->uniform && !std::isnan(*drawDepth->uniform))
+                depthBounds = std::array{*drawDepth->uniform, *drawDepth->uniform};
+            if (!depthBounds)
+                depthBounds = drawDepth->bounds;
             if (!depthBounds) {
+                // A tiny triangle is cheaper to depth-test directly than to
+                // scan a full framebuffer. Reuse bounds across read-only draws.
+                if (area * 8 < std::uint64_t(m_depth.width) * m_depth.height)
+                    return false;
                 std::array bounds{std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
                 for (unsigned y = 0; y < m_depth.height; ++y)
                     for (unsigned x = 0; x < m_depth.width; ++x) {
@@ -4136,8 +4485,10 @@ namespace Core::Gfx {
                         bounds[1] = std::max(bounds[1], stored);
                     }
                 depthBounds = bounds;
+                if (!m_depthWrite)
+                    drawDepth->bounds = bounds;
             }
-            incoming = clampDepth(incoming);
+            incoming = quantizeDepth(incoming, drawDepth->format);
             const auto [minimum, maximum] = *depthBounds;
             switch (m_depthCompare) {
                 case 0:
@@ -4160,6 +4511,7 @@ namespace Core::Gfx {
         };
         const auto writeDepth = [&](float &stored, float incoming) {
             stored = quantizeDepth(incoming, drawDepth->format);
+            drawDepth->uniform.reset();
             if (depthBounds) {
                 // Never narrow within a draw. Overwritten extrema can only make
                 // rejection more conservative; every new write expands the bound.
@@ -4194,11 +4546,12 @@ namespace Core::Gfx {
         }
         // CPU feedback snapshots are created only if software rasterization runs.
         // Native inputs are consumed before committing output, or use GPU versions.
-        std::array<std::vector<std::uint8_t>, 16> pixelFeedback;
-        std::array<std::vector<float>, 16> pixelDepthFeedback;
-        std::array<const std::vector<std::uint8_t> *, 16> pixelBackings{};
-        std::array<bool, 16> sampledResources{}, explicitResources{};
-        std::array<std::shared_ptr<MipSnapshot>, 16> pixelMips{};
+        std::array<std::vector<std::uint8_t>, 18> pixelFeedback;
+        std::vector<std::uint8_t> arrayFeedback;
+        std::array<std::vector<float>, 18> pixelDepthFeedback;
+        std::array<const std::vector<std::uint8_t> *, 18> pixelBackings{};
+        std::array<bool, 18> sampledResources{}, explicitResources{};
+        std::array<std::shared_ptr<MipSnapshot>, 18> pixelMips{};
         if (pixelProgram)
             for (std::size_t cf = 0; cf + 1 < pixelWords.size(); cf += 2) {
                 const auto w0 = pixelWords[cf], w1 = pixelWords[cf + 1];
@@ -4263,8 +4616,13 @@ namespace Core::Gfx {
                 texBase = textureSnapshot.data();
             }
             for (unsigned i = 0; pixelProgram && i < m_pixelTextures.size(); ++i) {
-                if (m_pixelTextures[i].dimension == 2)
+                if (sampledResources[i] && m_pixelTextures[i].dimension == 2)
                     pixelVolumes[i] = volumeTexels(m_pixelTextures[i]);
+                const auto &view = m_pixelTextures[i];
+                if (sampledResources[i] && view.dimension == 5 && view.imagePtr && arrayFeedback.empty() &&
+                    view.imagePtr <= m_color.imagePtr && m_color.imagePtr < std::uint64_t(view.imagePtr) + view.imageSize)
+                    if (const auto *backing = findViewBacking(m_color))
+                        arrayFeedback = *backing;
                 if (makeSurfaceKey(m_pixelTextures[i]) == makeSurfaceKey(m_color)) {
                     if (const auto *backing = findViewBacking(m_pixelTextures[i])) {
                         pixelFeedback[i] = *backing;
@@ -4276,6 +4634,19 @@ namespace Core::Gfx {
                     pixelMips[i] = mipSnapshot(m_pixelTextures[i], explicitResources[i]);
             }
             softwareInputsReady = true;
+        };
+        // A draw can overwrite a nonzero layer of its own sampled array.
+        // Match the exact layer before substituting the immutable pre-draw copy.
+        const auto arraySample = [&](const Surface &surface, const TextureSampler &sampler, const std::array<float, 4> &coords, bool gather,
+                                     std::array<float, 4> &rgba) {
+            if (arrayFeedback.empty() || surface.dimension != 5 || !surface.sliceCount || !std::isfinite(coords[2]))
+                return false;
+            const auto layer = unsigned(std::clamp(std::floor(double(coords[2]) + .5), 0., double(surface.sliceCount - 1)));
+            const auto selected = arraySlice(surface, layer);
+            if (!selected || makeSurfaceKey(*selected) != makeSurfaceKey(m_color))
+                return false;
+            rgba = sampleTexture(*selected, sampler, coords[0], coords[1], 0, &arrayFeedback, gather);
+            return true;
         };
         const LatteVsInterp::TextureSample pixelSample = [&](unsigned resource, unsigned sampler, const std::array<float, 4> &coords,
                                                              std::array<float, 4> &rgba) {
@@ -4293,6 +4664,8 @@ namespace Core::Gfx {
                                     });
                 return true;
             }
+            if (arraySample(surface, m_pixelSamplers[sampler], coords, false, rgba))
+                return true;
             rgba = sampleTexture(surface, m_pixelSamplers[sampler], coords[0], coords[1], coords[2], pixelBackings[resource], false,
                                  pixelDepthFeedback[resource].empty() ? nullptr : &pixelDepthFeedback[resource]);
             return true;
@@ -4309,7 +4682,9 @@ namespace Core::Gfx {
             if (resource >= m_pixelTextures.size() || sampler >= m_pixelSamplers.size() ||
                 !supportsGather(m_pixelTextures[resource], m_pixelSamplers[sampler]))
                 return false;
-            rgba = sampleTexture(m_pixelTextures[resource], m_pixelSamplers[sampler], coords[0], coords[1], 0, pixelBackings[resource], true,
+            if (arraySample(m_pixelTextures[resource], m_pixelSamplers[sampler], coords, true, rgba))
+                return true;
+            rgba = sampleTexture(m_pixelTextures[resource], m_pixelSamplers[sampler], coords[0], coords[1], coords[2], pixelBackings[resource], true,
                                  pixelDepthFeedback[resource].empty() ? nullptr : &pixelDepthFeedback[resource]);
             return true;
         };
@@ -4500,15 +4875,6 @@ namespace Core::Gfx {
         // alias the target. Programs that cannot be lowered keep the conservative all-slot check.
         // A program that cannot be lowered still names its TEX resources in its control flow;
         // only a malformed one or one with subroutines keeps the conservative all-slot check.
-        const auto vertexProgram = m_rasterBackend && !vsProgram().empty() ? vertexShader() : nullptr;
-        const auto scannedResources =
-                vertexProgram && !*vertexProgram ? Latte::sampledTextureResources(vsProgram()) : std::optional<std::vector<unsigned>>{};
-        const auto vertexSamples = [&](const Surface &surface) {
-            const auto resource = static_cast<unsigned>(&surface - m_vertexTextures.data());
-            if (vertexProgram && *vertexProgram)
-                return std::ranges::any_of(vertexProgram->textures, [&](const auto &binding) { return binding.resource == resource; });
-            return !scannedResources || std::ranges::find(*scannedResources, resource) != scannedResources->end();
-        };
         // Array slices can alias a target without matching its base-view key: compare storage.
         const auto vertexFeedback = [&](const Surface &surface) {
             if (!surface.imagePtr || !vertexSamples(surface))
@@ -4566,6 +4932,8 @@ namespace Core::Gfx {
                                   m_depth.width, m_depth.height, m_depth.pitch, m_depth.imageSize, m_depth.dimension, m_depth.depth, m_depth.aa,
                                   m_depth.firstMip, m_depth.firstSlice, m_depth.tileMode, m_depth.swizzle);
         }
+        static const bool verifyEnvironmentSet = std::getenv("WEMU_NATIVE_VERIFY_EVERY") != nullptr;
+        const bool verifyVertices = m_nativeVerifyEvery ? *m_nativeVerifyEvery != 0 : verifyEnvironmentSet;
         std::shared_ptr<const Latte::VertexShader> nativeVertexShader;
         static const bool gpuVertexEnabled = [] {
             const auto *v = std::getenv("WEMU_NATIVE_VERTEX");
@@ -4598,6 +4966,25 @@ namespace Core::Gfx {
                 if (const auto windowed = vertexShader(0, windows); *windowed)
                     candidate = windowed;
             }
+            // Specialize only the arrays actually read by the vertex program.
+            // Keep each dynamic uniform window separate from its 2D translation.
+            unsigned arrayMask = 0;
+            std::array<Latte::TextureType, 18> vertexTypes{};
+            for (const auto &binding: candidate->textures)
+                if (binding.resource < m_vertexTextures.size() && m_vertexTextures[binding.resource].dimension == 5) {
+                    arrayMask |= 1u << binding.resource;
+                    vertexTypes[binding.resource] = Latte::TextureType::TwoDArray;
+                }
+            if (*candidate && arrayMask && m_vsShader) {
+                Latte::UniformBufferWindows windows{};
+                for (const auto &buffer: candidate->uniformBuffers)
+                    windows[buffer.bank] = buffer.count;
+                auto &specialized = m_vsShader->arrayVertexShaders[{arrayMask, windows}];
+                if (!specialized)
+                    specialized = std::make_shared<const Latte::VertexShader>(
+                            Latte::lowerVertexShader(*vertexDeclaration, vertexTypes, 0, windows));
+                candidate = specialized;
+            }
             const bool buffersSupported = blocksFit(*candidate);
             if (nativeAudit && !buffersSupported)
                 for (const auto &buffer: candidate->uniformBuffers)
@@ -4608,13 +4995,32 @@ namespace Core::Gfx {
                 if (binding.resource >= m_vertexTextures.size() || binding.sampler >= m_vertexSamplers.size())
                     return false;
                 const auto &surface = m_vertexTextures[binding.resource];
-                return surface.imagePtr && surface.dimension == 1 && !surface.aa && !surface.firstMip && !surface.firstSlice &&
-                       surface.sliceCount == 1;
+                if (!surface.imagePtr || surface.aa || surface.firstMip)
+                    return false;
+                if (binding.type == Latte::TextureType::TwoDArray) {
+                    if (surface.dimension != 5 || !surface.sliceCount || surface.sliceCount > 256)
+                        return false;
+                    // If the chain cannot be bound, assemble indexed vertices
+                    // once each instead of interpreting them per triangle corner.
+                    if (binding.explicitLod && surface.mipCount > 1) {
+                        auto &snapshot = vertexMips[binding.resource];
+                        if (!vertexMipChecked[binding.resource]) {
+                            vertexMipChecked[binding.resource] = true;
+                            snapshot = mipSnapshot(surface, true);
+                        }
+                        return bool(snapshot);
+                    }
+                    return true;
+                }
+                return surface.dimension == 1 && !surface.firstSlice && surface.sliceCount == 1;
             });
             // Interpreting vertex programs on the replay thread dominated MK8's
             // character select and race frames, so triangles run them on the GPU
             // too. Software fallback re-executes the reference program per corner.
-            if (*candidate && inputsSupported && resourcesSupported && buffersSupported &&
+            // Compact indexed streams can renumber guest vertices. Only an
+            // unverified sequential triangle list preserves gl_VertexIndex.
+            const bool indexSupported = !candidate->readsVertexIndex || (!indexed && !cmd.gpr[2] && mode == 4 && !verifyVertices);
+            if (*candidate && inputsSupported && resourcesSupported && buffersSupported && indexSupported &&
                 ((mode == 1 && count >= 64) || !candidate->textures.empty() || !candidate->uniformBuffers.empty() ||
                  (mode != 1 && gpuTriangleVertexEnabled))) {
                 nativeVertexShader = candidate;
@@ -4722,7 +5128,7 @@ namespace Core::Gfx {
         }
         const auto rasterProjected = [&](const RasterVertex(&rv)[3]) {
             const float area = (rv[1].x - rv[0].x) * (rv[2].y - rv[0].y) - (rv[2].x - rv[0].x) * (rv[1].y - rv[0].y);
-            if (std::fabs(area) < 0.5f)
+            if (!std::isfinite(area) || std::fabs(area) < 0.5f)
                 return;
             const bool front = (area > 0) == bool(m_polygonControl & 4);
             if (m_polygonControl & (front ? 1u : 2u))
@@ -4757,7 +5163,8 @@ namespace Core::Gfx {
             prepareSoftwareInputs();
             // Constant planes interpolate exactly, so their comparison against
             // conservative stored-depth bounds can reject the whole triangle.
-            if (rv[0].z == rv[1].z && rv[1].z == rv[2].z && rejectConstantDepth(rv[0].z + triangleBias)) {
+            if (rv[0].z == rv[1].z && rv[1].z == rv[2].z &&
+                rejectConstantDepth(rv[0].z + triangleBias, std::uint64_t(maxX - minX + 1) * (maxY - minY + 1))) {
                 ++m_earlyDepthRejectedTriangles;
                 return;
             }
@@ -4796,7 +5203,7 @@ namespace Core::Gfx {
                         if (drawDepth) {
                             if (unsigned(xx) >= m_depth.width || unsigned(yy) >= m_depth.height)
                                 continue;
-                            if (earlyDepth && !depthCompare(clampDepth(interpolateValue(rv[0].z, rv[1].z, rv[2].z, w0, w1, w2) + triangleBias),
+                            if (earlyDepth && !depthCompare(quantizeDepth(interpolateValue(rv[0].z, rv[1].z, rv[2].z, w0, w1, w2) + triangleBias, drawDepth->format),
                                                             drawDepth->pixels[std::size_t(yy) * m_depth.pitch + xx], m_depthCompare)) {
                                 ++m_earlyDepthRejectedFragments;
                                 continue;
@@ -4813,7 +5220,7 @@ namespace Core::Gfx {
                         const float incoming =
                                 clampDepth(pixel.depthValid ? pixel.depth : interpolateValue(rv[0].z, rv[1].z, rv[2].z, w0, w1, w2) + triangleBias);
                         const bool depthPassed =
-                                !drawDepth || depthCompare(incoming, drawDepth->pixels[std::size_t(yy) * m_depth.pitch + xx], m_depthCompare);
+                                !drawDepth || depthCompare(quantizeDepth(incoming, drawDepth->format), drawDepth->pixels[std::size_t(yy) * m_depth.pitch + xx], m_depthCompare);
                         if (!stencilPass(unsigned(xx), unsigned(yy), front, depthPassed) || !depthPassed)
                             continue;
                         if (drawDepth && m_depthWrite)
@@ -4905,7 +5312,7 @@ namespace Core::Gfx {
             if (drawDepth) {
                 if (x >= m_depth.width || y >= m_depth.height)
                     return;
-                if (earlyDepth && !depthCompare(clampDepth(rv.z), drawDepth->pixels[std::size_t(y) * m_depth.pitch + x], m_depthCompare)) {
+                if (earlyDepth && !depthCompare(quantizeDepth(rv.z, drawDepth->format), drawDepth->pixels[std::size_t(y) * m_depth.pitch + x], m_depthCompare)) {
                     ++m_earlyDepthRejectedFragments;
                     return;
                 }
@@ -4915,7 +5322,7 @@ namespace Core::Gfx {
             if (pixel.discarded)
                 return;
             const auto incoming = clampDepth(pixel.depthValid ? pixel.depth : rv.z);
-            const bool depthPassed = !drawDepth || depthCompare(incoming, drawDepth->pixels[std::size_t(y) * m_depth.pitch + x], m_depthCompare);
+            const bool depthPassed = !drawDepth || depthCompare(quantizeDepth(incoming, drawDepth->format), drawDepth->pixels[std::size_t(y) * m_depth.pitch + x], m_depthCompare);
             if (!stencilPass(x, y, true, depthPassed) || !depthPassed)
                 return;
             if (drawDepth && m_depthWrite)
@@ -4934,9 +5341,8 @@ namespace Core::Gfx {
         // GPU vertex programs only need the fetched attributes: build each distinct vertex once,
         // directly in the backend layout. Reference corners (~600 bytes each) are assembled only
         // if the draw falls back to software. Verification compares against those corners.
-        static const bool verifyEnvironmentSet = std::getenv("WEMU_NATIVE_VERIFY_EVERY") != nullptr;
         const bool directVertices =
-                collectBackend && nativeVertexExecution && mode != 1 && !(m_nativeVerifyEvery ? *m_nativeVerifyEvery != 0 : verifyEnvironmentSet);
+                collectBackend && nativeVertexExecution && mode != 1 && !verifyVertices;
         std::vector<RasterVertex> corners;
         std::vector<std::uint8_t> cornerState;
         std::uint32_t cornerBase = 0;
@@ -4962,7 +5368,10 @@ namespace Core::Gfx {
             mapVertex(x, y, corner.x, corner.y);
             return true;
         };
+        const auto finitePosition = [](const RasterVertex &v) { return std::isfinite(v.x) && std::isfinite(v.y); };
         const auto emit = [&](const RasterVertex(&triangle)[3]) {
+            if (!nativeVertexExecution && !std::ranges::all_of(triangle, finitePosition))
+                return;
             if (collectBackend) {
                 PreparedTriangle prepared;
                 for (unsigned k = 0; k < 3; ++k)
@@ -5024,6 +5433,8 @@ namespace Core::Gfx {
                     const bool clipped =
                             std::all_of(std::begin(slots), std::end(slots), [&](auto slot) { return corners[slot].clipPosition.has_value(); });
                     if (nativeVertexExecution || !clipped) {
+                        if (!nativeVertexExecution && !std::ranges::all_of(slots, [&](auto slot) { return finitePosition(corners[slot]); }))
+                            return;
                         preparedTriangles.push_back(prepared);
                         return;
                     }
@@ -5040,7 +5451,7 @@ namespace Core::Gfx {
                     if (!outside) {
                         for (unsigned k = 0; k < 3; ++k) {
                             prepared.corners[k] = projectedCorner(slots[k]);
-                            if (!prepared.corners[k])
+                            if (!prepared.corners[k] || !finitePosition(*prepared.corners[k]))
                                 return;
                         }
                         preparedTriangles.push_back(prepared);
@@ -5381,6 +5792,15 @@ namespace Core::Gfx {
         const std::span<const std::array<float, 4>> directAttributeView =
                 directArrays ? std::span(directArrays->attributes) : std::span(directAttributes);
         const std::span<const std::uint32_t> directIndexView = directArrays ? std::span(directArrays->indices) : std::span(directIndices);
+        // The reference and native rasterizers reject the same subpixel triangles.
+        // Do this before resolving texture arrays or waiting for the GPU. Native
+        // vertex programs still have to transform their inputs before culling.
+        if (!nativeVertexShader)
+            std::erase_if(preparedTriangles, [](const PreparedTriangle &triangle) {
+                const auto &a = triangle[0], &b = triangle[1], &c = triangle[2];
+                const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+                return std::fabs(area) < 0.5f;
+            });
         std::int64_t nativePrepareUs{}, nativeExecuteUs{}, nativeVerifyUs{}, fallbackUs{};
         bool nativeCommitted = false;
         if (collectBackend && (!preparedTriangles.empty() || !preparedPoints.empty() || !directIndexView.empty())) {
@@ -5398,6 +5818,13 @@ namespace Core::Gfx {
             const auto &shader = *translatedShader;
             bool supported = bool(shader);
             std::string unsupportedReason = supported ? std::string{} : "fragment shader not lowered: " + shader.error;
+            for (const auto &buffer: shader.uniformBuffers) {
+                if (buffer.bank >= m_psBlocks.size() || m_psBlocks[buffer.bank].size() > std::size_t(buffer.count) * 4) {
+                    supported = false;
+                    unsupportedReason = "pixel uniform block exceeds dynamic window";
+                    break;
+                }
+            }
             std::vector<RasterDraw::Texture> textures;
             std::vector<std::vector<std::uint8_t>> ownedTextures;
             std::vector<std::vector<float>> ownedFloatTextures;
@@ -5418,7 +5845,24 @@ namespace Core::Gfx {
                 const auto *value = std::getenv("WEMU_NATIVE_DEFER_READBACK");
                 return value && std::string_view(value) == "1";
             }();
+            // Reject derivative-dependent draws before resolving large texture
+            // arrays. The backend checks the same constraints at submission.
+            if (shader.requiresDerivativeFreeSampling && dynamic_cast<VulkanRasterBackend *>(m_rasterBackend.get()))
+                for (const auto &binding: shader.textures) {
+                    if (!binding.implicitLod || binding.explicitLod || binding.resource >= m_pixelTextures.size() ||
+                        binding.sampler >= m_pixelSamplers.size())
+                        continue;
+                    const auto &view = m_pixelTextures[binding.resource];
+                    const auto r = m_pixelSamplers[binding.sampler].regs[0];
+                    if (view.firstMip || (view.imagePtr && view.mipCount > 1) || ((r >> 9) & 7) != ((r >> 12) & 7) || ((r >> 19) & 7)) {
+                        supported = false;
+                        unsupportedReason = "whole-quad sampling requires derivatives";
+                        break;
+                    }
+                }
             for (const auto &binding: allBindings) {
+                if (!supported)
+                    break;
                 const bool vertexBinding = binding.binding > 17;
                 const auto &boundSurfaces = vertexBinding ? m_vertexTextures : m_pixelTextures;
                 const auto &boundSamplers = vertexBinding ? m_vertexSamplers : m_pixelSamplers;
@@ -5428,13 +5872,13 @@ namespace Core::Gfx {
                     break;
                 }
                 const auto surface = boundSurfaces[binding.resource];
-                if (!vertexBinding && surface.dimension == 5 && (!binding.explicitLod || surface.mipCount <= 1)) {
+                if (surface.dimension == 5 && (!binding.explicitLod || surface.mipCount <= 1)) {
                     // Arrays whose layers were rendered as separate surfaces (MK8's cascaded shadow
                     // maps, HDR and volume slices): pass each layer's current version, so resident
                     // layers are copied on the GPU instead of read back or sampled in software.
                     // Explicit LODs of a single-level view always select that level.
-                    if (auto layers = renderedArrayLayers(surface); !layers.empty()) {
-                        const bool depthLayers = surface.format == 0x80E || surface.format == 5 || surface.format == 0x11;
+                    bool depthLayers = false;
+                    if (auto layers = renderedArrayLayers(surface, depthLayers); !layers.empty()) {
                         textures.push_back(
                                 {binding, surface.width, surface.height, boundSamplers[binding.sampler], [&, surface](unsigned x, unsigned y) {
                                      return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
@@ -5529,10 +5973,12 @@ namespace Core::Gfx {
                         continue;
                     }
                 }
-                if (!vertexBinding && (surface.dimension == 3 || binding.explicitLod ||
+                if ((vertexBinding && binding.explicitLod && surface.mipCount > 1) ||
+                    (!vertexBinding && (surface.dimension == 3 || binding.explicitLod ||
                                        (surface.dimension == 5 &&
-                                        (surface.format == 0x234 || surface.format == 0x235 || colorFormat(surface.format) != ColorFormat::RGBA8)))) {
-                    auto snapshot = mipSnapshot(surface, binding.explicitLod);
+                                        (surface.format == 0x234 || surface.format == 0x235 || colorFormat(surface.format) != ColorFormat::RGBA8))))) {
+                    auto snapshot = vertexBinding && vertexMipChecked[binding.resource] ? vertexMips[binding.resource]
+                                                                                        : mipSnapshot(surface, binding.explicitLod);
                     if (!snapshot) {
                         supported = false;
                         unsupportedReason = std::format("unsupported cube/mip snapshot ptr={:08X} dim={} mip={}/{}", surface.imagePtr,
@@ -5542,7 +5988,11 @@ namespace Core::Gfx {
                     const auto &base = snapshot->levels.front();
                     textures.push_back({binding, base.width, base.height, boundSamplers[binding.sampler],
                                         [](unsigned, unsigned) { return std::array<float, 4>{}; }});
-                    textures.back().rgba32 = snapshot->texels.front();
+                    if (surface.format == 5) {
+                        textures.back().r32 = snapshot->texels.front();
+                        textures.back().r32Map = surface.compMap;
+                    } else
+                        textures.back().rgba32 = snapshot->texels.front();
                     textures.back().mips = snapshot->mips;
                     textures.back().layers = surface.sliceCount;
                     textures.back().sourceMipCount = snapshot->levelCount;
@@ -5631,7 +6081,7 @@ namespace Core::Gfx {
                     textures.back().r32Map = surface.compMap;
                     continue;
                 }
-                if (shader.usesGather && !supportsGather(surface, boundSamplers[binding.sampler])) {
+                if (binding.gather && !supportsGather(surface, boundSamplers[binding.sampler])) {
                     supported = false;
                     unsupportedReason = "replayer#3";
                     break;
@@ -5654,9 +6104,18 @@ namespace Core::Gfx {
                                             return sampleTexture(surface, TextureSampler{}, (float(x) + 0.5f) / float(surface.width),
                                                                  (float(y) + 0.5f) / float(surface.height), 0, nullptr);
                                         }});
-                    textures.back().unorm8 = snapshot->rgba;
-                    textures.back().unorm8Pitch = surface.width;
-                    textures.back().unorm8Map = surface.compMap;
+                    if (!snapshot->blocks.empty()) {
+                        textures.back().blocks = snapshot->blocks;
+                        textures.back().blockFormat = textureBlockFormat(surface.format);
+                        textures.back().unorm8Map = surface.compMap;
+                    } else if (!snapshot->r32.empty()) {
+                        textures.back().r32 = snapshot->r32;
+                        textures.back().r32Map = surface.compMap;
+                    } else {
+                        textures.back().unorm8 = snapshot->rgba;
+                        textures.back().unorm8Pitch = surface.width;
+                        textures.back().unorm8Map = surface.compMap;
+                    }
                     textures.back().layers = surface.sliceCount;
                     // Snapshots are immutable (changed sources get a new one), so backends may
                     // share one upload across draws instead of comparing the texels every draw.
@@ -5920,6 +6379,15 @@ namespace Core::Gfx {
                 if (!texture.binding.explicitLod && texture.mips.empty())
                     texture.sourceMipCount = surface.imagePtr ? surface.mipCount : 1;
                 texture.sourceFirstMip = surface.firstMip;
+                // The scalar path has no derivative footprint. Bind the same
+                // base filter as TextureSampler without altering guest state.
+                if (shader.scalarReference && texture.binding.binding <= 16 && !texture.binding.explicitLod &&
+                    (texture.binding.type == Latte::TextureType::TwoD || texture.binding.type == Latte::TextureType::TwoDArray) &&
+                    !texture.binding.comparison && !texture.binding.gather) {
+                    const auto filter = texture.sampler.baseFilter();
+                    auto &state = texture.sampler.regs[0];
+                    state = (state & ~((7u << 9) | (7u << 12) | (7u << 19))) | (filter << 9) | (filter << 12);
+                }
             }
             std::vector<RasterDraw::Vertex> vertices;
             vertices.reserve(preparedTriangles.size() * 3 + preparedPoints.size());
@@ -5938,10 +6406,6 @@ namespace Core::Gfx {
             if (directVertices && !directArrays)
                 indices = std::move(directIndices);
             for (const auto &triangle: preparedTriangles) {
-                const auto &a = triangle[0], &b = triangle[1], &c = triangle[2];
-                const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
-                if (!nativeVertexShader && std::fabs(area) < 0.5f)
-                    continue;
                 for (const auto *corner: triangle.corners) {
                     auto *slot = vertexSlot(corner);
                     if (slot && *slot != ~0u) {
@@ -6066,13 +6530,14 @@ namespace Core::Gfx {
                 draw.indexBound = directArrays ? directArrays->indexBound : 0;
                 draw.renderedTarget = renderedTarget;
                 // The result replaces m_pendingReadbacks for m_color; verification re-reads the old version.
-                draw.supersedesTarget = !m_nativeVerifyEvery;
+                draw.supersedesTarget = !m_nativeVerifyEvery && !preserveColor;
                 if (drawDepth)
                     draw.depth = {true,          m_depthWrite,   m_depthCompare, drawDepth->format,  drawDepth->pixels,
                                   m_depth.width, m_depth.height, m_depth.pitch,  drawDepth->pending, drawDepth->clear};
                 if (drawDepth && drawDepth->format == DepthFormat::UNorm24)
                     draw.depth.stencil = {nativeStencil,      m_stencilControl.value_or(0), m_stencilMasks.value_or(std::array<std::uint32_t, 2>{}),
                                           drawDepth->stencil, drawDepth->pendingStencil,    drawDepth->stencilClear};
+                draw.depth.preserveInput = preserveDepth;
                 draw.depth.clamp = !m_zClipEnabled;
                 static const bool deferReadback = [] {
                     const auto *value = std::getenv("WEMU_NATIVE_DEFER_READBACK");

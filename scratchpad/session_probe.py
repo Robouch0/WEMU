@@ -16,6 +16,38 @@ import struct
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
+
+
+def updated_title(rpx):
+    """Match extracted sibling titles using app.xml, as in the desktop library."""
+    def metadata(code):
+        try:
+            app = ET.parse(code / "app.xml")
+            title = app.findtext("title_id", "").strip()
+            version = int(app.findtext("title_version", "0"), 16)
+            if re.fullmatch(r"[0-9a-fA-F]{16}", title) and (code.parent / "content").is_dir():
+                return int(title[:8], 16), int(title[8:], 16), version
+        except (OSError, ValueError, ET.ParseError):
+            pass
+        return None
+
+    info = metadata(rpx.parent) if rpx.parent.name == "code" else None
+    if not info or info[0] not in (0x50000, 0x5000e):
+        return rpx, None
+    kind, title, version = info
+    base = rpx.parent.parent / "content" if kind == 0x50000 else None
+    for code in sorted(rpx.parent.parent.parent.glob("*/code")):
+        other = metadata(code)
+        if not other or other[1] != title:
+            continue
+        if kind == 0x5000e and other[0] == 0x50000:
+            return rpx, code.parent / "content"
+        if kind == 0x50000 and other[0] == 0x5000e and other[2] > version:
+            executables = [p for p in code.iterdir() if p.suffix.lower() == ".rpx" and p.is_file()]
+            if len(executables) == 1:
+                rpx, version = executables[0], other[2]
+    return rpx, (base if base and base.parent != rpx.parent.parent else None)
 
 
 def read_exact(connection, count):
@@ -71,7 +103,7 @@ def main():
     parser.add_argument("rpx", type=Path)
     parser.add_argument("--core", type=Path, default=root / "build/core/wemu")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--cpu", choices=("interpreter", "llvm", "x64"), default="interpreter")
+    parser.add_argument("--cpu", choices=("interpreter", "llvm", "x64", "arm64"), default="interpreter")
     parser.add_argument("--native-cache", type=Path)
     parser.add_argument("--frames", type=int, default=300)
     parser.add_argument("--seconds", type=float, default=120)
@@ -102,6 +134,7 @@ def main():
                         help="Local players: the GamePad plus this many minus one Pro Controllers, connected from the start")
     parser.add_argument("--drc", action="store_true", help="Ask for GamePad screen frames, as a paired phone does")
     parser.add_argument("--env", action="append", default=[], metavar="WEMU_NAME=VALUE")
+    parser.add_argument("--with-updates", action="store_true", help="pair extracted game and update folders by app.xml")
     args = parser.parse_args()
     if args.frames < 1 or args.seconds <= 0 or args.measure_from < 1 or args.capture_every < 0 or args.capture_from < 1:
         parser.error("frame/time limits and measurement start must be positive; capture interval must be nonnegative")
@@ -121,7 +154,13 @@ def main():
         "WEMU_NATIVE_RESIDENT_TEXTURES", "WEMU_NATIVE_RESIDENT_TARGETS", "WEMU_FRAME_CLOCK", "WEMU_NO_FRAMESKIP",
     )})
     environment.update(WEMU_SYSTEM_LANGUAGE=str(args.language), WEMU_SYSTEM_REGION="4", WEMU_TITLE_REGION="4")
-    if args.cpu == "llvm":
+    if args.with_updates:
+        rpx, base = updated_title(rpx)
+        if base:
+            environment["WEMU_CONTENT_LAYER"] = str(base)
+    if args.cpu == "arm64":
+        environment["WEMU_ARM64_JIT"] = "1"
+    elif args.cpu == "llvm":
         environment["WEMU_NATIVE_CPU"] = "1"
         if args.native_cache:
             environment["WEMU_NATIVE_CACHE_DIR"] = str(args.native_cache.resolve())

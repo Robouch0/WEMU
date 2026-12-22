@@ -20,6 +20,9 @@ namespace Core::Gfx::Latte {
             TextureType type{TextureType::TwoD};
             bool implicitLod{};
             bool explicitLod{};
+            bool gather{};
+            bool borderSample{}; // Ordinary 2D filtering with a programmable border.
+            bool comparison{};
             bool derivativeLod{}; // SAMPLE coordinates proven available across the whole quad.
     };
 
@@ -35,6 +38,9 @@ namespace Core::Gfx::Latte {
             // sampling cannot observe derivatives (one mip, equal filters).
             bool requiresDerivativeFreeSampling{};
             bool usesGather{};
+            bool readsVertexIndex{};
+            bool escapedQuadWrite{};
+            bool scalarReference{};
             bool exportsColor{true};
             bool writesDepth{};
             bool alwaysWritesColor{}; // Proven unconditional export, with no lane-mask changes, jumps or kills.
@@ -80,6 +86,10 @@ namespace Core::Gfx::Latte {
     // values retain fallback; implicit consumers require derivative-free textures.
     FragmentShader lowerFragmentShader(const Program &program, std::span<const TextureType> resourceTypes = {}, bool onlyColorZero = false,
                                        unsigned colorExport = 0, unsigned positionRegister = 32);
+    // Match the scalar interpreter for a single color export when whole-quad
+    // execution or implicit derivatives prevent native replay.
+    FragmentShader lowerReferenceColor(const Program &program, std::span<const TextureType> resourceTypes, unsigned colorExport,
+                                       unsigned positionRegister);
     struct VertexShader : FragmentShader {};
     using UniformBufferWindows = std::array<unsigned, 16>;
     // Compute form of an unmasked, uniform-buffer-only vertex stream-output pass.

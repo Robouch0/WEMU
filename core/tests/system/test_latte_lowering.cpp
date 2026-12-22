@@ -202,6 +202,7 @@ TEST(LatteReferenceTest, DirectExportMetadataIncludesBurstsAndBoundsRegisterInit
     for (const auto [base, burst, expected]: {std::array{0u, 0u, 1u}, std::array{0u, 7u, 255u}, std::array{5u, 7u, 224u}, std::array{61u, 0u, 0u}}) {
         const auto program = decodeProgram({base | (127u << 15), exportWord | (burst << 17)});
         EXPECT_EQ(program->colorExportMask, expected);
+        EXPECT_EQ(program->exportsDepth, base == 61);
         EXPECT_EQ(program->registerCount, 128u);
     }
     EXPECT_EQ(decodeProgram({1u << 22, exportWord})->colorExportMask, 0u);
@@ -223,8 +224,14 @@ TEST(VulkanRasterTest, InactiveBurstExportsRequireCurrentTargetProofAndSeparateC
     EXPECT_NE(shader, allTargets);
     EXPECT_EQ(cache.get(words), allTargets);
     const auto conditional = lowerFragmentShader(*decodeProgram({1, 0x0Au << 23, 0, exportWord}), {}, true);
-    EXPECT_FALSE(conditional);
-    EXPECT_NE(conditional.error.find("unconditional"), std::string::npos);
+    ASSERT_TRUE(conditional) << conditional.error;
+    EXPECT_TRUE(conditional.requiresOnlyColorZero);
+    EXPECT_FALSE(conditional.alwaysWritesColor);
+    // Separate exports need independent coverage proofs.
+    const auto separate = lowerFragmentShader(*decodeProgram({1, 0x0Au << 23, 0, (CF_EXP << 23) | 0x688u,
+                                                             1, exportWord & ~(1u << 17)}), {}, true);
+    EXPECT_FALSE(separate);
+    EXPECT_NE(separate.error.find("unconditional"), std::string::npos);
     if (!std::getenv("WEMU_TEST_VULKAN"))
         GTEST_SKIP();
     std::array<RasterDraw::Vertex, 1> points{{{.5f, .5f, {}}}};
@@ -306,6 +313,35 @@ TEST(LatteLoweringTest, ColorOnlyEffectAnalysisIgnoresUnusedReadsButRejectsObser
     EXPECT_EQ(result.color, inputs[0]); // The inactive unsupported read must remain bypassable.
     balanced[1] = balanced[5] = 8u << 26; // A root execute-mask update is not restored.
     EXPECT_FALSE(cache.hasUnconditionalColorOnlyEffects(balanced));
+}
+
+TEST(VulkanVertexTest, VertexIndexIsAvailableBeforeTheFirstRegisterWrite)
+{
+    using namespace Core::Gfx;
+    // Convert the vertex id to float and export it as the red component.
+    auto vs = lowerVertexShader(*decodeProgram({3, 8u << 26, 60u | (1u << 13) | (1u << 15), (CF_EXP << 23) | 0x688u,
+                                                (2u << 13) | (2u << 15), (CF_EXP_DONE << 23) | (1u << 21) | 0x688u,
+                                                1u << 31, 16u | (OP2_INT_TO_FLT << 7) | (2u << 21)}));
+    ASSERT_TRUE(vs) << vs.error;
+    ASSERT_TRUE(vs.readsVertexIndex);
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    const auto ps = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    std::array<RasterDraw::Vertex, 2> vertices{};
+    vertices[0].inputs[0] = {-.5f, 0, 0, 1};
+    vertices[1].inputs[0] = {.5f, 0, 0, 1};
+    std::vector<std::uint8_t> target(8, 42);
+    RasterDraw draw{ps, vertices, {}, {}, target, 2, 1, 2, {0, 0, 2, 1}, 15, {}};
+    draw.topology = RasterDraw::Topology::Points;
+    draw.vertexStage.shader = std::make_shared<VertexShader>(vs);
+    draw.vertexStage.viewport = {0, 0, 2, 1, 0, 1};
+    draw.vertexStage.inputParams[0] = 0;
+    draw.vertexStage.inputCount = 1;
+    VulkanRasterBackend backend(true, true);
+    const auto result = backend.render(draw);
+    ASSERT_TRUE(result) << backend.lastError();
+    EXPECT_EQ(result->rgba[0], 0);
+    EXPECT_EQ(result->rgba[4], 255);
 }
 
 TEST(VulkanVertexTest, SixteenAttributesAndPixelInputsMapHighParameterExports)
@@ -475,6 +511,22 @@ void main() {
     }
 } // namespace
 
+TEST(LatteLoweringTest, IndependentColorAttachmentsAfterReconvergence)
+{
+    std::vector<std::uint32_t> words{
+            4, 9u << 26, 5, 10u << 26, 1, (CF_EXP << 23) | 0x688u, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u,
+            0x80000000u | (1u << 13), (OP2_PRED_SETGT << 7) | 12u, 0x80000000u | SRC_1, (OP2_MOV << 7) | 16u};
+    for (unsigned slot : {0u, 1u}) {
+        const auto shader = lowerFragmentShader(*decodeProgram(words), {}, true, slot);
+        ASSERT_TRUE(shader) << shader.error;
+        validateSpirv(shader);
+    }
+    // Move the first export inside the mask. Only one of the outputs is unconditional.
+    std::swap(words[2], words[4]);
+    std::swap(words[3], words[5]);
+    EXPECT_FALSE(lowerFragmentShader(*decodeProgram(words), {}, true, 0));
+}
+
 TEST(LatteLoweringTest, IsolatedWholeQuadAluMatchesReferenceAndVulkan)
 {
     const auto program = decodeProgram(isolatedWholeQuadProgram());
@@ -489,6 +541,13 @@ TEST(LatteLoweringTest, IsolatedWholeQuadAluMatchesReferenceAndVulkan)
     }
     if (!std::getenv("WEMU_TEST_VULKAN"))
         return;
+    auto words = isolatedWholeQuadProgram();
+    words[9] |= 1u << 17; // Export R3 and the escaped R4 in a single burst.
+    const auto burst = decodeProgram(words);
+    EXPECT_TRUE(lowerFragmentShader(*burst, {}, true, 1).escapedQuadWrite);
+    const auto second = lowerReferenceColor(*burst, {}, 1, 32);
+    ASSERT_TRUE(second) << second.error;
+    ASSERT_TRUE(second.scalarReference);
     FragmentShader vertex;
     vertex.source = R"(#version 450
 layout(location=0) out vec4 inputs[16];
@@ -509,6 +568,11 @@ void main() {
     const auto pixels = probe.draw({});
     for (unsigned i = 0; i < pixels.size(); ++i)
         EXPECT_EQ(pixels[i], (std::array{i % 4 >= 2 ? 1.f : 0.f, 0.f, 0.f, 0.f}));
+
+    ASSERT_NO_FATAL_FAILURE(validateSpirv(second, &ps));
+    VulkanFragmentProbe scalar;
+    scalar.initialize(vs, ps, {});
+    EXPECT_EQ(scalar.draw({}), pixels);
 }
 
 TEST(LatteLoweringTest, WholeQuadValuesCannotEscapeThroughExportsOrRestoredAlu)
@@ -615,6 +679,18 @@ TEST(LatteLoweringTest, WholeQuadImplicitSamplingRequiresRuntimeResourceProof)
     EXPECT_TRUE(shader.textures[0].implicitLod);
     EXPECT_FALSE(shader.textures[0].derivativeLod);
     validateSpirv(shader);
+    auto biased = program->words;
+    biased[18] = (biased[18] & ~31u) | 0x12u;
+    const auto zeroBias = decodeProgram(biased);
+    EXPECT_EQ(lowerFragmentShader(*zeroBias).source, shader.source);
+    const auto scalar = lowerReferenceColor(*zeroBias, {}, 0, 32);
+    ASSERT_TRUE(scalar) << scalar.error;
+    EXPECT_TRUE(scalar.scalarReference);
+    EXPECT_FALSE(scalar.requiresDerivativeFreeSampling);
+    EXPECT_FALSE(scalar.textures.at(0).derivativeLod);
+    validateSpirv(scalar);
+    biased[19] |= 1u << 21;
+    EXPECT_FALSE(lowerFragmentShader(*decodeProgram(biased)));
     auto explicitWords = program->words;
     explicitWords[18] = (explicitWords[18] & ~31u) | 0x13u;
     const auto explicitShader = lowerFragmentShader(*decodeProgram(explicitWords));
@@ -744,6 +820,40 @@ TEST(SpirvCompilerTest, CachesValidatedModulesBySourceAndStageAndRecoversAfterFa
     EXPECT_EQ(compiler.cachedModules(), 3u);
 }
 
+TEST(VulkanRasterBackendTest, ProgrammableBorderFiltersEachTapOnSingleLevelTextures)
+{
+    using namespace Core::Gfx;
+    const auto ps = lowerFragmentShader(*decodeProgram(
+            {2, 1u << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x13u, 0x30000000u | (0x688u << 9), 1u << 23, 0}));
+    ASSERT_TRUE(ps) << ps.error;
+    ASSERT_TRUE(ps.textures.front().borderSample);
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {4, 0, {}}, {0, 4, {}}}};
+    std::vector<std::uint8_t> target(4);
+    std::array<std::uint8_t, 4> red{255, 0, 0, 255};
+    const auto fetch = [](unsigned, unsigned) { return std::array{1.f, 0.f, 0.f, 1.f}; };
+    RasterDraw::Texture texture{ps.textures[0], 1, 1, {}, fetch};
+    texture.unorm8 = red;
+    texture.unorm8Pitch = 1;
+    texture.sourceMipCount = 1;
+    texture.sampler.customBorder = {.2f, .4f, .6f, .8f};
+    RasterDraw draw{ps, vertices, {}, {&texture, 1}, target, 1, 1, 1, {0, 0, 1, 1}, 15, {}};
+    VulkanRasterBackend backend;
+    for (unsigned filter: {0u, 1u}) {
+        texture.sampler.regs[0] = (3u << 22) | 6u | (6u << 3) | (filter << 9) | (filter << 12);
+        for (float coord: {-2.f, -.25f, 0.f, .25f, .5f, 1.f, 1.25f}) {
+            for (auto &vertex: vertices)
+                vertex.inputs[0] = {coord, coord, 0, 0};
+            const auto result = backend.render(draw);
+            ASSERT_TRUE(result) << backend.lastError();
+            const auto expected = texture.sampler.sample(1, 1, coord, coord, fetch);
+            for (unsigned c = 0; c < 4; ++c)
+                EXPECT_NEAR(result->rgba[c], expected[c] * 255.f, 1.f) << filter << " " << coord;
+        }
+    }
+}
+
 TEST(VulkanRasterBackendTest, ArrayTexturesSelectLayersAndRefreshPaddedSnapshots)
 {
     using namespace Core::Gfx;
@@ -830,16 +940,34 @@ TEST(VulkanRasterBackendTest, ArrayTexturesSelectLayersAndRefreshPaddedSnapshots
                     EXPECT_NEAR(sampled->rgba[c], std::round(expected[c] * 255.f), 1) << u << "," << v;
             }
         }
+    texture.sampler.regs[0] = (3u << 22) | 6u | (6u << 3);
+    for (auto &vertex: vertices)
+        vertex.inputs[0] = {-2, -2, 1, 0};
+    for (auto border: {std::array<float, 4>{}, std::array<float, 4>{0, 0, 0, 1}, std::array<float, 4>{1, 1, 1, 1}}) {
+        texture.sampler.customBorder = border;
+        const auto sampled = backend.render(draw);
+        ASSERT_TRUE(sampled) << backend.lastError();
+        for (unsigned c = 0; c < 4; ++c)
+            EXPECT_EQ(sampled->rgba[c], border[c] * 255);
+    }
+    // Move c0 into r0 inside the pixel shader. NaN and infinity are not
+    // guaranteed to survive interpolation of vertex attributes.
+    std::vector<std::uint32_t> words{3, (8u << 26) | (3u << 18), 7, 1u << 23, 0, (0x28u << 23) | (1u << 21) | 0x688u};
+    for (unsigned c = 0; c < 4; ++c)
+        words.insert(words.end(), {256u | (c << 10) | (c == 3 ? 1u << 31 : 0u), 16u | (0x19u << 7) | (c << 29)});
+    words.insert(words.end(), program->words.begin() + 4, program->words.end());
+    const auto uniformShader = lowerFragmentShader(*decodeProgram(words), types);
+    ASSERT_TRUE(uniformShader) << uniformShader.error;
+    std::array<float, 4> coords{};
+    RasterDraw uniformDraw{uniformShader, vertices, coords, {&texture, 1}, target, 4, 4, 4, {0, 0, 4, 4}, 15, {}};
     texture.sampler.regs[0] = 3u << 22;
     texture.sampler.customBorder = {0.2f, 0.4f, 0.6f, 0.8f};
     for (unsigned coordinate = 0; coordinate < 3; ++coordinate)
         for (float invalid:
              {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
-            for (auto &vertex: vertices) {
-                vertex.inputs[0] = {0.5f, 0.5f, 1, 0};
-                vertex.inputs[0][coordinate] = invalid;
-            }
-            const auto sampled = backend.render(draw);
+            coords = {0.5f, 0.5f, 1, 0};
+            coords[coordinate] = invalid;
+            const auto sampled = backend.render(uniformDraw);
             ASSERT_TRUE(sampled) << backend.lastError();
             for (unsigned c = 0; c < 4; ++c)
                 EXPECT_EQ(sampled->rgba[c], (c + 1) * 51);
@@ -2625,6 +2753,40 @@ TEST(LatteLoweringTest, TextureSlotPaddingDoesNotChangeSemantics)
     EXPECT_FALSE(lowerFragmentShader(*decodeProgram(words))); // slot must still exist
 }
 
+TEST(LatteLoweringTest, PixelBufferFetchIndexesUniformBlock)
+{
+    // Fetch block 11 at the integer index in R0.z plus one vector, export R1.
+    const std::vector<std::uint32_t> words{2, 1u << 23, 1u << 15, (0x28u << 23) | (1u << 21) | 0x688u,
+                                           0x3E008B40u, 0x002D1001u, 0x00080010u, 0};
+    const auto program = decodeProgram(words);
+    const auto shader = lowerFragmentShader(*program);
+    ASSERT_TRUE(shader) << shader.error;
+    ASSERT_EQ(shader.uniformBuffers.size(), 1u);
+    EXPECT_EQ(shader.uniformBuffers.front().bank, 11u);
+    const std::array<std::array<float, 4>, 1> inputs{{{0.f, 0.f, std::bit_cast<float>(2u), 0.f}}};
+    const auto output = Core::Gfx::LatteVsInterp::runPixel(*program, inputs, nullptr, 0, {}, [](unsigned bank, unsigned index, unsigned c) {
+        return bank == 11 && index == 3 ? float(c + 1) : 0.f;
+    });
+    ASSERT_TRUE(output.colorValid);
+    EXPECT_EQ(output.color, (std::array<float, 4>{1, 2, 3, 4}));
+    validateSpirv(shader);
+}
+
+TEST(LatteLoweringTest, ArrayGatherUsesLayerCoordinate)
+{
+    const std::vector<std::uint32_t> words{2, 1u << 23, 0, (0x28u << 23) | (1u << 21) | 0x688u, 0x0Fu,
+                                           0xF0000000u | (0x688u << 9), (1u << 23) | (2u << 26), 0};
+    const std::array types{TextureType::TwoDArray};
+    const auto shader = lowerFragmentShader(*decodeProgram(words), types);
+    ASSERT_TRUE(shader) << shader.error;
+    ASSERT_TRUE(shader.usesGather);
+    ASSERT_TRUE(shader.textures.at(0).gather);
+    EXPECT_NE(shader.source.find("vec3 coord=vec3("), std::string::npos);
+    EXPECT_NE(shader.source.find("textureGather("), std::string::npos);
+    std::vector<std::uint32_t> ps;
+    validateSpirv(shader, &ps);
+}
+
 TEST(LatteLoweringTest, GatherFootprintMatchesVulkan)
 {
     if (!std::getenv("WEMU_TEST_VULKAN"))
@@ -2633,7 +2795,11 @@ TEST(LatteLoweringTest, GatherFootprintMatchesVulkan)
     vertex.source = probeVertexSource;
     const std::vector<std::uint32_t> words{2, 1u << 23, 0, (0x28u << 23) | (1u << 21) | 0x688u, 0x0Fu, 0xF0000000u | (0x688u << 9), (1u << 23), 0};
     const auto program = decodeProgram(words);
-    const auto fragment = lowerFragmentShader(*program);
+    auto fragment = lowerFragmentShader(*program);
+    // Send identical sample coordinates without raster interpolation. Some
+    // hardware replaces NaN/Inf varyings before they reach the fragment stage.
+    vertex.source.insert(vertex.source.find("out vec4 inputs"), "flat ");
+    fragment.source.insert(fragment.source.find("in vec4 inputs"), "flat ");
     ASSERT_TRUE(fragment) << fragment.error;
     ASSERT_TRUE(fragment.usesGather);
     ASSERT_TRUE(fragment.requiresBaseLevelOnly);
@@ -3206,7 +3372,7 @@ TEST(VulkanDepthTest, CompareFunctionsWriteMaskQuantizationAndReadOnlyPreserveDe
                     draw.depth = {true, write, function, format, initial, 4, 5, 6, {}};
                     const auto result = backend.render(draw);
                     ASSERT_TRUE(result) << backend.lastError();
-                    const bool passed = depthCompare(clampDepth(incoming), stored, function);
+                    const bool passed = depthCompare(quantizeDepth(incoming, format), stored, function);
                     EXPECT_EQ(result->rgba[0], passed ? 255 : 17);
                     if (write) {
                         ASSERT_EQ(result->depth.size(), initial.size());
@@ -3746,6 +3912,64 @@ TEST(LatteVertexTest, UniformWindowsAndExplicitTextureSamplingCompileWithSharedA
     EXPECT_FALSE(lowerVertexShader(*decodeProgram(invalid)));
     VertexShaderCache cache;
     EXPECT_EQ(cache.get(words), cache.get(words));
+}
+
+TEST(VulkanPointsTest, VertexTextureArrayUsesExplicitMipAndLayer)
+{
+    using namespace Core::Gfx;
+    const auto fragment = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    const auto program = decodeProgram({3, CF_TEX << 23, 60u | (1u << 13) | (1u << 15), (CF_EXP << 23) | 0x688u,
+                                        (2u << 13) | (3u << 15), (CF_EXP_DONE << 23) | (1u << 21) | 0x688u,
+                                        0x11u | (2u << 16), 0x30000000u | 3u | (0x688u << 9), 0x688u << 20, 0});
+    auto vertex = std::make_shared<const VertexShader>(lowerVertexShader(*program, std::array{TextureType::TwoDArray}));
+    ASSERT_TRUE(*vertex) << vertex->error;
+    ASSERT_NO_FATAL_FAILURE(validateSpirv(*vertex, nullptr, "vert"));
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        return;
+    auto binding = vertex->textures.at(0);
+    binding.binding += 17;
+    for (bool direct : {false, true}) {
+        RasterDraw::Texture texture{binding, 2, 2, {}, [](unsigned, unsigned) { return std::array<float, 4>{}; }};
+        std::array<float, 32> base{};
+        std::array<float, 8> level{.25f, 0, 0, 1, .75f, 0, 0, 1};
+        std::array<RasterDraw::Texture::MipLevel, 1> mips{{{1, 1, level}}};
+        texture.rgba32 = base;
+        texture.mips = mips;
+        texture.layers = 2;
+        texture.sourceMipCount = 2;
+        texture.sampler.regs[0] = 1u << 17;
+        texture.sampler.regs[1] = 64u << 10;
+        std::array<RasterDraw::Vertex, 2> points{};
+        for (unsigned i = 0; i < 2; ++i) {
+            points[i].inputs[0] = {i ? .5f : -.5f, 0, 0, 1};
+            points[i].inputs[1] = {.5f, .5f, float(i), 1};
+        }
+        std::vector<std::uint8_t> bytes(32);
+        RasterDraw draw{fragment, points, {}, std::span{&texture, 1}, bytes, 2, 1, 2, {0, 0, 2, 1}, 15, {}};
+        draw.topology = RasterDraw::Topology::Points;
+        draw.colorFormat = ColorFormat::RGBA32Float;
+        draw.vertexStage = {vertex, {}, {}, {0, -1, -1, -1}, {0, 0, 2, 1, 0, 1}};
+        VulkanRasterBackend backend(true, true, direct);
+        auto result = backend.renderDeferred(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        result->resolve();
+        EXPECT_EQ(readFloatColor(result->rgba.data())[0], .25f);
+        EXPECT_EQ(readFloatColor(result->rgba.data() + 16)[0], .75f);
+        std::array<float, 8> baseRed{};
+        std::array<float, 2> levelRed{.125f, .875f};
+        texture.rgba32 = {};
+        texture.r32 = baseRed;
+        texture.r32Map = 0x00000505;
+        mips[0].rgba32 = {};
+        mips[0].r32 = levelRed;
+        auto red = backend.renderDeferred(draw);
+        ASSERT_TRUE(red) << backend.lastError();
+        red->resolve();
+        EXPECT_EQ(readFloatColor(red->rgba.data()), (std::array{.125f, .125f, 1.f, 1.f}));
+        EXPECT_EQ(readFloatColor(red->rgba.data() + 16), (std::array{.875f, .875f, 1.f, 1.f}));
+        mips[0].r32 = std::span{levelRed}.first(1);
+        EXPECT_FALSE(backend.renderDeferred(draw));
+    }
 }
 
 TEST(VulkanPointsTest, VertexTexturesConsumeResidentDepthWithoutHostReadback)

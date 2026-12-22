@@ -224,6 +224,8 @@ TEST(LatteProgramTest, SampledTextureResourcesComeFromTexClausesWithoutLowering)
     words[12] = 0x00u | (130u << 8); // uniform block 2 fetch: not a texture
     words[16] = 0x10u | (4u << 8); // resource 4 again
     EXPECT_EQ(sampledTextureResources(words), (std::vector<unsigned>{4}));
+    words[16] = 4u | (1u << 8); // dimensions only
+    EXPECT_EQ(sampledTextureResources(words), (std::vector<unsigned>{4}));
     words[16] = 0x10u | (1u << 8);
     EXPECT_EQ(sampledTextureResources(words), (std::vector<unsigned>{4, 1}));
     // A subroutine may hold clauses past the end marker, and a missing end marker is malformed.
@@ -728,8 +730,29 @@ TEST(LatteVsTest, VertexTextureSampleUsesSelectorsAndPreservesMaskedChannels)
     EXPECT_EQ(calls, 1u);
     EXPECT_EQ(out.pos, (std::array<float, 4>{0.3f, 0.2f, 0.1f, 7}));
     EXPECT_FALSE(LatteVsInterp::run(program, attributes, nullptr, 0).valid);
-    program[4] = (program[4] & ~31u) | 0x10u; // implicit-LOD SAMPLE is not implemented
+    program[4] = (program[4] & ~31u) | 0x10u; // No derivatives in the vertex stage.
+    EXPECT_EQ(LatteVsInterp::run(program, attributes, nullptr, 0, {}, sampler).pos, out.pos);
+    program[4] = (program[4] & ~31u) | 0x11u;
     EXPECT_FALSE(LatteVsInterp::run(program, attributes, nullptr, 0, {}, sampler).valid);
+    const auto fetch = [&](const LatteVsInterp::TextureRequest &request, std::array<float, 4> &rgba) {
+        EXPECT_TRUE(request.explicitLod);
+        return sampler(request.resource, request.sampler, request.coords, rgba);
+    };
+    EXPECT_EQ(LatteVsInterp::runVertex(*LatteVsInterp::compile(program), attributes, nullptr, 0, {}, sampler, 0, fetch).pos, out.pos);
+    program[4] = (program[4] & ~31u) | 4u;
+    attributes[1][1] = std::bit_cast<float>(2u);
+    const auto info = [&](const LatteVsInterp::TextureRequest &request, std::array<float, 4> &rgba) {
+        EXPECT_TRUE(request.resourceInfo);
+        EXPECT_EQ(request.resource, 3u);
+        EXPECT_EQ(std::bit_cast<unsigned>(request.coords[0]), 2u);
+        rgba = {std::bit_cast<float>(320u), std::bit_cast<float>(180u), std::bit_cast<float>(1u), std::bit_cast<float>(5u)};
+        return true;
+    };
+    const auto query = LatteVsInterp::runVertex(*LatteVsInterp::compile(program), attributes, nullptr, 0, {}, {}, 0, info);
+    ASSERT_TRUE(query.valid);
+    EXPECT_EQ(std::bit_cast<unsigned>(query.pos[2]), 320u);
+    EXPECT_EQ(std::bit_cast<unsigned>(query.pos[1]), 180u);
+    EXPECT_EQ(query.pos[3], 7.f);
 }
 
 TEST(TextureFormatTest, Rg4UnormExpandsIndependentNibblesAndSuppliesMissingChannels)

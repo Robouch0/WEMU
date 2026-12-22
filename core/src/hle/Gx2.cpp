@@ -1143,7 +1143,9 @@ namespace {
         const auto read = [&](std::uint32_t offset) { return cpu.m_memory.read<std::uint32_t>(surface + offset); };
         const std::uint32_t dim = read(0), width = read(SURF_WIDTH), height = read(SURF_HEIGHT), format = read(SURF_FORMAT);
         const std::uint32_t depth = std::max(1u, read(SURF_DEPTH));
-        if (read(0x18) || (dim != 1 && dim != 3 && dim != 5) || level >= std::max(1u, read(0x10)) || level > 13 || !width || !height ||
+        // Only the base level of thin 3D images has a constant slice stride here.
+        const bool volume = dim == 2 && !level && (read(0x30) <= 2 || read(0x30) == 16);
+        if (read(0x18) || (!volume && dim != 1 && dim != 3 && dim != 5) || level >= std::max(1u, read(0x10)) || level > 13 || !width || !height ||
             width > 8192 || height > 8192)
             return {};
         SurfaceLevel result{0, read(SURF_IMAGE_SIZE), dim == 1 ? 1 : depth, 0, 0, read(SURF_PITCH), read(0x30)};

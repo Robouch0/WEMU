@@ -25,6 +25,14 @@ namespace Core::Gfx {
                 }
             }
 
+            // At base LOD with no footprint, ANISO_POINT and ANISO_BILINEAR
+            // reduce to their corresponding single-sample spatial filters.
+            [[nodiscard]] unsigned baseFilter() const
+            {
+                const auto filter = (regs[0] >> 9) & 7;
+                return filter == 4 || filter == 5 ? filter - 4 : filter;
+            }
+
             // Base-level 2D sampling. The caller supplies already format-decoded texels.
             // Implicit derivatives, mip selection, anisotropy and comparison are not modeled.
             // Uses the magnification filter; unsupported bicubic modes currently fall back to point.
@@ -101,7 +109,7 @@ namespace Core::Gfx {
                     return tx < 0 || ty < 0 ? border() : fetch(static_cast<unsigned>(tx), static_cast<unsigned>(ty));
                 };
                 if constexpr (!Gather) {
-                    if (((regs[0] >> 9) & 7) != 1)
+                    if (baseFilter() != 1)
                         return texel(static_cast<std::int64_t>(std::floor(x)), static_cast<std::int64_t>(std::floor(y)));
                 }
                 const auto ix = static_cast<std::int64_t>(std::floor(x - 0.5));

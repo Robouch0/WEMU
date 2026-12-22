@@ -38,6 +38,8 @@ namespace Core::Gfx::Latte {
                     result->registerCount = std::max(result->registerCount, std::min(128u, ((cf0 >> 15) & 127) + burst));
                     constexpr unsigned directMask = 0x1FFFu | (3u << 13) | (127u << 15);
                     const auto base = cf0 & 0x1FFF;
+                    if ((op == CF_EXP || op == CF_EXP_DONE) && base == 61 && ((cf0 >> 13) & 3) == 0)
+                        result->exportsDepth = true;
                     if ((op == CF_EXP || op == CF_EXP_DONE) && !(cf0 & ~directMask) && ((cf0 >> 13) & 3) == 0 && base < 8 && (cf1 & 0xFFF) != 0xFFF)
                         for (unsigned target = base; target < std::min(8u, base + burst); ++target)
                             result->colorExportMask |= 1u << target;
@@ -155,6 +157,9 @@ namespace Core::Gfx::Latte {
                     if (offset >= words.size())
                         return std::nullopt;
                     const auto t0 = words[offset], resource = (t0 >> 8) & 255;
+                    // GET_TEXTURE_RESINFO reads only dimensions. It cannot cause feedback.
+                    if ((t0 & 31) == 4)
+                        continue;
                     // Op 0 is a vertex fetch; buffer ids from 128 are uniform blocks.
                     if ((t0 & 31) == 0 && resource >= 128)
                         continue;

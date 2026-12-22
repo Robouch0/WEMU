@@ -100,9 +100,10 @@ namespace Core::Gfx {
                             unsigned width{}, height{};
                             std::span<const float> rgba32; // tightly packed, layer-major, component-mapped
                             std::span<const std::uint8_t> blocks; // same compressed format as the base level
+                            std::span<const float> r32{}; // single-channel, using the base component map
                     };
                     // Additional levels after the base snapshot. Multilevel uploads
-                    // use either component-mapped RGBA32F or compressed blocks for every level.
+                    // use RGBA32F, R32F or compressed blocks for every level.
                     std::span<const MipLevel> mips;
                     // Identity/lifetime of immutable snapshot bytes. A changed image
                     // must supply a new owner; permits sharing uploads across draws.
@@ -156,6 +157,9 @@ namespace Core::Gfx {
                             std::shared_ptr<RasterReadback> rendered;
                             std::optional<std::uint8_t> clear;
                     } stencil;
+                    // Earlier passes of a split draw may replace their color in
+                    // place while later passes still need the original depth.
+                    bool preserveInput{};
             } depth;
             enum class Topology { Triangles, Points };
             Topology topology{Topology::Triangles};

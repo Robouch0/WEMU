@@ -26,6 +26,9 @@
 #include "binary/Loader.hpp"
 #include "cpu/interpreter/Interpreter.hpp"
 #include "cpu/memory/Memory.hpp"
+#ifdef __APPLE__
+    #include "gfx/PipelineCacheStore.hpp"
+#endif
 #include "hle/Coreinit.hpp"
 #include "hle/CoreinitExtra.hpp"
 #include "hle/Fs.hpp"
@@ -118,6 +121,9 @@ int main(const int ac, char const *const *av)
             throw std::runtime_error("This core was built without the Qt desktop transport");
 #endif
         const char *executable = av[guiSession ? 2 : 1];
+#ifdef __APPLE__
+        Core::Gfx::PipelineCacheStore::selectExecutable(std::filesystem::weakly_canonical(executable).string());
+#endif
         Core::Loader loader(executable);
         const auto codeAddressRange = loader.codeAddressRange;
         const auto dataAddressRange = loader.dataAddressRange;

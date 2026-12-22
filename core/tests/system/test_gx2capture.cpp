@@ -3856,11 +3856,15 @@ TEST_F(Gx2CaptureTest, IndependentColorAttachmentsReceiveDistinctBurstOutputs)
         for (unsigned i = 0; i < words.size(); ++i)
             cpu->m_memory.write<unsigned>(ptr + i * 4, std::byteswap(words[i]));
     };
-    // The same outputs after an unused sample of unit 0 (TEX at word 24, ALU at word 6).
-    std::vector<unsigned> sampling{12, 1u << 23, 3, (8u << 26) | (7u << 18), 0, (0x28u << 23) | (1u << 21) | (1u << 17) | 0x688u};
+    // Export 1 reads red from the original black attachment. Drawing export 0
+    // first would replace that red component with one and turn green into yellow.
+    std::vector<unsigned> sampling{12, (1u << 23) | (1u << 10), 3, (8u << 26) | (7u << 18), 0, (0x28u << 23) | (1u << 21) | (1u << 17) | 0x688u};
     sampling.insert(sampling.end(), pixel.begin() + 4, pixel.end());
+    sampling[6 + 1 * 2] = 6u | (1u << 10); // MOV r0.y, r6.y from the second attachment
+    sampling[6 + 8] = 5u; // MOV r1.x, r5.x
     sampling.resize(24);
     sampling.insert(sampling.end(), {0x10u, 5u | (0x688u << 9) | 0xF0000000u, 1u << 23, 0u});
+    sampling.insert(sampling.end(), {0x110u, 6u | (0x688u << 9) | 0xF0000000u, (1u << 23) | (1u << 15), 0u});
     for (unsigned i = 0; i < 0x200; i += 4)
         cpu->m_memory.write<unsigned>(SAMPLING_PS + i, 0);
     shader(VS, 0xD0, VSP, vertex);
@@ -3875,13 +3879,16 @@ TEST_F(Gx2CaptureTest, IndependentColorAttachmentsReceiveDistinctBurstOutputs)
     }
     surface(DEPTH, 0x28060000, 256, 8, 8, 8, 0);
     cpu->m_memory.write<unsigned>(DEPTH + 0x14, 0x80E);
-    // A read-only depth test gives both separate passes the same coverage: no test, passing, failing.
-    // A bound texture overlapping an attachment only blocks the split when the shader samples it.
+    // With LESS and writes enabled (mode 3), passing the first attachment's
+    // updated depth to the second pass would incorrectly reject every pixel.
+    // Both passes must sample the initial colors, including with depth writes.
     for (const auto [depthMode, overlap, sampled]: {std::tuple{0u, 0u, false},
                                                     {1u, 0u, false},
                                                     {2u, 0u, false},
+                                                    {3u, 0u, false},
                                                     {0u, COLOR_IMAGE, false},
                                                     {0u, SECOND_IMAGE, false},
+                                                    {3u, COLOR_IMAGE, true},
                                                     {0u, COLOR_IMAGE, true}}) {
         SCOPED_TRACE(depthMode);
         SCOPED_TRACE(overlap);
@@ -3897,10 +3904,10 @@ TEST_F(Gx2CaptureTest, IndependentColorAttachmentsReceiveDistinctBurstOutputs)
         record("GX2SetColorControl", {0xCC, 0, 0, 1});
         record("GX2SetTargetChannelMasks", {15, 15, 0, 0, 0, 0, 0, 0});
         if (depthMode) {
-            cpu->m_fpr[1] = depthMode == 1 ? 1. : .25; // geometry lies at window depth 0.5
+            cpu->m_fpr[1] = depthMode == 2 ? .25 : 1.; // geometry lies at window depth 0.5
             record("GX2ClearDepthStencilEx", {DEPTH, 0, 1});
             record("GX2SetDepthBuffer", {DEPTH});
-            record("GX2SetDepthOnlyControl", {1, 0, depthMode == 1 ? 3u : 1u}); // LEQUAL passes, LESS fails
+            record("GX2SetDepthOnlyControl", {1, depthMode == 3, depthMode == 1 ? 3u : 1u});
         } else
             record("GX2SetDepthOnlyControl", {0, 0, 1});
         cpu->m_fpr[1] = cpu->m_fpr[2] = 0;
@@ -3916,6 +3923,13 @@ TEST_F(Gx2CaptureTest, IndependentColorAttachmentsReceiveDistinctBurstOutputs)
             cpu->m_memory.write<unsigned>(TEXTURE + 0x78, 1);
             cpu->m_memory.write<unsigned>(TEXTURE + 0x80, 1);
             record("GX2SetPixelTexture", {TEXTURE, 0});
+            if (sampled) {
+                constexpr unsigned secondTexture = 0x2800F000;
+                surface(secondTexture, SECOND_IMAGE, 256, 8, 8, 8, 1);
+                cpu->m_memory.write<unsigned>(secondTexture + 0x78, 1);
+                cpu->m_memory.write<unsigned>(secondTexture + 0x80, 1);
+                record("GX2SetPixelTexture", {secondTexture, 1});
+            }
         }
         record("GX2SetAttribBuffer", {0, 48, 16, VERTS});
         record("GX2DrawEx", {4, 3, 0, 1});
@@ -3930,12 +3944,6 @@ TEST_F(Gx2CaptureTest, IndependentColorAttachmentsReceiveDistinctBurstOutputs)
                 replay.setRasterBackend(backend);
             replay.setNativeVerificationInterval(1);
             replay.replay(captured, &cpu->m_memory);
-            if (sampled) {
-                // The split is refused: the draw keeps the simultaneous (software) path.
-                if (native)
-                    EXPECT_EQ(backend->completedDraws(), 0u);
-                continue;
-            }
             const bool drawn = depthMode != 2;
             EXPECT_EQ((std::array{replay.framebuffer()[0], replay.framebuffer()[1], replay.framebuffer()[2], replay.framebuffer()[3]}),
                       (drawn ? std::array<std::uint8_t, 4>{255, 0, 0, 255} : std::array<std::uint8_t, 4>{}));
@@ -4899,4 +4907,26 @@ TEST_F(Gx2CaptureTest, LinearVolumeAttachmentsKeepDistinctRenderedSlices)
         EXPECT_EQ((std::array{replay.framebuffer()[0], replay.framebuffer()[1], replay.framebuffer()[2], replay.framebuffer()[3]}),
                   (std::array<std::uint8_t, 4>{0, 255, 0, 255}));
     }
+}
+
+TEST_F(Gx2CaptureTest, CopyLinearVolumeSliceRespectsPitchAndDepth)
+{
+    constexpr unsigned src = 0x28001000, dst = 0x28002000, in = 0x28010000, out = 0x28020000;
+    surface(src, in, 8, 2, 2, 2, 16);
+    surface(dst, out, 16, 2, 2, 4, 0);
+    for (auto header : {src, dst}) {
+        cpu->m_memory.write<unsigned>(header, 2);
+        cpu->m_memory.write<unsigned>(header + 12, 2);
+        cpu->m_memory.write<unsigned>(header + 20, 1);
+    }
+    cpu->m_memory.write<unsigned>(in + 4, 0x11223344);
+    std::memset(cpu->m_memory.hostPtr(out), 0x55, 16);
+    cpu->m_gpr[3] = src;
+    cpu->m_gpr[6] = dst;
+    cpu->m_gpr[4] = cpu->m_gpr[7] = 0;
+    cpu->m_gpr[5] = cpu->m_gpr[8] = 1;
+    call("GX2CopySurface");
+    EXPECT_EQ(cpu->m_memory.read<unsigned>(out + 4), 0x55555555u);
+    EXPECT_EQ(cpu->m_memory.read<unsigned>(out + 8), 0x11225555u);
+    EXPECT_EQ(cpu->m_memory.read<unsigned>(out + 12), 0x33445555u);
 }

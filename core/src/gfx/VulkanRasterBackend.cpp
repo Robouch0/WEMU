@@ -2556,7 +2556,7 @@ void main() {
                             // Block-compressed tails still occupy a complete 4x4 block.
                             const auto blockBytes = blockElementBytes(format);
                             offset += blockBytes ? VkDeviceSize((copy.imageExtent.width + 3) / 4) * ((copy.imageExtent.height + 3) / 4) * blockBytes
-                                                 : VkDeviceSize(copy.imageExtent.width) * copy.imageExtent.height * depth * layers * 16;
+                                                 : VkDeviceSize(copy.imageExtent.width) * copy.imageExtent.height * depth * layers * imageElementBytes(format);
                         }
                         vkCmdCopyBufferToImage(command, staging, textureImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, unsigned(copies.size()),
                                                copies.data());
@@ -3063,7 +3063,7 @@ void main() {
                     const bool hasColor = !depthOnly(draw);
                     const bool colorInPlace = hasColor && queued.targetSource && queued.targetSource->direct && queued.supersedes;
                     const bool depthInPlace = draw.depth.test && queued.depthSource && queued.depthSource->direct &&
-                                              (queued.supersedes || (!draw.depth.write && !draw.depth.stencil.test));
+                                              ((queued.supersedes && !draw.depth.preserveInput) || (!draw.depth.write && !draw.depth.stencil.test));
                     queued.colorInPlace = colorInPlace;
                     queued.depthInPlace = depthInPlace;
                     if (hasColor) {
@@ -4039,7 +4039,7 @@ void main() {
                         // Block-compressed tails still occupy a complete 4x4 block.
                         const auto blockBytes = blockElementBytes(texture.format);
                         offset += blockBytes ? VkDeviceSize((copy.imageExtent.width + 3) / 4) * ((copy.imageExtent.height + 3) / 4) * blockBytes
-                                             : VkDeviceSize(copy.imageExtent.width) * copy.imageExtent.height * depth * layers * 16;
+                                             : VkDeviceSize(copy.imageExtent.width) * copy.imageExtent.height * depth * layers * imageElementBytes(texture.format);
                     }
                     vkCmdCopyBufferToImage(command, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, unsigned(copies.size()), copies.data());
                     imageBarrier(command, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -4916,10 +4916,12 @@ void main() {
             }
             return result;
         }
-        std::uint64_t textureBytes = 0;
+        std::uint64_t textureBytes = 0, privateBytes = 0;
         std::set<unsigned> bindings;
+        std::array<bool, 34> shaderBorder{};
         for (const auto &texture: draw.textures) {
             const auto &binding = texture.binding;
+            const auto before = textureBytes;
             const auto &expectedTextures = binding.binding > 17 && draw.vertexStage.shader ? draw.vertexStage.shader->textures : draw.shader.textures;
             const auto found = std::find_if(expectedTextures.begin(), expectedTextures.end(), [&](const auto &expected) {
                 return expected.binding + (binding.binding > 17 ? 17u : 0u) == binding.binding && expected.resource == binding.resource &&
@@ -4935,16 +4937,17 @@ void main() {
             const bool compressed = texture.blockFormat != TextureBlockFormat::None;
             if ((!compressed && !texture.blocks.empty()) ||
                 (compressed &&
-                 (compressedFormat == VK_FORMAT_UNDEFINED || array || texture.rendered || !texture.unorm8.empty() || !texture.rgba32.empty() ||
+                 (compressedFormat == VK_FORMAT_UNDEFINED || (array && (binding.type != Latte::TextureType::TwoDArray ||
+                  !texture.mips.empty() || !texture.renderedLayers.empty())) || texture.rendered || !texture.unorm8.empty() || !texture.rgba32.empty() ||
                   !texture.r32.empty() || !texture.r32Bytes.empty() || !texture.rgba32Bytes.empty() || !texture.rg32Bytes.empty() ||
                   !texture.halfBytes.empty() || !texture.r11g11b10Bytes.empty() ||
                   texture.blocks.size() !=
-                          std::uint64_t((texture.width + 3) / 4) * ((texture.height + 3) / 4) * blockElementBytes(compressedFormat))))
+                          std::uint64_t((texture.width + 3) / 4) * ((texture.height + 3) / 4) * blockElementBytes(compressedFormat) * texture.layers)))
                 return reject("Invalid compressed base texture snapshot");
             if (cube && (texture.width != texture.height || texture.layers % 6))
                 return reject("Invalid cube texture dimensions or face count");
             if (!texture.layers || texture.layers > 256 || (!array && texture.layers != 1) ||
-                (array && (texture.rendered || (texture.unorm8.empty() && texture.rgba32.empty() && texture.r32.empty() && texture.r32Bytes.empty() &&
+                (array && (texture.rendered || (!compressed && texture.unorm8.empty() && texture.rgba32.empty() && texture.r32.empty() && texture.r32Bytes.empty() &&
                                                 texture.r11g11b10Bytes.empty() && texture.rgba32Bytes.empty() && texture.rg32Bytes.empty() &&
                                                 texture.halfBytes.empty() && texture.renderedLayers.empty()))))
                 return reject("Unsupported array texture snapshot");
@@ -5008,17 +5011,18 @@ void main() {
                 return reject("Invalid little-endian R32 texture snapshot");
             const auto r = texture.sampler.regs[0];
             if (!texture.mips.empty() &&
-                ((!compressed && texture.rgba32.empty()) || texture.rendered || binding.type == Latte::TextureType::ThreeD ||
+                ((!compressed && texture.rgba32.empty() && texture.r32.empty()) || texture.rendered || binding.type == Latte::TextureType::ThreeD ||
                  texture.mips.size() >= std::bit_width(std::max(texture.width, texture.height)) || texture.mips.size() > kMaxTextureMips))
                 return reject("Unsupported mip chain snapshot");
             for (unsigned level = 0; level < texture.mips.size(); ++level) {
                 const auto &mip = texture.mips[level];
                 if (mip.width != std::max(1u, texture.width >> (level + 1)) || mip.height != std::max(1u, texture.height >> (level + 1)) ||
-                    (compressed ? !mip.rgba32.empty() || mip.blocks.size() != std::uint64_t((mip.width + 3) / 4) * ((mip.height + 3) / 4) *
-                                                                                      blockElementBytes(compressedFormat)
-                                : !mip.blocks.empty() || mip.rgba32.size() != std::uint64_t(mip.width) * mip.height * texture.layers * 4))
+                    mip.blocks.size() != (compressed ? std::uint64_t((mip.width + 3) / 4) * ((mip.height + 3) / 4) *
+                                                                 blockElementBytes(compressedFormat) : 0) ||
+                    mip.r32.size() != (texture.r32.empty() ? 0 : std::uint64_t(mip.width) * mip.height * texture.layers) ||
+                    mip.rgba32.size() != (texture.rgba32.empty() ? 0 : std::uint64_t(mip.width) * mip.height * texture.layers * 4))
                     return reject("Incomplete mip chain snapshot");
-                textureBytes += mip.rgba32.size_bytes() + mip.blocks.size_bytes();
+                textureBytes += mip.rgba32.size_bytes() + mip.r32.size_bytes() + mip.blocks.size_bytes();
             }
             const auto extraLevels = std::max<std::size_t>(texture.mips.size(), texture.renderedLevels - 1);
             if (found->derivativeLod && (((r >> 12) & 7) > 1 || ((r >> 17) & 3) > 2))
@@ -5034,9 +5038,11 @@ void main() {
             // CLAMP_HALF_BORDER/CLAMP_BORDER read the sampler border like the reference,
             // which returns the unmapped border; only accept borders the view swizzle preserves.
             const bool borderSupported = [&] {
-                if (((r >> 22) & 3) == 3)
-                    return false;
                 const auto border = texture.sampler.border();
+                // Custom borders matching a core Vulkan color need no extension.
+                if (((r >> 22) & 3) == 3 && border != std::array<float, 4>{} && border != std::array<float, 4>{0, 0, 0, 1} &&
+                    border != std::array<float, 4>{1, 1, 1, 1})
+                    return false;
                 const auto map = texture.renderedDepth || !texture.r32.empty() || !texture.r32Bytes.empty() ? texture.r32Map : texture.unorm8Map;
                 // Constant (ZERO/ONE) selectors are applied after border substitution, so only
                 // channels that read a component must agree with the unmapped border.
@@ -5047,7 +5053,12 @@ void main() {
                 }
                 return true;
             }();
-            const auto addressSupported = [&](unsigned mode) { return mode <= 2 || ((mode == 4 || mode == 6) && borderSupported); };
+            shaderBorder[binding.binding] = !borderSupported && found->borderSample && !found->comparison && !found->gather &&
+                                            (r & 63) == (6 | (6 << 3)) && texture.sourceMipCount == 1 && !extraLevels &&
+                                            !texture.sourceFirstMip && ((r >> 9) & 7) == ((r >> 12) & 7) && !((r >> 19) & 7);
+            const auto addressSupported = [&](unsigned mode) {
+                return mode <= 2 || ((mode == 4 || mode == 6) && (borderSupported || shaderBorder[binding.binding]));
+            };
             if (!addressSupported(r & 7) || !addressSupported((r >> 3) & 7) || ((r >> 9) & 7) > 1 ||
                 (binding.type == Latte::TextureType::ThreeD && !addressSupported((r >> 6) & 7)))
                 return reject(std::format("Unsupported sampler mode {:08X}", r));
@@ -5057,7 +5068,11 @@ void main() {
                                                   : !texture.unorm8.empty() ? texture.unorm8Channels
                                                   : !texture.r32.empty() || !texture.r32Bytes.empty() || !texture.r11g11b10Bytes.empty() ? 4
                                                                                                                                          : 16);
-            if (textureBytes > std::uint64_t{128} * 1024 * 1024)
+            // Immutable mip arrays are uploaded once and reused by many draws.
+            // Keep the transient limit, allowing one larger resident chain.
+            if (!m_impl->retainTextures || !texture.snapshotOwner || texture.rendered)
+                privateBytes += textureBytes - before;
+            if (privateBytes > (128ull << 20) || textureBytes > (256ull << 20))
                 return reject("Texture upload budget exceeded");
         }
         static constexpr auto vertexSource = R"(#version 450
@@ -5153,7 +5168,9 @@ void main() {
         if (!vertex)
             vertexBuild = std::async(std::launch::async, buildVertex);
         const bool biasedDepth = draw.depthBias.enabled && draw.depth.format != DepthFormat::Float32;
-        const bool quantizedDepth = direct && draw.depth.test && draw.depth.write && draw.depth.format != DepthFormat::Float32;
+        // Both read-only and writing passes compare in the guest depth format.
+        // On a float host attachment EQUAL would otherwise miss a preceding fixed-point write.
+        const bool quantizedDepth = draw.depth.test && draw.depth.format != DepthFormat::Float32;
         const bool alphaTested = draw.alphaTest.function != 7 && draw.shader.exportsColor;
         const auto fragmentVariant = unsigned(biasedDepth) | (quantizedDepth ? draw.depth.format == DepthFormat::UNorm16 ? 2u : 4u : 0u) |
                                      (alphaTested ? (draw.alphaTest.function + 1) << 3 : 0u);
@@ -5481,11 +5498,19 @@ void main() {
             uploaded.addressU = address[r & 7];
             uploaded.addressV = address[(r >> 3) & 7];
             uploaded.borderColor = borderColors[(r >> 22) & 3];
+            if (((r >> 22) & 3) == 3) {
+                const auto border = texture.sampler.border();
+                if (border == std::array<float, 4>{0, 0, 0, 1})
+                    uploaded.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+                else if (border == std::array<float, 4>{1, 1, 1, 1})
+                    uploaded.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+            }
             uploaded.filter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
             uploaded.minFilter = uploaded.filter;
             uploaded.mips.reserve(texture.mips.size());
             for (const auto &mip: texture.mips)
-                uploaded.mips.push_back(compressedFormat != VK_FORMAT_UNDEFINED ? std::as_bytes(mip.blocks) : std::as_bytes(mip.rgba32));
+                uploaded.mips.push_back(compressedFormat != VK_FORMAT_UNDEFINED ? std::as_bytes(mip.blocks)
+                                        : !mip.r32.empty() ? std::as_bytes(mip.r32) : std::as_bytes(mip.rgba32));
             if (texture.binding.explicitLod || texture.binding.derivativeLod) {
                 uploaded.filter = ((r >> 9) & 7) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
                 uploaded.minFilter = ((r >> 12) & 7) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -5646,7 +5671,9 @@ void main() {
             stageConstants[offset] = float(sampler & 7);
             stageConstants[offset + 1] = float((sampler >> 3) & 7);
             stageConstants[offset + 2] = float((sampler >> 9) & 7);
-            stageConstants[offset + 3] = float((sampler >> 26) & 7); // DEPTH_COMPARE_FUNCTION
+            // Comparison functions are nonnegative. Ordinary 2D samples use
+            // the negative sentinel for single-level programmable borders.
+            stageConstants[offset + 3] = shaderBorder[texture.binding.binding] ? -1.f : float((sampler >> 26) & 7);
         }
         std::vector<RasterDraw::Vertex> expandedVertices;
         if (stride && !direct) {

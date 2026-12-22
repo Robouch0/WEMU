@@ -15,6 +15,8 @@
 namespace Core::Gfx::PipelineCacheStore {
 #ifdef __APPLE__
     inline constexpr bool kEnabled = true;
+    // Configure once at startup, before creating the replay worker.
+    void selectExecutable(const std::string &path);
 #else
     inline constexpr bool kEnabled = false;
 #endif

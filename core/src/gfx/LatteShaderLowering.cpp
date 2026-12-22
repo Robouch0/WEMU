@@ -54,6 +54,8 @@ namespace Core::Gfx::Latte {
                         reg.fill(true);
                     for (unsigned i = 0; i < 16; ++i)
                         registers[i + unsigned(vertexStage)].fill(false);
+                    if (vertexStage)
+                        registers[0][0] = false;
                 }
                 bool read(const Src &src) const
                 {
@@ -95,6 +97,9 @@ namespace Core::Gfx::Latte {
         // Whole-quad ALU may write registers for inactive lanes. A lane-local
         // lowering is equivalent only while those extra writes stay unobservable:
         // no derivatives, mask updates, or reads after their mask is restored.
+        struct EscapedQuadWrite : std::runtime_error {
+            using std::runtime_error::runtime_error;
+        };
         class WholeQuadWrites {
             public:
                 void read(const Src &src, unsigned depth) const
@@ -150,7 +155,7 @@ namespace Core::Gfx::Latte {
                 static void check(unsigned scope, unsigned depth, const Src &src)
                 {
                     if (scope > depth)
-                        throw std::runtime_error(std::format("whole-quad value escapes masked region: source={}.{} scope={} depth={}", src.sel,
+                        throw EscapedQuadWrite(std::format("whole-quad value escapes masked region: source={}.{} scope={} depth={}", src.sel,
                                                              src.chan, scope, depth));
                 }
                 static void escape(unsigned &scope, unsigned depth)
@@ -170,6 +175,7 @@ namespace Core::Gfx::Latte {
                 FragmentShader &shader;
                 std::array<unsigned, 2> bank{}, address{}, mode{};
                 std::array<bool, 4> addressValid{};
+                bool indexLive{};
                 std::string read(const Src &src)
                 {
                     if (src.sel >= 128 && src.sel < 192 && mode[(src.sel - 128) / 32]) {
@@ -192,6 +198,8 @@ namespace Core::Gfx::Latte {
         {
             if (s.chan > 3)
                 throw std::runtime_error("invalid ALU source channel");
+            if (constants.indexLive && !s.chan && (s.sel == 0 || (s.sel < 128 && s.rel)))
+                constants.shader.readsVertexIndex = true;
             std::string value;
             if (s.rel) {
                 const auto indexMode = (instruction.raw0 >> 26) & 7;
@@ -324,8 +332,12 @@ namespace Core::Gfx::Latte {
                         return "(" + a + " >= 0.0 ? " + b + " : " + c + ")";
                     case OP3_CNDE_INT:
                         return "(floatBitsToUint(" + a + ") == 0u ? " + b + " : " + c + ")";
+                    case OP3_CNDGT_INT:
+                        return "(floatBitsToInt(" + a + ") > 0 ? " + b + " : " + c + ")";
+                    case OP3_CNDGE_INT:
+                        return "(floatBitsToInt(" + a + ") >= 0 ? " + b + " : " + c + ")";
                     default:
-                        throw std::runtime_error("unsupported OP3 instruction");
+                        throw std::runtime_error(std::format("unsupported OP3 instruction {:#x}", in.op));
                 }
             }
             switch (in.op) {
@@ -505,12 +517,14 @@ namespace Core::Gfx::Latte {
     static FragmentShader lowerShader(const Program &program, std::span<const TextureType> resourceTypes, bool vertexStage,
                                       bool onlyColorZero = false, unsigned colorExport = 0, unsigned bufferWindow = 0,
                                       const UniformBufferWindows &bufferWindows = {}, const std::array<unsigned, 4> *streamStrides = nullptr,
-                                      unsigned positionRegister = 32)
+                                      unsigned positionRegister = 32, bool scalarReference = false)
     {
         FragmentShader result;
+        result.scalarReference = scalarReference;
         result.exportsColor = false;
         result.constantRegisters = 0;
         LoweringConstants constants{result, {}, {}, {}};
+        constants.indexLive = vertexStage && !streamStrides;
         try {
             if (!program.valid || program.words.size() < 2 || colorExport >= 8 || (!onlyColorZero && colorExport))
                 throw std::runtime_error("invalid shader structure");
@@ -532,6 +546,8 @@ namespace Core::Gfx::Latte {
                     "pc=0u;\n";
             bool exported = false, terminated = false, ignoredColorExports = false;
             bool terminalUnconditionalColor = false;
+            unsigned colorInstructions = 0;
+            bool scopedColorExport = false;
             bool varyingWholeQuadUsed = false, implicitSamples = false, comparisonSamples = false;
             bool maskedControl = false;
             bool rootMaskChanged = false;
@@ -687,7 +703,9 @@ namespace Core::Gfx::Latte {
                         // All sources read the pre-group state. Commit only after every RHS.
                         for (unsigned i = 0; i < group.size(); ++i) {
                             const auto &in = group[i];
-                            wholeQuadWrites.write(in, depth, wholeQuad && !clauseMaskUniform, unconditional);
+                            if (unconditional && !in.predSel && in.writeMask && !in.dstGpr && !in.dstChan)
+                                constants.indexLive = false;
+                            wholeQuadWrites.write(in, depth, !scalarReference && wholeQuad && !clauseMaskUniform, unconditional);
                             uniformValues.write(in, uniformResults[i], clauseAllActive, clauseMaskUniform && (!in.predSel || groupPredicateUniform));
                             if (!in.op3 && (in.raw1 & 8u))
                                 nextPredicateUniform = clauseAllActive && !in.predSel
@@ -756,8 +774,9 @@ namespace Core::Gfx::Latte {
                         if (off + 3 >= words.size())
                             throw std::runtime_error("truncated texture clause");
                         const auto t0 = words[off], t1 = words[off + 1], t2 = words[off + 2];
-                        const auto texOp = t0 & 31;
-                        if (vertexStage && texOp == 0) {
+                        // SAMPLE_LB with zero bias is SAMPLE. tex1Mask below rejects nonzero bias.
+                        const auto texOp = !vertexStage && (t0 & 31) == 0x12 ? 0x10u : t0 & 31;
+                        if (texOp == 0) {
                             const auto instruction = decodeUniformBufferFetch(t0, t1, t2);
                             if (!instruction)
                                 throw std::runtime_error("unsupported uniform buffer fetch flags");
@@ -777,8 +796,8 @@ namespace Core::Gfx::Latte {
                         }
                         if (streamStrides)
                             throw std::runtime_error("stream output texture sampling requires reference execution");
-                        if (vertexStage && texOp != 0x13)
-                            throw std::runtime_error("vertex texture opcode requires explicit base LOD");
+                        if (vertexStage && texOp != 0x13 && texOp != 0x11 && texOp != 0x10)
+                            throw std::runtime_error(std::format("unsupported vertex texture opcode {:#x}", texOp));
                         constexpr auto tex0Mask = 31u | (255u << 8) | (127u << 16);
                         constexpr auto tex1Mask = 127u | (0xFFFu << 9) | (15u << 28);
                         if (texOp == 0x0E) { // SET_CUBEMAP_INDEX: per-resource array selector, no GPR write.
@@ -821,8 +840,10 @@ namespace Core::Gfx::Latte {
                             binding = result.textures.end() - 1;
                         }
                         const bool derivativeLod =
-                                texOp == 0x10 && binding->type == TextureType::TwoD && allActive && !varyingWholeQuadUsed &&
+                                !vertexStage && !scalarReference && texOp == 0x10 && binding->type == TextureType::TwoD && allActive && !varyingWholeQuadUsed &&
                                 std::none_of(jumpTargets.begin(), jumpTargets.end(), [&](const auto &target) { return target.first > cf / 2; });
+                        binding->gather |= texOp == 0x0F;
+                        binding->comparison |= compare;
                         binding->derivativeLod |= derivativeLod;
                         binding->implicitLod |= !explicitLod;
                         binding->explicitLod |= texOp == 0x11;
@@ -877,15 +898,18 @@ namespace Core::Gfx::Latte {
                                                 coords, select(reg, (t2 >> 26) & 7), lod, lod, resource, resource, binding->binding - 1,
                                                 binding->binding, resource, binding->binding, lod);
                         } else if (texOp == 0x0F) {
-                            if (array)
-                                throw std::runtime_error("array gather not yet supported");
                             // Validate all source selectors consistently with the interpreter.
                             for (unsigned c = 0; c < 4; ++c)
                                 select(reg, (t2 >> (20 + c * 3)) & 7);
-                            body += std::format("{{ vec2 coord=vec2({}); vec4 sampled; "
-                                                "if(any(isnan(coord))||any(isinf(coord))) sampled=vec4(u.borders[{}].r); "
-                                                "else sampled=textureGather(tex{},coord,0);\n",
-                                                coords, binding->binding - 1, binding->binding);
+                            // Test exponent bits before clamping the layer. Metal fast math
+                            // can fold isnan/isinf away even when the input is non-finite.
+                            const auto raw = array ? std::format("{},{}", planar, select(reg, (t2 >> 26) & 7)) : planar;
+                            const unsigned n = array ? 3 : 2;
+                            body += std::format("{{ vec{} coord=vec{}({}); vec4 sampled; "
+                                                "if(any(equal(floatBitsToUint(coord)&uvec{}(0x7f800000u),uvec{}(0x7f800000u)))) "
+                                                "sampled=vec4(u.borders[{}].r); "
+                                                "else sampled=textureGather(tex{},vec{}({}),0);\n",
+                                                n, n, raw, n, n, binding->binding - 1, binding->binding, n, coords);
                         } else if (compare) {
                             // Compare each shadow-map tap before filtering (PCF). Filtering
                             // depths first invents occluders at discontinuities. A single
@@ -906,14 +930,20 @@ namespace Core::Gfx::Latte {
                             body += std::format("{{ vec4 sampled=textureLod(tex{},vec3({}),{});\n", binding->binding, coords, lod);
                         } else if (array) {
                             body += std::format("{{ vec3 originalCoord=vec3({},{},{}); vec4 sampled; "
-                                                "if(any(isnan(originalCoord))||any(isinf(originalCoord))) sampled=u.borders[{}]; "
+                                                "if(any(equal(floatBitsToUint(originalCoord)&uvec3(0x7f800000u),uvec3(0x7f800000u)))) "
+                                                "sampled=u.borders[{}]; "
                                                 "else sampled=sampleArrayReference(tex{},vec3({}),u.sampling[{}]);\n",
                                                 select(reg, (t2 >> 20) & 7), select(reg, (t2 >> 23) & 7), select(reg, (t2 >> 26) & 7),
                                                 binding->binding - 1, binding->binding, coords, binding->binding - 1);
-                        } else if (derivativeLod) {
-                            body += std::format("{{ vec4 sampled=texture(tex{},vec2({}));\n", binding->binding, coords);
+                        } else if (!volume) {
+                            binding->borderSample = true;
+                            const auto normal = derivativeLod ? std::format("texture(tex{},uv)", binding->binding)
+                                                              : std::format("textureLod(tex{},uv,{})", binding->binding, lod);
+                            body += std::format("{{ vec2 uv=vec2({}); vec4 sampled; if(u.sampling[{}].w<0.0) "
+                                                "sampled=sampleBorderReference(tex{},uv,u.borders[{}],u.sampling[{}].z); else sampled={};\n",
+                                                coords, binding->binding - 1, binding->binding, binding->binding - 1, binding->binding - 1, normal);
                         } else {
-                            body += std::format("{{ vec4 sampled=textureLod(tex{},vec{}({}),{});\n", binding->binding, volume ? 3 : 2, coords, lod);
+                            body += std::format("{{ vec4 sampled=textureLod(tex{},vec3({}),{});\n", binding->binding, coords, lod);
                         }
                         for (unsigned c = 0; c < 4; ++c) {
                             const auto selector = (t1 >> (9 + c * 3)) & 7;
@@ -983,6 +1013,8 @@ namespace Core::Gfx::Latte {
                                 0xFFFu | (1u << 21) | (1u << 22) | (127u << 23) | (1u << 31) | (onlyColorZero && !depthExport ? 15u << 17 : 0u);
                         const bool selected = !depthExport && target <= colorExport && colorExport < target + burst;
                         const bool ignored = onlyColorZero && target < 8 && !selected;
+                        colorInstructions += !depthExport;
+                        scopedColorExport |= !depthExport && depth != 0;
                         ignoredColorExports |= ignored || (onlyColorZero && !depthExport && (burst > 1 || colorExport != 0));
                         if ((target != 0 && !depthExport && !ignored && !onlyColorZero) || (!depthExport && onlyColorZero && target + burst > 8) ||
                             (!ignored && (depthExport ? result.writesDepth : result.exportsColor)) || (w0 & ~(0x1FFFu | (127u << 15))) ||
@@ -1130,7 +1162,7 @@ namespace Core::Gfx::Latte {
             // min/mag filters and no anisotropy, implicit sampling produces the
             // same texels without helper derivatives. Validate that per draw;
             // shader-wide rejection would also discard these safe resources.
-            result.requiresDerivativeFreeSampling = varyingWholeQuadUsed && implicitSamples;
+            result.requiresDerivativeFreeSampling = !scalarReference && varyingWholeQuadUsed && implicitSamples;
             if (depth || !loops.empty())
                 throw std::runtime_error("unbalanced control-flow stack");
             // A jump stays within its own loops: none enters a loop body or leaves one.
@@ -1141,7 +1173,12 @@ namespace Core::Gfx::Latte {
             for (const auto [target, expectedDepth]: jumpTargets)
                 if (target >= entryDepth.size() || entryDepth[target] != expectedDepth)
                     throw std::runtime_error("jump target has incompatible control-flow stack");
-            if (ignoredColorExports && (maskedControl || rootMaskChanged || !jumpTargets.empty()))
+            // All targets of a single burst share the same execution mask. A
+            // lane missing that burst is discarded by the wroteOutput guard.
+            const bool sharedMask = colorInstructions == 1 && result.exportsColor && !result.writesDepth;
+            // PUSH/POP may alter intermediate values while all exports still
+            // execute at the restored root mask. Jumps and root changes remain unsafe.
+            if (ignoredColorExports && !sharedMask && (scopedColorExport || rootMaskChanged || !jumpTargets.empty()))
                 throw std::runtime_error("inactive color export specialization requires unconditional exports");
             result.requiresOnlyColorZero = ignoredColorExports;
             result.alwaysWritesColor = !vertexStage && result.exportsColor && !result.writesDepth && !result.kills &&
@@ -1239,6 +1276,21 @@ float relativeConstant(int index,int channel) {
 )";
             // Keep unaffected shader sources byte-identical so this correction
             // does not invalidate their disk cache or add first-use compilation.
+            if (std::ranges::any_of(result.textures, &TextureBinding::borderSample))
+                result.source += R"(vec4 sampleBorderReference(sampler2D tex,vec2 uv,vec4 border,float filterMode) {
+    if(any(equal(floatBitsToUint(uv)&uvec2(0x7f800000u),uvec2(0x7f800000u)))) return border;
+    vec2 size=vec2(textureSize(tex,0));
+    if(filterMode==0.0) {
+        if(any(lessThan(uv,vec2(0)))||any(greaterThanEqual(uv,vec2(1)))) return border;
+        return texelFetch(tex,ivec2(floor(uv*size)),0);
+    }
+    // A linear footprint overlaps the image by the product of its two
+    // one-dimensional coverages. Sample the in-bounds portion at the edge.
+    vec2 weight=clamp(min(uv,vec2(1)-uv)*size+vec2(0.5),vec2(0),vec2(1));
+    vec2 edge=vec2(0.5)/size;
+    return mix(border,textureLod(tex,clamp(uv,edge,vec2(1)-edge),0.0),weight.x*weight.y);
+}
+)";
             if (comparisonSamples)
                 result.source += R"(vec4 compareDepthReference(vec4 texels,float reference,int function) {
     vec4 value=vec4(reference);
@@ -1265,6 +1317,13 @@ vec4 arrayTexel(sampler2DArray tex,ivec2 p,int layer,ivec2 size,ivec2 modes) {
 vec4 sampleArrayReference(sampler2DArray tex,vec3 p,vec4 state) {
     ivec2 size=textureSize(tex,0).xy;
     ivec2 modes=ivec2(state.xy);
+    // Border modes need out-of-range taps. The hardware sampler handles
+    // filtering and border color, including fractional edge coverage.
+    if(any(greaterThanEqual(modes,ivec2(4)))) {
+        if(modes.x==4) p.x=clamp(p.x,0.0,1.0);
+        if(modes.y==4) p.y=clamp(p.y,0.0,1.0);
+        return textureLod(tex,p,0.0);
+    }
     vec2 xy=vec2(arrayCoordinate(p.x,modes.x),arrayCoordinate(p.y,modes.y))*vec2(size);
     int layer=int(p.z);
     if(state.z==0.0) return arrayTexel(tex,ivec2(floor(xy)),layer,size,modes);
@@ -1305,6 +1364,8 @@ vec3 cubeDirectionReference(vec3 coord) {
                 body.insert(body.find('\n') + 1, std::format("float cubeIndex{}=0.0;\n", resource));
             // Static shaders retain scalar registers. AR-relative GPR sources
             // need the complete register file, including zero-initialized gaps.
+            if (result.readsVertexIndex)
+                body.insert(body.find('\n') + 1, "r[0][0]=uintBitsToFloat(uint(gl_VertexIndex));\n");
             bool dynamicGpr = false;
             for (const auto &[key, groups]: program.clauses)
                 for (const auto &group: groups)
@@ -1333,6 +1394,10 @@ vec3 cubeDirectionReference(vec3 coord) {
 )";
             else
                 result.source += "if(!wroteOutput||killed) discard;\n}\n";
+        } catch (const EscapedQuadWrite &error) {
+            result = {};
+            result.escapedQuadWrite = true;
+            result.error = error.what();
         } catch (const std::runtime_error &error) {
             result = {};
             result.error = error.what();
@@ -1345,6 +1410,14 @@ vec3 cubeDirectionReference(vec3 coord) {
                                        unsigned positionRegister)
     {
         return lowerShader(program, resourceTypes, false, onlyColorZero, colorExport, 0, {}, nullptr, positionRegister);
+    }
+    FragmentShader lowerReferenceColor(const Program &program, std::span<const TextureType> resourceTypes, unsigned colorExport,
+                                       unsigned positionRegister)
+    {
+        // The CPU interpreter executes ALU clauses on active lanes and samples
+        // implicit textures at base LOD. Retain all other validation, including
+        // the prohibition on whole-quad mask updates and divergent LOD queries.
+        return lowerShader(program, resourceTypes, false, true, colorExport, 0, {}, nullptr, positionRegister, true);
     }
     FragmentShader lowerStreamOutShader(const Program &program, const std::array<unsigned, 4> &strides, const UniformBufferWindows &bufferWindows)
     {

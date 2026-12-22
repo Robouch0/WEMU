@@ -76,6 +76,7 @@ namespace Core::Gfx {
                     bool explicitLod{}; // SAMPLE_L takes its LOD from coords.w.
                     // TEX word 2 texel offsets (5-bit signed, one fraction bit), already in texels.
                     std::array<float, 3> offset{};
+                    bool resourceInfo{}; // GET_TEXTURE_RESINFO, integer LOD and result bits.
             };
             using TextureFetch = std::function<bool(const TextureRequest &, std::array<float, 4> &)>;
 
@@ -92,7 +93,7 @@ namespace Core::Gfx {
             // attributes, constants and sampler callbacks remain call-local.
             static Output runVertex(const Program &program, std::span<const std::array<float, 4>> attribs, const float *consts,
                                     std::uint32_t constCount, const KcacheFetch &kcache = {}, const TextureSample &textureSample = {},
-                                    unsigned vertexIndex = 0);
+                                    unsigned vertexIndex = 0, const TextureFetch &vertexFetch = {});
 
             // program: bytecode dwords (already byte-corrected). attribs: R1.. preloaded attribute
             // values. consts: the uniform register file (uniform-register mode / kcache-off reads).

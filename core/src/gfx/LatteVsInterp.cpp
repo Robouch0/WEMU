@@ -31,7 +31,11 @@ namespace Core::Gfx {
 
         using namespace Latte;
 
-        bool supportsPixelTextureOperation(unsigned op) { return op == 0x0E || op == 0x0F || op == 0x10 || op == 0x11 || op == 0x13; }
+        bool supportsPixelTextureOperation(unsigned op, unsigned word1)
+        {
+            // SAMPLE_LB with zero LOD bias follows the implicit SAMPLE path.
+            return op == 0x0E || op == 0x0F || op == 0x10 || op == 0x11 || (op == 0x12 && !(word1 & (127u << 21))) || op == 0x13;
+        }
 
         std::uint32_t asU32(float f)
         {
@@ -150,7 +154,8 @@ namespace Core::Gfx {
                     const auto offset = std::uint64_t(w0) * 2 + std::uint64_t(i) * 4;
                     if (offset + 3 >= words.size())
                         return false;
-                    if (!supportsPixelTextureOperation(words[offset] & 31))
+                    if (!supportsPixelTextureOperation(words[offset] & 31, words[offset + 1]) &&
+                        !decodeUniformBufferFetch(words[offset], words[offset + 1], words[offset + 2]))
                         return true;
                 }
             } else if (op != CF_EXP && op != CF_EXP_DONE && op != CF_NOP && op != CF_RETURN)
@@ -170,9 +175,9 @@ namespace Core::Gfx {
 
     LatteVsInterp::Output LatteVsInterp::runVertex(const Program &program, std::span<const std::array<float, 4>> attribs, const float *consts,
                                                    std::uint32_t constCount, const KcacheFetch &kcache, const TextureSample &textureSample,
-                                                   unsigned vertexIndex)
+                                                   unsigned vertexIndex, const TextureFetch &vertexFetch)
     {
-        return execute(program, attribs, consts, constCount, kcache, textureSample, false, {}, {}, 0, vertexIndex);
+        return execute(program, attribs, consts, constCount, kcache, textureSample, false, {}, vertexFetch, 0, vertexIndex);
     }
 
     LatteVsInterp::Output LatteVsInterp::runPixel(const Program &program, std::span<const std::array<float, 4>> inputs, const float *consts,
@@ -828,7 +833,7 @@ namespace Core::Gfx {
                         cubeIndices[(t0 >> 8) & 255] = selector < 4 ? regs.gpr[(t0 >> 16) & 127][selector] : selector == 5 ? 1.f : 0.f;
                         continue;
                     }
-                    if (!pixelStage && op == 0) {
+                    if (op == 0) {
                         const auto instruction = decodeUniformBufferFetch(t0, t1, t2);
                         if (!instruction || !kcache)
                             return {};
@@ -846,8 +851,10 @@ namespace Core::Gfx {
                     const auto &fetch = gather ? textureGather : textureSample;
                     // Texel offsets go through the detailed fetch, which knows the sampled level's size.
                     const bool offsets = (t2 & 0x7FFF) != 0;
-                    if ((!fetch && !(pixelStage && !gather && textureFetch)) || (pixelStage ? !supportsPixelTextureOperation(op) : op != 0x13) ||
-                        (op == 0x11 && !textureFetch) || (t0 & (1u << 23)) || (t1 & (1u << 7)) || (t1 & 0x30000000) != 0x30000000 ||
+                    const bool info = !pixelStage && op == 4;
+                    const bool detailed = (pixelStage || op == 0x11 || info) && !gather && textureFetch;
+                    if ((!fetch && !detailed) || (pixelStage ? !supportsPixelTextureOperation(op, t1) : !info && op != 0x13 && op != 0x10 && op != 0x11) ||
+                        ((op == 0x11 || info) && !textureFetch) || (t0 & (1u << 23)) || (t1 & (1u << 7)) || (t1 & 0x30000000) != 0x30000000 ||
                         (offsets && (gather || !pixelStage || !textureFetch)))
                         return {};
                     // Gather currently accepts only direct, normalized, zero-offset TEX.
@@ -867,14 +874,9 @@ namespace Core::Gfx {
                         const auto bits = (t2 >> shift) & 31u;
                         return float(std::int32_t(bits << 27) >> 27) * .5f;
                     };
-                    if (pixelStage && !gather && textureFetch ? !textureFetch({resource,
-                                                                               sampler,
-                                                                               coords,
-                                                                               cubeIndices[resource],
-                                                                               op == 0x11,
-                                                                               {texelOffset(0), texelOffset(5), texelOffset(10)}},
-                                                                              rgba)
-                                                              : !fetch(resource, sampler, coords, rgba))
+                    if (detailed ? !textureFetch({resource, sampler, coords, cubeIndices[resource], op == 0x11,
+                                                  {texelOffset(0), texelOffset(5), texelOffset(10)}, info}, rgba)
+                                 : !fetch(resource, sampler, coords, rgba))
                         return {};
                     for (unsigned c = 0; c < 4; c++) {
                         const auto select = (t1 >> (9 + c * 3)) & 7;
