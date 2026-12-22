@@ -428,6 +428,24 @@ namespace Core::Gfx {
                     std::size_t cpuWrites{};
             };
             std::vector<ArrayRejection> m_arrayRejections;
+            // Whether no layer of an array was ever a render target, valid for one backing layout.
+            // Material arrays are bound by hundreds of draws: probing their layers each time added up.
+            struct GuestArray {
+                    Surface surface;
+                    bool guest{};
+            };
+            std::unordered_multimap<std::uint32_t, GuestArray> m_guestArrays;
+            std::uint64_t m_guestArrayLayout{};
+            bool guestArray(const Surface &surface);
+            // Decoded texels of a guest 3D texture, reused while its bytes are unchanged.
+            struct VolumeSnapshot {
+                    Surface surface;
+                    std::uint64_t layout{};
+                    std::vector<std::uint8_t> source;
+                    std::vector<float> texels;
+            };
+            std::unordered_multimap<std::uint32_t, std::shared_ptr<const VolumeSnapshot>> m_volumeSnapshots;
+            std::shared_ptr<const VolumeSnapshot> volumeSnapshot(const Surface &surface);
             // Raw canonical bytes of an array whose layers all live in view backings, packed layer
             // after layer without row padding. Rebuilt when any layer is written again.
             struct DecodedTexture;
@@ -519,7 +537,8 @@ namespace Core::Gfx {
             std::uint64_t m_decodedBytes{}, m_decodedClock{};
             // floatTexels: component-mapped RGBA32F texels of a non-RGBA8 color format, in `floating`.
             std::shared_ptr<DecodedTexture> decodedTexture(const Surface &surface, bool blocksOnly = false, bool floatTexels = false);
-            std::vector<float> volumeTexels(const Surface &surface) const;
+            // `renderedSlices` is set when a slice came from a render target instead of guest memory.
+            std::vector<float> volumeTexels(const Surface &surface, bool *renderedSlices = nullptr) const;
 
             ClearColor m_clear{0.0f, 0.0f, 0.0f, 1.0f}; // RGBA, 0..1
             bool m_deferScan{false};

@@ -1008,6 +1008,61 @@ namespace Core::Gfx {
         return cpuLayerVersion(key, generation, {}, [&] { return backing->second; });
     }
 
+    bool Gx2Replayer::guestArray(const Surface &surface)
+    {
+        if (m_guestArrayLayout != m_backingLayout) {
+            m_guestArrays.clear();
+            m_guestArrayLayout = m_backingLayout;
+        }
+        const auto [first, last] = m_guestArrays.equal_range(surface.imagePtr);
+        for (auto it = first; it != last; ++it)
+            if (it->second.surface == surface)
+                return it->second.guest;
+        bool guest = true;
+        for (unsigned layer = 0; guest && layer < surface.sliceCount; ++layer) {
+            const auto view = arraySlice(surface, layer);
+            guest = view && !m_viewBackings.contains(makeSurfaceKey(*view));
+        }
+        if (m_guestArrays.size() >= 4096)
+            m_guestArrays.clear();
+        m_guestArrays.emplace(surface.imagePtr, GuestArray{surface, guest});
+        return guest;
+    }
+
+    std::shared_ptr<const Gx2Replayer::VolumeSnapshot> Gx2Replayer::volumeSnapshot(const Surface &surface)
+    {
+        const auto *source = m_mem && surface.imagePtr && surface.imageSize &&
+                                             std::uint64_t(surface.imagePtr) + surface.imageSize <= 0x100000000ull
+                                     ? m_mem->hostPtr(surface.imagePtr)
+                                     : nullptr;
+        const auto *last = source ? m_mem->hostPtr(surface.imagePtr + surface.imageSize - 1) : nullptr;
+        const bool contiguous = last && std::uintptr_t(last) - std::uintptr_t(source) == surface.imageSize - 1;
+        const auto [first, end] = m_volumeSnapshots.equal_range(surface.imagePtr);
+        auto found = first;
+        while (found != end && !(found->second->surface == surface))
+            ++found;
+        // Compared on every use: the replay itself may write guest memory between two draws.
+        if (contiguous && found != end && found->second->layout == m_backingLayout &&
+            std::memcmp(found->second->source.data(), source, surface.imageSize) == 0)
+            return found->second;
+        if (found != end)
+            m_volumeSnapshots.erase(found);
+        auto result = std::make_shared<VolumeSnapshot>();
+        bool rendered = false;
+        result->texels = volumeTexels(surface, &rendered);
+        if (result->texels.empty())
+            return {};
+        if (contiguous && !rendered) {
+            result->surface = surface;
+            result->layout = m_backingLayout;
+            result->source.assign(source, source + surface.imageSize);
+            if (m_volumeSnapshots.size() >= 64)
+                m_volumeSnapshots.clear();
+            m_volumeSnapshots.emplace(surface.imagePtr, result);
+        }
+        return result;
+    }
+
     std::vector<std::shared_ptr<RasterReadback>> Gx2Replayer::renderedArrayLayers(const Surface &surface, bool &depthLayers)
     {
         // Every layer must have been rendered (or cleared) as its own surface; otherwise the guest
@@ -1036,6 +1091,8 @@ namespace Core::Gfx {
         // Avoid decoding every guest layer just to discard the whole array
         // when there is no resident image. Keep depth on its separate path.
         if (!depthLayers && !colorR16) {
+            if (guestArray(surface))
+                return {};
             for (unsigned layer = 0;; ++layer) {
                 if (layer >= surface.sliceCount)
                     return {};
@@ -1150,6 +1207,8 @@ namespace Core::Gfx {
         const auto elementBytes = colorElementBytes(colorFormat(surface.format));
         if (surface.dimension != 5 || !surface.sliceCount || surface.sliceCount > 256 || !surface.width || !surface.height || surface.format == 5 ||
             surface.format == 0x11 || surface.format == 0x80E)
+            return {};
+        if (guestArray(surface))
             return {};
         // An entirely guest-backed array goes directly to arraySnapshot().
         // Probe keys before allocating or decoding any of its slices.
@@ -1956,7 +2015,7 @@ namespace Core::Gfx {
 
     // Component-mapped RGBA32F texels of a 3D texture's base level, slice-major. Empty when
     // the format or tiling is not decoded (thick tiling, compressed volumes).
-    std::vector<float> Gx2Replayer::volumeTexels(const Surface &surface) const
+    std::vector<float> Gx2Replayer::volumeTexels(const Surface &surface, bool *renderedSlices) const
     {
         const auto format = surface.format & 0x3F;
         const bool linear = surface.tileMode <= 1 || surface.tileMode == 16;
@@ -1998,6 +2057,8 @@ namespace Core::Gfx {
             slice.sliceCount = 1;
             slice.swizzle = swizzle;
             const auto *rendered = findViewBacking(slice);
+            if (rendered && renderedSlices)
+                *renderedSlices = true;
             for (unsigned y = 0; y < surface.height; ++y)
                 for (unsigned x = 0; x < surface.width; ++x) {
                     const std::uint64_t offset =
@@ -6196,8 +6257,8 @@ namespace Core::Gfx {
                     continue;
                 }
                 if (surface.dimension == 2) {
-                    auto volume = volumeTexels(surface);
-                    if (volume.empty()) {
+                    auto volume = volumeSnapshot(surface);
+                    if (!volume) {
                         supported = false;
                         unsupportedReason = std::format("3D texture ptr={:08X} {}x{}x{} fmt={:X} tile={}", surface.imagePtr, surface.width,
                                                         surface.height, surface.depth, surface.format, surface.tileMode);
@@ -6207,8 +6268,9 @@ namespace Core::Gfx {
                                             return sampleTexture(surface, TextureSampler{}, (float(x) + .5f) / float(surface.width),
                                                                  (float(y) + .5f) / float(surface.height));
                                         }});
-                    textures.back().rgba32 = ownedFloatTextures.emplace_back(std::move(volume));
+                    textures.back().rgba32 = volume->texels;
                     textures.back().layers = surface.depth;
+                    textures.back().snapshotOwner = std::move(volume);
                     continue;
                 }
                 if (!surface.imagePtr && !surface.width && !surface.height) {
@@ -6523,7 +6585,8 @@ namespace Core::Gfx {
                             vertex.inputs[i] = rv.params[pixelInputParams[i]];
                 vertices.push_back(vertex);
             }
-            if (std::getenv("WEMU_SCAN_TRACE") && m_depthTest && !vertices.empty()) { // TEMP-SCANTRACE
+            static const bool scanTrace = std::getenv("WEMU_SCAN_TRACE") != nullptr;
+            if (scanTrace && m_depthTest && !vertices.empty()) { // TEMP-SCANTRACE
                 float stored = -1.f;
                 if (auto *resolvedDepth = depthBacking(m_depth, true)) {
                     const auto px = std::clamp<long>(long(vertices[0].x), 0, long(m_depth.width) - 1);
