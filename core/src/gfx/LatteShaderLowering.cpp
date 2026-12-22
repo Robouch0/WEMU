@@ -893,11 +893,11 @@ namespace Core::Gfx::Latte {
                         comparisonSamples |= compare;
                         // 0x06: GET_COMP_TEX_LOD.
                         const bool lodQuery = texOp == 0x06;
-                        // Texel offsets (5-bit signed, one fraction bit) apply at the level an explicit LOD selects.
+                        // Texel offsets (5-bit signed, one fraction bit) apply at the level the LOD selects.
                         const bool texelOffsets = (t2 & 0x7FFF) != 0;
                         if ((texOp != 0x0F && texOp != 0x10 && texOp != 0x11 && texOp != 0x13 && !compare && !lodQuery) || (t0 & ~tex0Mask) ||
                             (t1 & ~tex1Mask) || (t1 & 0x30000000) != 0x30000000 ||
-                            (texelOffsets && (vertexStage || (texOp != 0x11 && texOp != 0x13))))
+                            (texelOffsets && (vertexStage || (texOp != 0x10 && texOp != 0x11 && texOp != 0x13))))
                             throw std::runtime_error(std::format("unsupported texture instruction: cf={} slot={} op={} words={:08X},{:08X},{:08X}",
                                                                  cf / 2, i, texOp, t0, t1, t2));
                         if (texOp == 0x10 || texOp == 0x0F || texOp == 0x18)
@@ -917,8 +917,11 @@ namespace Core::Gfx::Latte {
                             result.textures.push_back({resource, sampler, unsigned(result.textures.size() + 1), type});
                             binding = result.textures.end() - 1;
                         }
+                        // The host only takes whole offsets where it computes the level: others sample the base level.
+                        const bool wholeOffsets = !(t2 & 0x421);
                         const bool derivativeLod =
-                                !vertexStage && !scalarReference && texOp == 0x10 && binding->type == TextureType::TwoD && allActive && !varyingWholeQuadUsed &&
+                                !vertexStage && !scalarReference && texOp == 0x10 && binding->type == TextureType::TwoD && allActive &&
+                                !varyingWholeQuadUsed && wholeOffsets &&
                                 std::none_of(jumpTargets.begin(), jumpTargets.end(), [&](const auto &target) { return target.first > cf / 2; });
                         binding->gather |= texOp == 0x0F;
                         binding->comparison |= compare;
@@ -945,6 +948,7 @@ namespace Core::Gfx::Latte {
                         if (texelOffsets && (cube || volume))
                             throw std::runtime_error("cube/3D texel offsets not yet supported");
                         const auto texelOffset = [&](unsigned shift) { return float(std::int32_t(((t2 >> shift) & 31u) << 27) >> 27) * .5f; };
+                        const auto unmoved = coords;
                         if (texelOffsets)
                             coords = std::format(
                                     "offsetTexelsReference(vec2({}),vec2({:.1f},{:.1f}),textureSize(tex{},{}).xy)", coords, texelOffset(0),
@@ -1024,8 +1028,11 @@ namespace Core::Gfx::Latte {
                                                 binding->binding - 1, binding->binding, coords, binding->binding - 1);
                         } else if (!volume) {
                             binding->borderSample = true;
-                            const auto normal = derivativeLod ? std::format("texture(tex{},uv)", binding->binding)
-                                                              : std::format("textureLod(tex{},uv,{})", binding->binding, lod);
+                            const auto normal = derivativeLod && texelOffsets
+                                                        ? std::format("textureOffset(tex{},vec2({}),ivec2({},{}))", binding->binding, unmoved,
+                                                                      int(texelOffset(0)), int(texelOffset(5)))
+                                                : derivativeLod ? std::format("texture(tex{},uv)", binding->binding)
+                                                                : std::format("textureLod(tex{},uv,{})", binding->binding, lod);
                             body += std::format("{{ vec2 uv=vec2({}); vec4 sampled; if(u.sampling[{}].w<0.0) "
                                                 "sampled=sampleBorderReference(tex{},uv,u.borders[{}],u.sampling[{}].z); else sampled={};\n",
                                                 coords, binding->binding - 1, binding->binding, binding->binding - 1, binding->binding - 1, normal);
