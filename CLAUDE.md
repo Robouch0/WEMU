@@ -85,4 +85,33 @@ AArch64 (hot/cold split, base alignée, check de slice sans load), pacing par
 timer kqueue exact, cache de pipelines Vulkan persistant, glslang et validation
 SPIR-V in-process, compilation VS+FS en parallèle.
 
-Session BotW : à compléter (mesure de départ, top 5, gains, pistes abandonnées).
+Session BotW (M5 Pro, sanctuaire de la Renaissance, images 1340-1800,
+`botw-walk.json`, sans limite, cache chaud) : 4,8 → 18,8 FPS en moyenne, médiane
+208 → 47 ms. Même série sur MK8 (images 2400-3600) : 53,1 → 97,4 FPS sans limite,
+53,0 → 59,9 FPS verrouillé à 60 Hz.
+
+Goulots de départ, tous sur le thread de replay (chemin critique) :
+1. draws repassés en logiciel (index de sommet, couleur masquée relue, cubes
+   mixtes GPU/CPU, opcodes manquants) ;
+2. draws multi-cibles rejoués une passe par cible, avec 1550 copies de profondeur
+   par image ;
+3. attente du GPU pour chaque image TV ;
+4. 440 passes plein écran par image, fermées à chaque texture rendue relue ;
+5. tableaux de textures sondés et volumes 3D décodés à chaque draw.
+
+Rendu : les exports de couleur suivent `CB_SHADER_MASK` (l'export 3 de BotW va
+dans la cible 3). C'était la cause des stries, du voile et des lumières absentes.
+
+Reste à faire :
+- pics de 100 à 650 ms toutes les 10 images vers les images 1690-1770, en attente
+  du GPU, déjà présents avant cette session ;
+- ~180 draws par image relisent la cible qu'ils écrivent : une copie et une passe
+  chacun ;
+- CPU : invité ~30 ms et replay ~39 ms par image, donc 30 FPS hors d'atteinte sans
+  y toucher ;
+- 3 tests échouent avec `WEMU_TEST_VULKAN=1` sous MoltenVK, déjà avant cette
+  session (deux sur les NaN, un sur les coins de cube).
+
+Pièges de mesure : le dossier `WEMU_SHADER_CACHE_DIR` doit être en droits 700,
+sinon le cache est ignoré sans message. Vérifier qu'un `vk-pipeline-*.cache` y est
+écrit en fin de session.
