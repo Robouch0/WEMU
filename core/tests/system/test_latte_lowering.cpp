@@ -5544,6 +5544,94 @@ TEST(VulkanDepthTest, SplitColorPassesFuseWithoutChangingTheirImages)
     }
 }
 
+TEST(VulkanDepthTest, DrawsWritingFewerTargetsShareThePassWithoutTouchingTheOthers)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN") || !SpirvCompiler::available())
+        GTEST_SKIP();
+    constexpr unsigned size = 4, bytes = size * size * 4;
+    const auto two = decodeProgram({0, (0x27u << 23) | 0x688u, 1u | (1u << 15), (CF_EXP_DONE << 23) | (1u << 21) | 0x688u});
+    // Samples resource 0 with the coordinates in r0, into the first target only.
+    const auto sampling = lowerFragmentShader(*decodeProgram(
+            {2, 1u << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x10u, 0x30000000u | (0x688u << 9), 1u << 23, 0}));
+    ASSERT_TRUE(sampling) << sampling.error;
+    const std::array passes{std::make_shared<const FragmentShader>(lowerFragmentShader(*two, {}, true, 0)),
+                            std::make_shared<const FragmentShader>(lowerFragmentShader(*two, {}, true, 1))};
+    const std::array order{0u, 1u};
+    const auto both = std::make_shared<const FragmentShader>(lowerColorExports(*two, {}, order));
+    ASSERT_TRUE(*passes[0] && *passes[1] && *both);
+    const auto run = [&](bool fuse, std::uint64_t &merged) {
+        VulkanRasterBackend backend(true, true);
+        const std::vector<std::uint8_t> initial(bytes, 7);
+        const std::vector<float> depth(size * size, 1.f);
+        std::array<std::shared_ptr<RasterReadback>, 3> targets; // the third one is only sampled
+        std::shared_ptr<RasterReadback> depthTarget;
+        const auto render = [&](RasterDraw &draw, unsigned target) {
+            draw.renderedTarget = targets[target];
+            draw.supersedesTarget = true;
+            auto result = backend.renderDeferred(draw);
+            ASSERT_TRUE(result && result->readback) << backend.lastError();
+            targets[target] = result->readback;
+            if (draw.depth.test)
+                depthTarget = result->depthReadback;
+        };
+        for (unsigned index = 0; index < 12; ++index) {
+            std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {8, 0, {}}, {0, 8, {}}}};
+            for (auto &vertex: vertices) {
+                vertex.z = .9f - .05f * float(index);
+                vertex.inputs[0] = {.0625f * float(index), .25f, 1.f, 1.f};
+                vertex.inputs[1] = {0.f, .0625f * float(index), 0.f, .5f};
+            }
+            const RasterDraw::Depth state{true, true, 3, DepthFormat::Float32, depth, size, size, size, depthTarget};
+            if (index % 6 == 0) { // rewrites the sampled image: its layout must have been restored
+                RasterDraw draw{*passes[0], vertices, {}, {}, initial, size, size, size, {0, 0, int(size), int(size)}, 15, {}};
+                render(draw, 2);
+            }
+            if (index % 3 == 0) {
+                const auto inputDepth = depthTarget;
+                for (unsigned pass = 0; pass < 2; ++pass) {
+                    RasterDraw draw{*passes[pass], vertices, {}, {}, initial, size, size, size, {0, 0, int(size), int(size)}, 15, {}};
+                    draw.depth = state;
+                    draw.depth.rendered = inputDepth;
+                    draw.depth.preserveInput = pass == 0;
+                    if (fuse)
+                        draw.split = {both, pass, 2};
+                    render(draw, pass);
+                }
+                continue;
+            }
+            for (auto &vertex: vertices)
+                vertex.inputs[0] = {vertex.x / float(size), vertex.y / float(size), 0, 0};
+            std::vector<RasterDraw::Texture> textures;
+            for (const auto &binding: sampling.textures) {
+                auto &texture = textures.emplace_back(
+                        RasterDraw::Texture{binding, size, size, {}, [](unsigned, unsigned) { return std::array{0.f, 0.f, 0.f, 0.f}; }});
+                texture.sampler.regs[0] = 2u | (2u << 3);
+                texture.sourceMipCount = 1;
+                texture.rendered = targets[2];
+                texture.unorm8Pitch = size;
+                texture.unorm8Map = 0x00010203;
+            }
+            // Part of the target, so that the fused draws stay visible next to it.
+            RasterDraw draw{sampling, vertices, {}, textures, initial, size, size, size, {0, 0, int(size), 1 + int(index % 3)}, 15, {}};
+            draw.depth = state;
+            render(draw, 0);
+        }
+        std::array<std::vector<std::uint8_t>, 3> images;
+        for (unsigned i = 0; i < images.size(); ++i)
+            images[i] = targets[i]->resolve();
+        merged = backend.mergedRenderPasses();
+        EXPECT_TRUE(backend.lastError().empty()) << backend.lastError();
+        return images;
+    };
+    std::uint64_t separateMerges{}, sharedMerges{};
+    const auto separate = run(false, separateMerges);
+    const auto shared = run(true, sharedMerges);
+    EXPECT_EQ(shared, separate);
+    EXPECT_NE(shared[0], shared[1]);
+    EXPECT_GT(sharedMerges, 0u);
+}
+
 TEST(VulkanRasterBackendTest, StagedReadbackKeepsItsVersionWhileTheTargetIsOverwritten)
 {
     using namespace Core::Gfx;

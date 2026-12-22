@@ -444,6 +444,8 @@ namespace Core::Gfx {
                         unsigned attributeStride{}; // compact program inputs (0: full RasterDraw::Vertex)
                         // Fused passes of a split draw: format, channel mask, then blendKey().
                         std::vector<std::array<unsigned, 13>> fused;
+                        // Formats of the attachments after the draw's own, which it leaves untouched.
+                        std::vector<unsigned> unwritten;
                         auto operator<=>(const PipelineKey &) const = default;
                 };
                 // A color attachment of a fused split pass. Pass i is output location i; the draw's
@@ -657,7 +659,10 @@ namespace Core::Gfx {
                         blends.push_back(attachmentBlend(target.channelMask, target.blend));
                     blends.push_back(attachmentBlend(draw.channelMask, draw.blend));
                     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-                    blending.attachmentCount = depthOnly(draw) ? 0 : unsigned(blends.size());
+                    if (depthOnly(draw))
+                        blends.clear();
+                    blends.resize(blends.size() + key.unwritten.size()); // no channel enabled
+                    blending.attachmentCount = unsigned(blends.size());
                     blending.pAttachments = blends.data();
                     for (unsigned i = 0; i < 4; ++i)
                         blending.blendConstants[i] = float(draw.blend.constant[i]) / 255.0f;
@@ -3457,6 +3462,7 @@ void main() {
                     enum class Source : std::uint8_t { Shared, Direct, Copy, Private };
                     std::vector<Source> sources(in.textures.size());
                     std::vector<std::shared_ptr<CachedTexture>> shared(in.textures.size());
+                    std::vector<std::shared_ptr<ScratchTexture>> assembled(in.textures.size());
                     VkDeviceSize need = 0;
                     const auto reserve = [&](VkDeviceSize bytes) { need += (bytes + alignment - 1) / alignment * alignment; };
                     reserve(sizeof(in.constants));
@@ -3503,8 +3509,10 @@ void main() {
                         const auto &texture = in.textures[i];
                         if (!texture.renderedLayers.empty()) {
                             sources[i] = Source::Copy;
-                            for (const auto bytes: texture.layerBytes)
-                                reserve(bytes.size());
+                            assembled[i] = findAssembled(texture);
+                            if (!assembled[i])
+                                for (const auto bytes: texture.layerBytes)
+                                    reserve(bytes.size());
                             continue;
                         }
                         if (texture.rendered) {
@@ -3515,6 +3523,8 @@ void main() {
                                                          texture.rendered->format == texture.format
                                                  ? Source::Direct
                                                  : Source::Copy;
+                            if (sources[i] == Source::Copy)
+                                assembled[i] = findAssembled(texture);
                             continue;
                         }
                         if (texture.snapshotOwner && !texture.snapshot.empty()) {
@@ -3534,15 +3544,29 @@ void main() {
                     bool passFree = (colorInPlace || !hasColor) && (depthInPlace || !draw.depth.test) && !draw.depth.stencil.clear &&
                                     !(vertexOwner && !residentVertices) &&
                                     std::ranges::none_of(queued.fused, [](const auto &target) { return bool(target.source); });
+                    // Rendered images the pass already samples keep their layout until it ends.
                     for (std::size_t i = 0; passFree && i < sources.size(); ++i)
-                        passFree = sources[i] == Source::Shared && shared[i];
+                        passFree = shared[i] || assembled[i] ||
+                                   (sources[i] == Source::Direct && openPass &&
+                                    std::ranges::find(openPass->sampled, in.textures[i].rendered) != openPass->sampled.end());
                     mark(1);
                     auto &segment = open(need);
                     mark(2);
                     const auto command = segment.command;
                     const auto extent = attachmentExtent(draw);
-                    const bool continuesPass = passFree && openPass && openPass->color == (hasColor ? in.targetSource.get() : nullptr) &&
-                                               std::ranges::equal(openPass->fused, queued.fused, {}, {}, [](const auto &target) { return target.color.get(); }) &&
+                    // The draw's targets must be the first attachments of the pass, in order: it can then
+                    // leave further ones untouched. BotW's G-buffer alternates materials writing three
+                    // and four targets, each change of which closed a full-screen pass.
+                    const std::size_t targets = queued.fused.size() + hasColor;
+                    const auto attachedFirst = [&] {
+                        if (openPass->colors.size() < targets || (openPass->colors.size() > targets && !context.independentBlend))
+                            return false;
+                        for (std::size_t i = 0; i < queued.fused.size(); ++i)
+                            if (openPass->colors[i] != queued.fused[i].color.get())
+                                return false;
+                        return !hasColor || openPass->colors[targets - 1] == in.targetSource.get();
+                    };
+                    const bool continuesPass = passFree && openPass && attachedFirst() &&
                                                openPass->depth == (draw.depth.test ? in.depthSource.get() : nullptr) &&
                                                openPass->extent.width == extent.width && openPass->extent.height == extent.height;
                     if (!continuesPass)
@@ -3612,18 +3636,15 @@ void main() {
                             case Source::Private: {
                                 // Every draw sampling a rendered array, cube or mip chain assembled it
                                 // again: reuse the copy while its sources keep their versions.
-                                const auto assembled = sources[i] == Source::Copy ? assembledKey(texture) : std::nullopt;
-                                if (assembled)
-                                    if (const auto found = assembledTextures.find(*assembled);
-                                        found != assembledTextures.end() &&
-                                        std::ranges::none_of(found->second.sources, [](const auto &source) { return source.expired(); }) &&
-                                        std::ranges::none_of(found->second.cpuSources, [](const auto &source) { return source.expired(); })) {
-                                        found->second.used = ++assembledClock;
-                                        imageInfos[i].imageView = found->second.image->view;
-                                        segment.retained.push_back(found->second.image);
-                                        ++context.assembledTextureHits;
-                                        break;
-                                    }
+                                if (sources[i] == Source::Copy && !assembled[i])
+                                    assembled[i] = findAssembled(texture); // by an earlier binding of this draw
+                                if (assembled[i]) {
+                                    imageInfos[i].imageView = assembled[i]->view;
+                                    segment.retained.push_back(assembled[i]);
+                                    ++context.assembledTextureHits;
+                                    break;
+                                }
+                                const auto key = sources[i] == Source::Copy ? assembledKey(texture) : std::nullopt;
                                 auto scratch = scratchTexture(texture);
                                 if (sources[i] == Source::Copy)
                                     copyRendered(command, texture, *scratch, [&](std::span<const std::uint8_t> bytes) {
@@ -3635,7 +3656,7 @@ void main() {
                                     uploadTexels(command, texture, scratch->image, segment.buffer, offset, true);
                                 }
                                 imageInfos[i].imageView = scratch->view;
-                                if (assembled) {
+                                if (key) {
                                     if (assembledTextures.size() >= 64) {
                                         auto oldest = assembledTextures.begin();
                                         for (auto it = assembledTextures.begin(); it != assembledTextures.end(); ++it)
@@ -3643,7 +3664,7 @@ void main() {
                                                 oldest = it;
                                         assembledTextures.erase(oldest);
                                     }
-                                    auto &entry = assembledTextures[*assembled];
+                                    auto &entry = assembledTextures[*key];
                                     entry.sources.clear();
                                     entry.cpuSources.clear();
                                     if (texture.rendered)
@@ -3771,6 +3792,8 @@ void main() {
                         colorFormats.push_back(colorVkFormat(target.format));
                     if (hasColor)
                         colorFormats.push_back(colorVkFormat(draw.colorFormat));
+                    if (continuesPass)
+                        colorFormats = openPass->formats;
                     const auto pass = renderPass(colorFormats, draw.depth.test ? directDepthFormat(draw.depth.format) : VK_FORMAT_UNDEFINED);
                     const auto &fragment = queued.fused.empty() ? in.fragment : *queued.fusedFragment;
                     Context::PipelineKey key{in.vertex.id, fragment.id, {}, draw.channelMask};
@@ -3780,6 +3803,8 @@ void main() {
                         entry[1] = target.channelMask;
                         std::ranges::copy(blendKey(target.blend), entry.begin() + 2);
                     }
+                    for (auto i = targets; i < colorFormats.size(); ++i)
+                        key.unwritten.push_back(unsigned(colorFormats[i]));
                     key.blend = blendKey(draw.blend);
                     key.depth = depthKey(draw.depth);
                     key.depth[8] = unsigned(draw.depth.test && draw.depth.format == DepthFormat::UNorm24);
@@ -3829,9 +3854,12 @@ void main() {
                         begin.renderArea.extent = extent;
                         begin.framebuffer = framebuffer(pass, queued.fused, color, depth, extent);
                         vkCmdBeginRenderPass(command, &begin, VK_SUBPASS_CONTENTS_INLINE);
-                        openPass = OpenPass{color.get(), depth.get(), extent, {}};
+                        openPass = OpenPass{depth.get(), extent, {}, colorFormats};
                         for (const auto &target: queued.fused)
-                            openPass->fused.push_back(target.color.get());
+                            openPass->colors.push_back(target.color.get());
+                        if (color)
+                            openPass->colors.push_back(color.get());
+                        openPass->sampled = std::move(sampled);
                     }
                     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.pipeline);
                     const VkViewport viewport{0, 0, float(rasterWidth(draw)), float(rasterHeight(draw)), 0, 1};
@@ -3879,17 +3907,7 @@ void main() {
                             vkCmdBindIndexBuffer(command, segment.buffer, indicesOffset, VK_INDEX_TYPE_UINT32);
                         vkCmdDrawIndexed(command, unsigned(draw.indices.size()), 1, 0, 0, 0);
                     }
-                    // The pass stays open for the next draw, unless attachments of earlier draws this
-                    // one sampled must return to TRANSFER_SRC.
-                    if (!sampled.empty())
-                        endPass(command);
-                    barriers.clear();
-                    for (const auto &image: sampled)
-                        transition(*image, false, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                    if (!barriers.empty())
-                        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
-                                             nullptr, unsigned(barriers.size()), barriers.data());
-
+                    // The pass stays open for the next draw; endPass() returns the sampled images.
                     mark(8);
                     const auto report = [&] {
                         mark(9);
@@ -4474,6 +4492,18 @@ void main() {
                     return result;
                 }
 
+                // The assembled copy of these image versions, when one is still valid.
+                std::shared_ptr<ScratchTexture> findAssembled(const DrawResources::Texture &texture)
+                {
+                    const auto key = assembledKey(texture);
+                    const auto found = key ? assembledTextures.find(*key) : assembledTextures.end();
+                    const auto expired = [](const auto &source) { return source.expired(); };
+                    if (found == assembledTextures.end() || std::ranges::any_of(found->second.sources, expired) ||
+                        std::ranges::any_of(found->second.cpuSources, expired))
+                        return {};
+                    found->second.used = ++assembledClock;
+                    return found->second.image;
+                }
                 // Shape and GPU image versions or immutable CPU readback identities. Raw CPU
                 // bytes without an owner cannot establish an unchanged assembled image.
                 static std::optional<std::vector<std::uint64_t>> assembledKey(const DrawResources::Texture &texture)
@@ -4771,9 +4801,12 @@ void main() {
                 // The render pass the last draw left open in the current segment. Its images are
                 // retained by that segment, so their addresses identify them.
                 struct OpenPass {
-                        const ColorImage *color{}, *depth{};
+                        const ColorImage *depth{};
                         VkExtent2D extent{};
-                        std::vector<const ColorImage *> fused;
+                        std::vector<const ColorImage *> colors; // by output location
+                        std::vector<VkFormat> formats;
+                        // Attachments of earlier draws read by this pass, in SHADER_READ_ONLY until it ends.
+                        std::vector<std::shared_ptr<ColorImage>> sampled;
                 };
                 std::optional<OpenPass> openPass;
                 std::uint64_t mergedDraws{};
@@ -4782,6 +4815,10 @@ void main() {
                     if (!openPass)
                         return;
                     vkCmdEndRenderPass(command);
+                    for (const auto &image: openPass->sampled)
+                        imageBarrier(command, image->image,
+                                     nativeDepthFormat(image->format) ? depthAspects(image->format) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                     openPass.reset();
                 }
                 std::size_t current{};
