@@ -4833,7 +4833,8 @@ namespace Core::Gfx {
         // A proven unconditional color-only shader has no observable fragment
         // effects when color writes are disabled. Keep geometry/depth execution,
         // but avoid texture reads and shader work whose results cannot be stored.
-        const bool skipColorShader = pixelProgram && writableColors == 0 && !m_multiWriteEnable &&
+        // The alpha test still reads the exported alpha: masked foliage cuts its depth with it.
+        const bool skipColorShader = pixelProgram && writableColors == 0 && !m_multiWriteEnable && alphaFunction == 7 &&
                                      (!m_colorWriteEnable || !writtenChannels(m_colorTarget & 7)) && colorOnlyEffects();
         const bool pixelAlwaysRejected = pixelProgram && !skipColorShader && rejectsEveryPixel();
         // The reference pixel interpreter can discard or write color/depth.

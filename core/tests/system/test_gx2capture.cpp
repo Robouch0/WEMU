@@ -5385,3 +5385,40 @@ TEST_F(Gx2SceneTest, FetchShadersLoadedOverFreedOnesReplaceTheirLayout)
     code(PROGRAM, microcode(0x1E, 2));
     EXPECT_EQ(format(), 0x0Du);
 }
+
+TEST_F(Gx2SceneTest, AlphaTestCutsTheDepthOfMaskedColorDraws)
+{
+    // Color and alpha come from the vertices: alpha is 0 on the left half and 1 on the right.
+    begin(vertexProgram({}, 2), {0, DONE | 0x688u}, 2);
+    cpu->m_fpr[1] = 1;
+    const auto quads = [&](unsigned address, float z, std::initializer_list<float> alphas) {
+        for (unsigned side = 0; side < 2; ++side) {
+            const auto x = float(side) - 1, alpha = alphas.begin()[side];
+            floats(address + side * 128,
+                   {x, 1, z, 1, 1, 1, 1, alpha, x + 1, 1, z, 1, 1, 1, 1, alpha, x + 1, -1, z, 1, 1, 1, 1, alpha, x, -1, z, 1, 1, 1, 1, alpha});
+        }
+    };
+    quads(VERTICES, -.5f, {0, 1});
+    quads(VERTICES + 256, .5f, {1, 1});
+    record("GX2ClearDepthStencilEx", {DEPTH, 0, 1});
+    record("GX2SetDepthBuffer", {DEPTH});
+    record("GX2SetDepthOnlyControl", {1, 1, 1});
+    fetch({0, 0, 0, 0x813, 0, 0, 0x00010203, 3, 1, 0, 16, 0x813, 0, 0, 0x00010203, 3});
+    record("GX2SetAttribBuffer", {0, 512, 32, VERTICES});
+    // Depth alone, where alpha reaches the reference.
+    record("GX2SetTargetChannelMasks", {0, 0, 0, 0, 0, 0, 0, 0});
+    record("GX2SetColorControl", {0xCC, 0, 0, 0});
+    cpu->m_fpr[1] = .5;
+    record("GX2SetAlphaTest", {1, 6});
+    record("GX2DrawEx", {0x13, 8, 0, 1});
+    // White behind it only shows through the left half.
+    record("GX2SetTargetChannelMasks", {15, 0, 0, 0, 0, 0, 0, 0});
+    record("GX2SetColorControl", {0xCC, 0, 0, 1});
+    record("GX2SetAlphaTest", {0, 7});
+    record("GX2DrawEx", {0x13, 8, 8, 1});
+    present();
+    const auto replayer = replayBoth(2);
+    for (unsigned y = 0; y < 8; ++y)
+        for (unsigned x = 0; x < 8; ++x)
+            ASSERT_EQ(pixel(*replayer, x, y)[0], x < 4 ? 255u : 0u) << x << ',' << y;
+}
