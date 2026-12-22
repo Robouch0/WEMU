@@ -2341,10 +2341,13 @@ namespace Core::Gfx {
         std::uint64_t types{};
         for (std::size_t i = 0; i < resourceTypes.size(); ++i)
             types |= std::uint64_t(resourceTypes[i]) << (i * 2);
-        auto &shader = m_psShader->splitShaders[{types, m_splitSlots, m_pixelPositionRegister, scalarReference}];
+        auto exports = m_splitSlots;
+        for (auto &slot: exports)
+            slot = colorExportOf(slot);
+        auto &shader = m_psShader->splitShaders[{types, exports, m_pixelPositionRegister, scalarReference}];
         if (!shader)
             shader = std::make_shared<const Latte::FragmentShader>(
-                    Latte::lowerColorExports(*declaration(m_psShader), resourceTypes, m_splitSlots, m_pixelPositionRegister, scalarReference));
+                    Latte::lowerColorExports(*declaration(m_psShader), resourceTypes, exports, m_pixelPositionRegister, scalarReference));
         return *shader ? shader : nullptr;
     }
 
@@ -3578,7 +3581,7 @@ namespace Core::Gfx {
         const auto colorExports = pixelDeclaration && pixelDeclaration->valid ? pixelDeclaration->colorExportMask : 0u;
         unsigned writableColors{};
         for (unsigned slot = 0; slot < m_colorBuffers.size(); ++slot)
-            if ((colorExports & (1u << slot)) && m_colorWriteEnable && m_channelMask[slot] && m_colorBuffers[slot].imagePtr)
+            if (((colorExports >> colorExportOf(slot)) & 1) && m_colorWriteEnable && writtenChannels(slot) && m_colorBuffers[slot].imagePtr)
                 writableColors |= 1u << slot;
         const auto vertexProgram = m_rasterBackend && !vsProgram().empty() ? vertexShader() : nullptr;
         const auto scannedResources =
@@ -3604,7 +3607,7 @@ namespace Core::Gfx {
             std::vector<const Surface *> sampled;
             for (unsigned slot = 0; slot < 8 && independent; ++slot)
                 if (writableColors & (1u << slot)) {
-                    const auto shader = fragmentShader({}, true, slot);
+                    const auto shader = fragmentShader({}, true, colorExportOf(slot));
                     independent = bool(*shader);
                     if (nativeAudit && !independent)
                         Utils::Log::error("[MRT] draw={} slot={} shader={}", m_stats.draws, slot, shader->error);
@@ -3744,13 +3747,13 @@ namespace Core::Gfx {
         }
         if (selectedColor < 0 && writableColors != 1 && std::has_single_bit(writableColors) && !m_multiWriteEnable)
             selectedColor = int(std::countr_zero(writableColors));
-        const auto colorExport = selectedColor < 0 ? 0u : unsigned(selectedColor);
+        const auto colorExport = selectedColor < 0 ? 0u : colorExportOf(unsigned(selectedColor));
         const auto alphaTest = alphaTestState();
         const unsigned alphaFunction = alphaTest.first;
         const float alphaReference = alphaTest.second;
         if (selectedColor >= 0) {
-            m_color = m_colorBuffers[colorExport];
-            m_colorTarget = colorExport;
+            m_color = m_colorBuffers[std::size_t(selectedColor)];
+            m_colorTarget = std::uint32_t(selectedColor);
             writableColors = 1; // The selected guest attachment maps to native location zero.
         }
         // Zero writable colors can use the same analysis to prove a depth-only
@@ -4489,7 +4492,7 @@ namespace Core::Gfx {
         // effects when color writes are disabled. Keep geometry/depth execution,
         // but avoid texture reads and shader work whose results cannot be stored.
         const bool skipColorShader = pixelProgram && writableColors == 0 && !m_multiWriteEnable &&
-                                     (!m_colorWriteEnable || !m_channelMask[m_colorTarget & 7]) && colorOnlyEffects();
+                                     (!m_colorWriteEnable || !writtenChannels(m_colorTarget & 7)) && colorOnlyEffects();
         const bool pixelAlwaysRejected = pixelProgram && !skipColorShader && rejectsEveryPixel();
         // The reference pixel interpreter can discard or write color/depth.
         // Even when native lowering failed, a fragment that fails depth cannot
@@ -4808,7 +4811,7 @@ namespace Core::Gfx {
 
         const bool targetBlendEnabled = ((m_targetBlendEnable >> (m_colorTarget & 7)) & 1) != 0;
         const BlendState &blend = m_blend[m_colorTarget & 7];
-        const std::uint32_t channelMask = m_colorWriteEnable ? (m_channelMask[m_colorTarget & 7] & 0xF) : 0;
+        const std::uint32_t channelMask = m_colorWriteEnable ? writtenChannels(m_colorTarget & 7) : 0;
         // A depth-only pass can retain an unrelated, smaller color binding.
         // Its disabled color attachment must not clip depth coverage.
         const bool colorOutputEnabled = channelMask && !(colorShader && *colorShader && !colorShader->exportsColor);
@@ -4919,7 +4922,7 @@ namespace Core::Gfx {
         // Array slices can alias a target without matching its base-view key: compare storage.
         // A bound color buffer whose writes are masked off is only read (depth downsampling
         // leaves its source color bound).
-        const bool writesColor = m_multiWriteEnable || (m_colorWriteEnable && m_channelMask[m_colorTarget & 7]);
+        const bool writesColor = m_multiWriteEnable || (m_colorWriteEnable && writtenChannels(m_colorTarget & 7));
         const auto vertexFeedback = [&](const Surface &surface) {
             if (!surface.imagePtr || !vertexSamples(surface))
                 return false;
@@ -7081,6 +7084,7 @@ namespace Core::Gfx {
         state.vertexInputCount = m_vertexInputCount;
         state.pixelInputCount = m_pixelInputCount;
         state.pixelPositionRegister = m_pixelPositionRegister;
+        state.shaderColorMask = m_shaderColorMask;
         state.vertexOutputSemantics = m_vertexOutputSemantics;
         state.pixelInputSemantics = m_pixelInputSemantics;
         std::copy(std::begin(m_vp), std::end(m_vp), state.viewport.begin());
@@ -7136,6 +7140,7 @@ namespace Core::Gfx {
         m_vertexInputCount = state.vertexInputCount;
         m_pixelInputCount = state.pixelInputCount;
         m_pixelPositionRegister = state.pixelPositionRegister;
+        m_shaderColorMask = state.shaderColorMask;
         m_vertexOutputSemantics = state.vertexOutputSemantics;
         m_pixelInputSemantics = state.pixelInputSemantics;
         std::copy(state.viewport.begin(), state.viewport.end(), std::begin(m_vp));
@@ -7784,6 +7789,9 @@ namespace Core::Gfx {
                                           m_mem->read<std::uint32_t>(sh + 12), m_mem->read<std::uint32_t>(sh + 16));
                     const auto inputControl = m_mem->read<std::uint32_t>(sh + 8);
                     m_pixelPositionRegister = inputControl & 0x100 ? (inputControl >> 10) & 31 : 32;
+                    m_shaderColorMask = m_mem->read<std::uint32_t>(sh + 0x94);
+                    if (!m_shaderColorMask) // left unset by hand-built shaders: exports keep their numbers
+                        m_shaderColorMask = 0xFFFFFFFFu;
                     m_pixelInputSemantics.fill(255);
                     const auto inputCount = std::min(m_mem->read<std::uint32_t>(sh + 0x10), 32u);
                     m_pixelInputCount = inputCount ? inputCount : 4;
