@@ -364,7 +364,23 @@ namespace {
             std::array<Slot, std::size_t{1} << kSlotBits> m_slots{};
     };
     DisplayListTable g_displayLists;
-    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> g_fetchLayouts;
+    // Attribute layouts of the fetch shaders seen, by program address. Titles load other shaders
+    // over freed ones, so a layout holds only while memory has the microcode it came from.
+    struct FetchLayout {
+            std::vector<std::uint32_t> layout;
+            std::vector<std::uint8_t> microcode;
+            bool current(const Core::Interpreter &cpu, std::uint32_t program) const
+            {
+                const auto *bytes = cpu.m_memory.hostPtr(program, microcode.size());
+                return bytes && std::memcmp(bytes, microcode.data(), microcode.size()) == 0;
+            }
+            void remember(const Core::Interpreter &cpu, std::uint32_t program, std::size_t size)
+            {
+                const auto *bytes = size ? cpu.m_memory.hostPtr(program, size) : nullptr;
+                microcode.assign(bytes, bytes ? bytes + size : bytes);
+            }
+    };
+    std::unordered_map<std::uint32_t, FetchLayout> g_fetchLayouts;
 
     // Fetch shaders loaded from a title's shader archives never pass through GX2InitFetchShaderEx,
     // so rebuild their GX2AttribStream layout (location, buffer, offset, format, type, divisor,
@@ -514,11 +530,13 @@ namespace {
         c.callerLr = cpu.m_lr + Core::Memory::MemoryMap::ApplicationCode;
         if (type == Core::Gfx::Gx2Cmd::SetFetchShader && c.gpr[0]) {
             const auto program = cpu.m_memory.read<std::uint32_t>(c.gpr[0] + 0xC);
-            auto it = g_fetchLayouts.find(program);
-            if (it == g_fetchLayouts.end()) {
-                it = g_fetchLayouts.emplace(program, decodeFetchShader(cpu, c.gpr[0])).first;
+            const auto [it, inserted] = g_fetchLayouts.try_emplace(program);
+            auto &layout = it->second.layout;
+            if (inserted || !it->second.current(cpu, program)) {
+                layout = decodeFetchShader(cpu, c.gpr[0]);
+                it->second.remember(cpu, program, std::min(cpu.m_memory.read<std::uint32_t>(c.gpr[0] + 8), 0x10000u));
                 static const bool trace = std::getenv("WEMU_FETCH_TRACE") != nullptr;
-                if (trace && it->second.empty()) {
+                if (trace && layout.empty()) {
                     std::string words;
                     try {
                         const auto size = cpu.m_memory.read<std::uint32_t>(c.gpr[0] + 8);
@@ -530,12 +548,11 @@ namespace {
                     }
                 }
                 if (trace)
-                    for (std::size_t i = 0; i + 7 < it->second.size(); i += 8)
+                    for (std::size_t i = 0; i + 7 < layout.size(); i += 8)
                         Utils::Log::error("[FETCHDECODE] program={:08X} loc={} buf={} off={} fmt={:X} type={} mask={:08X} endian={}", program,
-                                          it->second[i], it->second[i + 1], it->second[i + 2], it->second[i + 3], it->second[i + 4],
-                                          it->second[i + 6], it->second[i + 7]);
+                                          layout[i], layout[i + 1], layout[i + 2], layout[i + 3], layout[i + 4], layout[i + 6], layout[i + 7]);
             }
-            c.payload = it->second;
+            c.payload = layout;
         }
         // Uniform data lives in stack/ring memory the game reuses immediately — copy it now.
         std::uint32_t ptr = 0, words = 0;
@@ -1628,7 +1645,8 @@ namespace {
         const auto count = std::min(cpu.m_gpr[5], 32u), streams = cpu.m_gpr[6];
         if (!shader || !program || (count && !streams))
             return;
-        auto &layout = g_fetchLayouts[program];
+        auto &entry = g_fetchLayouts[program];
+        auto &layout = entry.layout;
         layout.clear();
         for (std::uint32_t i = 0; i < count * 8; i++)
             layout.push_back(cpu.m_memory.read<std::uint32_t>(streams + i * 4));
@@ -1638,6 +1656,11 @@ namespace {
         cpu.m_memory.write<std::uint32_t>(shader + 8, alignUp(32 + count * 16, 0x100));
         cpu.m_memory.write<std::uint32_t>(shader + 0xC, program);
         cpu.m_memory.write<std::uint32_t>(shader + 0x10, count);
+        // No microcode is generated: mark the program so that a shader loaded over it is noticed.
+        constexpr std::uint32_t marker[]{0x57454D55, 0x46455443, 0x48534844, 0x5253303Au};
+        for (std::uint32_t i = 0; i < std::size(marker); ++i)
+            cpu.m_memory.write<std::uint32_t>(program + i * 4, marker[i]);
+        entry.remember(cpu, program, sizeof(marker));
         cpu.m_gpr[3] = 0;
     }
     void gx2_TempGpuVersion(Core::Interpreter &cpu) { cpu.m_gpr[3] = 2u; }

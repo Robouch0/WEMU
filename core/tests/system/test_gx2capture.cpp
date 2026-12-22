@@ -5184,3 +5184,172 @@ TEST_F(Gx2CaptureTest, CopyLinearVolumeSliceRespectsPitchAndDepth)
     EXPECT_EQ(cpu->m_memory.read<unsigned>(out + 8), 0x11225555u);
     EXPECT_EQ(cpu->m_memory.read<unsigned>(out + 12), 0x33445555u);
 }
+
+// An 8x8 color and depth scene drawn with small hand-assembled shaders.
+class Gx2SceneTest : public Gx2CaptureTest {
+    protected:
+        static constexpr unsigned COLOR = 0x28001000, DEPTH = 0x28002000, VS = 0x28003000, PS = 0x28004000, VS_CODE = 0x28005000,
+                                  PS_CODE = 0x28006000, VERTICES = 0x28008000, INDICES = 0x2800A000, INSTANCES = 0x2800B000, UNIFORMS = 0x2800C000;
+        static constexpr unsigned EXPORT = Core::Gfx::Latte::CF_EXP << 23, DONE = (Core::Gfx::Latte::CF_EXP_DONE << 23) | (1u << 21);
+        std::shared_ptr<Core::Gfx::VulkanRasterBackend> backend;
+
+        void SetUp() override
+        {
+            Gx2CaptureTest::SetUp();
+            if (std::getenv("WEMU_TEST_VULKAN") && Core::Gfx::SpirvCompiler::available())
+                backend = std::make_shared<Core::Gfx::VulkanRasterBackend>();
+        }
+        static void record(const char *name, std::initializer_list<unsigned> args)
+        {
+            unsigned r = 3;
+            for (const auto arg: args)
+                cpu->m_gpr[r++] = arg;
+            call(name);
+        }
+        static void code(unsigned address, const std::vector<unsigned> &words)
+        {
+            for (unsigned i = 0; i < words.size(); ++i)
+                cpu->m_memory.write<unsigned>(address + i * 4, std::byteswap(words[i]));
+        }
+        static void floats(unsigned address, std::initializer_list<float> values)
+        {
+            for (const auto value: values) {
+                cpu->m_memory.write<unsigned>(address, std::bit_cast<unsigned>(value));
+                address += 4;
+            }
+        }
+        // One ALU instruction: dst.dstChannel = op(a, b), closing its group.
+        static std::array<unsigned, 2> alu(unsigned op, unsigned dst, unsigned channel, unsigned a, unsigned aChannel, unsigned b = 0,
+                                           unsigned bChannel = 0)
+        {
+            return {(1u << 31) | a | (aChannel << 10) | (b << 13) | (bChannel << 23), 16u | (op << 7) | (dst << 21) | (channel << 29)};
+        }
+        // Runs the ALU instructions, then exports R1 as the position and `parameter` as parameter 0.
+        static std::vector<unsigned> vertexProgram(std::initializer_list<std::array<unsigned, 2>> instructions, unsigned parameter)
+        {
+            std::vector<unsigned> words;
+            if (instructions.size())
+                words = {3, (8u << 26) | (unsigned(instructions.size() - 1) << 18)};
+            words.insert(words.end(), {60u | (1u << 13) | (1u << 15), EXPORT | 0x688u, (2u << 13) | (parameter << 15), DONE | 0x688u});
+            for (const auto &instruction: instructions)
+                words.insert(words.end(), instruction.begin(), instruction.end());
+            return words;
+        }
+        void header(unsigned address, unsigned offset, unsigned program, unsigned words)
+        {
+            for (unsigned i = 0; i < 0x200; i += 4)
+                cpu->m_memory.write<unsigned>(address + i, 0);
+            cpu->m_memory.write<unsigned>(address + offset, words * 4);
+            cpu->m_memory.write<unsigned>(address + offset + 4, program);
+        }
+        void begin(const std::vector<unsigned> &vertex, const std::vector<unsigned> &pixel, unsigned attributes)
+        {
+            header(VS, 0xD0, VS_CODE, unsigned(vertex.size()));
+            header(PS, 0xA4, PS_CODE, unsigned(pixel.size()));
+            cpu->m_memory.write<unsigned>(VS + 0x40, attributes);
+            for (unsigned i = 0; i < attributes; ++i)
+                cpu->m_memory.write<unsigned>(VS + 0x44 + i * 4, i);
+            cpu->m_memory.write<unsigned>(VS + 0xC, 1);
+            cpu->m_memory.write<unsigned>(VS + 0x10, 0xFFFFFF00);
+            cpu->m_memory.write<unsigned>(PS + 0x10, 1);
+            code(VS_CODE, vertex);
+            code(PS_CODE, pixel);
+            surface(COLOR, 0x28040000, 8 * 8 * 4, 8, 8, 8, 1);
+            surface(DEPTH, 0x28050000, 8 * 8 * 4, 8, 8, 8, 1);
+            cpu->m_memory.write<unsigned>(DEPTH + 0x14, 0x80E);
+            target();
+        }
+        void target()
+        {
+            Core::Gfx::gx2Stream().clear();
+            for (unsigned c = 1; c <= 4; ++c)
+                cpu->m_fpr[c] = 0;
+            record("GX2ClearColor", {COLOR});
+            record("GX2SetColorBuffer", {COLOR, 0});
+            record("GX2SetColorControl", {0xCC, 0, 0, 1});
+            cpu->m_fpr[1] = cpu->m_fpr[2] = cpu->m_fpr[5] = 0;
+            cpu->m_fpr[3] = cpu->m_fpr[4] = 8;
+            cpu->m_fpr[6] = 1;
+            record("GX2SetViewport", {});
+            record("GX2SetScissor", {0, 0, 8, 8});
+            record("GX2SetVertexShader", {VS});
+            record("GX2SetPixelShader", {PS});
+            // With c8 and c9 null, the reference takes a vertex at the exact center of the screen
+            // for a lost projection. No program here reads them.
+            for (unsigned i = 0; i < 4; ++i)
+                cpu->m_memory.write<unsigned>(UNIFORMS + i * 4, std::bit_cast<unsigned>(1.f));
+            record("GX2SetVertexUniformReg", {32, 4, UNIFORMS});
+        }
+        static void fetch(std::initializer_list<std::uint32_t> layout)
+        {
+            Core::Gfx::Gx2Command command{Core::Gfx::Gx2Cmd::SetFetchShader};
+            command.payload = std::vector<std::uint32_t>(layout);
+            Core::Gfx::gx2Stream().push(command);
+        }
+        static void present()
+        {
+            record("GX2CopyColorBufferToScanBuffer", {COLOR, 1});
+            Core::Gfx::gx2Stream().push(Core::Gfx::Gx2Command{Core::Gfx::Gx2Cmd::SwapScanBuffers});
+        }
+        static std::array<unsigned, 3> pixel(const Core::Gfx::Gx2Replayer &replayer, unsigned x, unsigned y)
+        {
+            const auto offset = scanOffset(x, y, 8, 8);
+            const auto &frame = replayer.framebuffer();
+            return {frame[offset], frame[offset + 1], frame[offset + 2]};
+        }
+        // Replays the recorded frame on the CPU, checks that the GPU draws the same, and returns the CPU's.
+        std::unique_ptr<Core::Gfx::Gx2Replayer> replayBoth(unsigned draws)
+        {
+            using namespace Core::Gfx;
+            auto reference = std::make_unique<Gx2Replayer>();
+            reference->replay(gx2Stream(), &cpu->m_memory);
+            if (backend) {
+                const auto before = backend->completedDraws();
+                Gx2Replayer native;
+                native.setRasterBackend(backend);
+                native.setNativeVerificationInterval(0);
+                native.replay(gx2Stream(), &cpu->m_memory);
+                EXPECT_EQ(backend->completedDraws(), before + draws) << backend->lastError();
+                EXPECT_EQ(native.framebuffer(), reference->framebuffer());
+            }
+            return reference;
+        }
+};
+
+TEST_F(Gx2SceneTest, FetchShadersLoadedOverFreedOnesReplaceTheirLayout)
+{
+    using namespace Core::Gfx;
+    constexpr unsigned FETCH = 0x28020000, PROGRAM = 0x28021000, STREAMS = 0x28022000;
+    // Semantic 0 from buffer 0: four 16-bit floats, or two 32-bit floats.
+    const auto microcode = [](unsigned dataFormat, unsigned endian) {
+        return std::vector<unsigned>{2,
+                                     (1u << 31) | (Latte::CF_VTX << 23),
+                                     0,
+                                     (1u << 31) | (Latte::CF_RETURN << 23),
+                                     1u | (160u << 8),
+                                     (1u << 12) | (2u << 15) | (3u << 18) | (dataFormat << 22),
+                                     endian << 16,
+                                     0};
+    };
+    const auto format = [&] {
+        gx2Stream().clear();
+        record("GX2SetFetchShader", {FETCH});
+        const auto &payload = gx2Stream().commands().back().payload;
+        return payload.size() == 8 ? payload[3] & 0xFF : ~0u;
+    };
+    header(FETCH, 8, 0, 8);
+    cpu->m_memory.write<unsigned>(FETCH + 0xC, PROGRAM);
+    code(PROGRAM, microcode(0x20, 1));
+    EXPECT_EQ(format(), 0x0Fu);
+    EXPECT_EQ(format(), 0x0Fu);
+    code(PROGRAM, microcode(0x1E, 2));
+    EXPECT_EQ(format(), 0x0Du);
+    // A shader built by the library over a loaded one, and the reverse.
+    const std::array<std::uint32_t, 8> stream{0, 0, 0, 0x813, 0, 0, 0x00010203, 3};
+    for (unsigned i = 0; i < stream.size(); ++i)
+        cpu->m_memory.write<unsigned>(STREAMS + i * 4, stream[i]);
+    record("GX2InitFetchShaderEx", {FETCH, PROGRAM, 1, STREAMS, 0, 0});
+    EXPECT_EQ(format(), 0x13u);
+    code(PROGRAM, microcode(0x1E, 2));
+    EXPECT_EQ(format(), 0x0Du);
+}
