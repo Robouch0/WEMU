@@ -1384,6 +1384,62 @@ TEST(VulkanRasterBackendTest, ArrayLayersMixResidentAndCpuVersions)
     EXPECT_EQ(backend.assembledTextureHits(), 3u);
 }
 
+TEST(VulkanRasterBackendTest, ExplicitLodTexelOffsetsMoveBySampledLevelTexels)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN") || !SpirvCompiler::available())
+        GTEST_SKIP();
+    // Two layers of a 4x4 and a 2x2 level: red is the column, green the row, blue the layer, alpha the level.
+    const auto level = [](unsigned size, unsigned layer, unsigned mip) {
+        std::vector<std::uint8_t> bytes;
+        for (unsigned y = 0; y < size; ++y)
+            for (unsigned x = 0; x < size; ++x)
+                bytes.insert(bytes.end(), {std::uint8_t(x * 40), std::uint8_t(y * 40), std::uint8_t(layer * 40), std::uint8_t(mip * 40)});
+        return std::make_shared<RasterReadback>(bytes.size(), [bytes] { return bytes; });
+    };
+    VulkanRasterBackend backend(true, true);
+    const std::array types{TextureType::TwoDArray};
+    const auto bits = [](int halves) { return unsigned(halves) & 31u; };
+    const auto sample = [&](unsigned op, std::array<int, 3> halfTexels, std::array<float, 4> coords) {
+        const auto offsets = bits(halfTexels[0]) | bits(halfTexels[1]) << 5 | bits(halfTexels[2]) << 10;
+        const auto shader = lowerFragmentShader(*decodeProgram({2, 1u << 23, 0, (0x28u << 23) | (1u << 21) | 0x688u, op, 0x30000000u | (0x688u << 9),
+                                                                (1u << 23) | (2u << 26) | (3u << 29) | offsets, 0}),
+                                                types);
+        EXPECT_TRUE(shader) << shader.error;
+        if (!shader)
+            return std::array<int, 4>{-1, -1, -1, -1};
+        RasterDraw::Texture texture{shader.textures[0], 4, 4, {}, [](unsigned, unsigned) -> std::array<float, 4> {
+                                        throw std::runtime_error("Layers must not be sampled on the CPU");
+                                    }};
+        texture.renderedLayers = {level(4, 0, 0), level(4, 1, 0), level(2, 0, 1), level(2, 1, 1)};
+        texture.layers = 2;
+        texture.renderedLevels = 2;
+        texture.sourceMipCount = 2;
+        texture.unorm8Pitch = 4;
+        texture.unorm8Map = 0x00010203;
+        texture.sampler.regs[0] = 2u | (2u << 3) | (1u << 17); // clamped, point filters and mips
+        texture.sampler.regs[1] = 1023u << 10;
+        std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {8, 0, {}}, {0, 8, {}}}};
+        for (auto &vertex: vertices)
+            vertex.inputs[0] = coords;
+        std::vector<std::uint8_t> target(4 * 4 * 4);
+        RasterDraw draw{shader, vertices, {}, {&texture, 1}, target, 4, 4, 4, {0, 0, 4, 4}, 15, {}};
+        auto result = backend.renderDeferred(draw);
+        EXPECT_TRUE(result) << backend.lastError();
+        if (!result)
+            return std::array<int, 4>{-1, -1, -1, -1};
+        result->resolve();
+        return std::array<int, 4>{result->rgba[0] / 40, result->rgba[1] / 40, result->rgba[2] / 40, result->rgba[3] / 40};
+    };
+    using Texel = std::array<int, 4>;
+    EXPECT_EQ(sample(0x11, {0, 0, 0}, {.375f, .375f, 0, 0}), (Texel{1, 1, 0, 0}));
+    EXPECT_EQ(sample(0x11, {2, 0, 0}, {.375f, .375f, 0, 0}), (Texel{2, 1, 0, 0}));
+    EXPECT_EQ(sample(0x11, {-2, 4, 0}, {.375f, .375f, 0, 0}), (Texel{0, 3, 0, 0}));
+    EXPECT_EQ(sample(0x11, {2, 0, 0}, {.25f, .25f, 1, 1}), (Texel{1, 0, 1, 1})); // half the texture at the 2x2 level
+    EXPECT_EQ(sample(0x11, {0, 2, 0}, {.25f, .25f, 0, 9}), (Texel{0, 1, 0, 1})); // past the last level
+    EXPECT_EQ(sample(0x13, {2, -2, 2}, {.375f, .375f, 0, 1}), (Texel{2, 0, 1, 0})); // SAMPLE_LZ ignores the LOD
+}
+
 TEST(VulkanRasterBackendTest, RenderedArraysAreAssembledOncePerSourceVersion)
 {
     using namespace Core::Gfx;
@@ -2760,7 +2816,7 @@ TEST(LatteLoweringTest, RejectsTextureStateThatNeedsAdditionalRuntimeSemantics)
     const auto supported = lowerFragmentShader(*decodeProgram(base));
     ASSERT_TRUE(supported) << supported.error;
     EXPECT_FALSE(supported.requiresBaseLevelOnly);
-    for (const auto [word, bit]: {std::pair{1u, 7u}, std::pair{4u, 23u}, std::pair{5u, 7u}, std::pair{6u, 0u}}) {
+    for (const auto [word, bit]: {std::pair{1u, 7u}, std::pair{4u, 23u}, std::pair{5u, 7u}}) {
         auto words = base;
         words[word] |= 1u << bit;
         const auto rejected = lowerFragmentShader(*decodeProgram(words));
@@ -2768,6 +2824,14 @@ TEST(LatteLoweringTest, RejectsTextureStateThatNeedsAdditionalRuntimeSemantics)
         EXPECT_TRUE(rejected.source.empty());
         EXPECT_TRUE(rejected.textures.empty());
         EXPECT_FALSE(rejected.requiresBaseLevelOnly);
+    }
+    // Texel offsets need the sampled level's size: known with an explicit LOD, not from derivatives.
+    for (const auto op: {0x0Fu, 0x10u}) {
+        auto offset = base;
+        offset[4] = op;
+        EXPECT_TRUE(lowerFragmentShader(*decodeProgram(offset))) << "op=" << op;
+        offset[6] |= 1u;
+        EXPECT_FALSE(lowerFragmentShader(*decodeProgram(offset))) << "op=" << op;
     }
     auto unnormalized = base;
     unnormalized[5] &= ~(1u << 28);

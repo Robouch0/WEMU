@@ -885,8 +885,11 @@ namespace Core::Gfx::Latte {
                         comparisonSamples |= compare;
                         // 0x06: GET_COMP_TEX_LOD.
                         const bool lodQuery = texOp == 0x06;
+                        // Texel offsets (5-bit signed, one fraction bit) apply at the level an explicit LOD selects.
+                        const bool texelOffsets = (t2 & 0x7FFF) != 0;
                         if ((texOp != 0x0F && texOp != 0x10 && texOp != 0x11 && texOp != 0x13 && !compare && !lodQuery) || (t0 & ~tex0Mask) ||
-                            (t1 & ~tex1Mask) || (t1 & 0x30000000) != 0x30000000 || (t2 & 0x7FFF))
+                            (t1 & ~tex1Mask) || (t1 & 0x30000000) != 0x30000000 ||
+                            (texelOffsets && (vertexStage || (texOp != 0x11 && texOp != 0x13))))
                             throw std::runtime_error(std::format("unsupported texture instruction: cf={} slot={} op={} words={:08X},{:08X},{:08X}",
                                                                  cf / 2, i, texOp, t0, t1, t2));
                         if (texOp == 0x10 || texOp == 0x0F || texOp == 0x18)
@@ -931,11 +934,20 @@ namespace Core::Gfx::Latte {
                             throw std::runtime_error("cube gather/depth-compare sampling not yet supported");
                         if (volume && (compare || texOp == 0x0F || texOp == 0x11))
                             throw std::runtime_error("3D gather/depth-compare/mip sampling not yet supported");
+                        if (texelOffsets && (cube || volume))
+                            throw std::runtime_error("cube/3D texel offsets not yet supported");
+                        const auto texelOffset = [&](unsigned shift) { return float(std::int32_t(((t2 >> shift) & 31u) << 27) >> 27) * .5f; };
+                        if (texelOffsets)
+                            coords = std::format(
+                                    "offsetTexelsReference(vec2({}),vec2({:.1f},{:.1f}),textureSize(tex{},{}).xy)", coords, texelOffset(0),
+                                    texelOffset(5), binding->binding,
+                                    texOp == 0x11 ? std::format("offsetLevelReference({},textureQueryLevels(tex{}))", lod, binding->binding) : "0");
                         const auto planar = coords;
                         if (volume)
                             coords += std::format(",{}", select(reg, (t2 >> 26) & 7));
                         if (array)
-                            coords += std::format(",arrayLayerReference({},textureSize(tex{},0).z)", select(reg, (t2 >> 26) & 7), binding->binding);
+                            coords += std::format(",arrayLayerReference({}{},textureSize(tex{},0).z)", select(reg, (t2 >> 26) & 7),
+                                                  texelOffset(10) != 0 ? std::format("+({:.1f})", texelOffset(10)) : "", binding->binding);
                         if (lodQuery) {
                             // x: the computed LOD relative to the base level, before clamping; y: the
                             // level it selects (GLSL's textureQueryLod returns them in the other order).
@@ -1281,6 +1293,9 @@ namespace Core::Gfx::Latte {
                             "return vec4(-y,x<0.0?z:-z,x*2.0,x<0.0?1.0:0.0); }\n"
                             "float arrayLayerReference(float x,int layers) { float v=clamp(x,0.0,float(layers-1)); "
                             "return floor(v)+step(0.5,fract(v)); }\n"
+                            "int offsetLevelReference(float lod,int levels) { "
+                            "return (floatBitsToUint(lod)&0x7f800000u)==0x7f800000u ? 0 : int(clamp(floor(lod+0.5),0.0,float(levels-1))); }\n"
+                            "vec2 offsetTexelsReference(vec2 uv,vec2 offset,ivec2 size) { return uv+offset/vec2(size); }\n"
                             "float clampReference(float x) { return isnan(x) ? 0.0 : clamp(x,0.0,1.0); }\n"
                             "float minReference(float a,float b) { return isnan(a) ? b : isnan(b) ? a : min(a,b); }\n"
                             "float maxReference(float a,float b) { return isnan(a) ? b : isnan(b) ? a : max(a,b); }\n"
@@ -1558,7 +1573,7 @@ vec3 cubeDirectionReference(vec3 coord) {
                         if (op != 0x0E && op != 0x0F && op != 0x10 && op != 0x11 && op != 0x13 && op != 0x18 && op != 0x1B)
                             return false;
                         if ((words[offset] & ~(31u | (255u << 8) | (127u << 16))) || (words[offset + 1] & ~(127u | (0xFFFu << 9) | (15u << 28))) ||
-                            (words[offset + 2] & 0x7FFF))
+                            ((words[offset + 2] & 0x7FFF) && op != 0x11 && op != 0x13))
                             return false;
                     }
                     program.words[cf] = 0;
