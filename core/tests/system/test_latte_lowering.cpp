@@ -1375,7 +1375,7 @@ TEST(VulkanRasterBackendTest, ArrayLayersMixResidentAndCpuVersions)
         blue[i * 4 + 1] = 0;
         blue[i * 4 + 2] = 255;
     }
-    texture.renderedLayers[1] = std::make_shared<RasterReadback>(blue.size(), [blue] { return blue; });
+    texture.renderedLayers = {resident->readback, std::make_shared<RasterReadback>(blue.size(), [blue] { return blue; })};
     auto changed = backend.renderDeferred(draw);
     ASSERT_TRUE(changed) << backend.lastError();
     changed->resolve();
@@ -1499,6 +1499,76 @@ TEST(VulkanRasterBackendTest, RenderedArraysAreAssembledOncePerSourceVersion)
     EXPECT_EQ(sample(0), (std::array<std::uint8_t, 4>{0, 0, 255, 255}));
     EXPECT_EQ(backend.residentTextureCopies(), 2u);
     EXPECT_EQ(backend.assembledTextureHits(), 1u);
+}
+
+TEST(VulkanRasterBackendTest, ChangedLayersRefreshTheAssembledArrayInPlace)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN") || !SpirvCompiler::available())
+        GTEST_SKIP();
+    const auto fill = lowerFragmentShader(*decodeProgram({0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(fill) << fill.error;
+    // SAMPLE_LZ from r0.xy, layer r0.z.
+    const std::array types{TextureType::TwoDArray};
+    const auto shader = lowerFragmentShader(
+            *decodeProgram({2, 1u << 23, 0, (0x28u << 23) | (1u << 21) | 0x688u, 0x13u, 0x30000000u | (0x688u << 9), (1u << 23) | (2u << 26), 0}),
+            types);
+    ASSERT_TRUE(shader) << shader.error;
+    VulkanRasterBackend backend(true, true);
+    const auto produce = [&](float red, std::shared_ptr<RasterReadback> previous) {
+        std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {8, 0, {}}, {0, 8, {}}}};
+        for (auto &vertex: vertices)
+            vertex.inputs[0] = {red, 0, 0, 1};
+        std::vector<std::uint8_t> target(4 * 4 * 4);
+        RasterDraw draw{fill, vertices, {}, {}, target, 4, 4, 4, {0, 0, 4, 4}, 15, {}};
+        draw.renderedTarget = std::move(previous);
+        draw.supersedesTarget = true;
+        auto result = backend.renderDeferred(draw);
+        return result ? result->readback : nullptr;
+    };
+    RasterDraw::Texture texture{shader.textures[0], 4, 4, {}, [](unsigned, unsigned) -> std::array<float, 4> {
+                                    throw std::runtime_error("Array layers must not be sampled on the CPU");
+                                }};
+    texture.layers = 4;
+    texture.unorm8Pitch = 4;
+    texture.unorm8Map = 0x00010203;
+    texture.sampler.regs[0] = 2u | (2u << 3);
+    std::array<std::shared_ptr<RasterReadback>, 4> layers;
+    for (unsigned i = 0; i < 4; ++i)
+        ASSERT_TRUE(layers[i] = produce(float(i) * .2f, nullptr)) << backend.lastError();
+    // Draws stay queued: the ones before a refresh must still see the previous layers.
+    std::vector<std::pair<std::optional<RasterResult>, unsigned>> results;
+    const auto sample = [&](unsigned layer, unsigned expected) {
+        std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {8, 0, {}}, {0, 8, {}}}};
+        for (auto &vertex: vertices)
+            vertex.inputs[0] = {.5f, .5f, float(layer), 0};
+        std::vector<std::uint8_t> target(4 * 4 * 4);
+        RasterDraw draw{shader, vertices, {}, {&texture, 1}, target, 4, 4, 4, {0, 0, 4, 4}, 15, {}};
+        results.emplace_back(backend.renderDeferred(draw), expected);
+    };
+    texture.renderedLayers = {layers[0], layers[1], layers[2], layers[3]};
+    for (unsigned i = 0; i < 4; ++i)
+        sample(i, i * 51);
+    layers[2] = produce(1, layers[2]);
+    ASSERT_TRUE(layers[2]) << backend.lastError();
+    texture.renderedLayers = {layers[0], layers[1], layers[2], layers[3]};
+    for (unsigned i = 0; i < 4; ++i)
+        sample(i, i == 2 ? 255 : i * 51);
+    EXPECT_EQ(backend.assembledTextureRefreshes(), 1u); // three of four layers were kept
+    // An array sharing only one layer keeps its own copy.
+    std::array<std::shared_ptr<RasterReadback>, 3> others;
+    for (auto &other: others)
+        ASSERT_TRUE(other = produce(.6f, nullptr)) << backend.lastError();
+    texture.renderedLayers = {others[0], others[1], others[2], layers[3]};
+    sample(0, 153);
+    texture.renderedLayers = {layers[0], layers[1], layers[2], layers[3]};
+    sample(0, 0);
+    EXPECT_EQ(backend.assembledTextureRefreshes(), 1u);
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        ASSERT_TRUE(results[i].first) << backend.lastError();
+        results[i].first->resolve();
+        EXPECT_NEAR(int(results[i].first->rgba[0]), int(results[i].second), 1) << i;
+    }
 }
 
 TEST(RasterReadbackTest, MaterializesOnceAndRejectsIncompleteResults)
@@ -3827,6 +3897,53 @@ TEST(ColorTargetTest, HalfFloatsRoundToNearestEvenAndKeepSpecialValues)
     writeFloatColor(bytes.data(), {2.5f, -.75f, 1000.f, .125f}, 0b1011, ColorFormat::RGBA16Float);
     EXPECT_EQ(readFloatColor(bytes.data(), ColorFormat::RGBA16Float), (std::array{2.5f, -.75f, 0.f, .125f}));
     EXPECT_EQ(readFloatColor(bytes.data(), ColorFormat::RG16Float), (std::array{2.5f, -.75f, 0.f, 1.f}));
+}
+
+TEST(ColorTargetTest, Unorm16ChannelsKeepSixteenBits)
+{
+    using namespace Core::Gfx;
+    EXPECT_EQ(colorFormat(5), ColorFormat::R16Unorm);
+    EXPECT_EQ(colorFormat(0xF), ColorFormat::RG16Unorm);
+    EXPECT_EQ(colorFormat(0x1F), ColorFormat::RGBA16Unorm);
+    EXPECT_EQ(colorElementBytes(ColorFormat::R16Unorm), 2u);
+    EXPECT_EQ(colorElementBytes(ColorFormat::RG16Unorm), 4u);
+    EXPECT_EQ(colorElementBytes(ColorFormat::RGBA16Unorm), 8u);
+    std::array<std::uint8_t, 8> bytes{};
+    for (const unsigned word: {0u, 1u, 255u, 256u, 0x1234u, 0x8000u, 0xFFFEu, 0xFFFFu}) {
+        writeFloatColor(bytes.data(), {float(word) / 65535.f, 0, 0, 0}, 1, ColorFormat::R16Unorm);
+        EXPECT_EQ(unsigned(bytes[0]) | unsigned(bytes[1]) << 8, word);
+        EXPECT_FLOAT_EQ(readFloatColor(bytes.data(), ColorFormat::R16Unorm)[0], float(word) / 65535.f);
+    }
+    writeFloatColor(bytes.data(), {-1.f, 2.f, std::numeric_limits<float>::quiet_NaN(), .5f}, 0b0111, ColorFormat::RGBA16Unorm);
+    EXPECT_EQ(readFloatColor(bytes.data(), ColorFormat::RGBA16Unorm), (std::array{0.f, 1.f, 0.f, 0.f})); // clamped; alpha is masked
+    EXPECT_EQ(readFloatColor(bytes.data(), ColorFormat::RG16Unorm), (std::array{0.f, 1.f, 0.f, 1.f}));
+}
+
+TEST(VulkanPointsTest, Unorm16TargetsKeepSixteenBits)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(shader) << shader.error;
+    std::array<RasterDraw::Vertex, 1> point{{{.5f, .5f, {}}}};
+    point[0].inputs[0] = {4660.f / 65535.f, 2.f, -1.f, 257.f / 65535.f}; // the first and last do not fit in 8 bits
+    for (const auto format: {ColorFormat::R16Unorm, ColorFormat::RG16Unorm, ColorFormat::RGBA16Unorm}) {
+        SCOPED_TRACE(int(format));
+        const auto bytes = colorElementBytes(format);
+        std::vector<std::uint8_t> target(2 * bytes);
+        RasterDraw draw{shader, point, {}, {}, target, 2, 1, 2, {0, 0, 2, 1}, 15, {}};
+        draw.topology = RasterDraw::Topology::Points;
+        draw.colorFormat = format;
+        VulkanRasterBackend backend(true, true);
+        auto result = backend.renderDeferred(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        result->resolve();
+        ASSERT_EQ(result->rgba.size(), target.size());
+        const std::array<unsigned, 4> expected{4660, 65535, 0, 257};
+        for (unsigned c = 0; c < bytes / 2; ++c)
+            EXPECT_EQ(unsigned(result->rgba[c * 2]) | unsigned(result->rgba[c * 2 + 1]) << 8, expected[c]) << c;
+    }
 }
 
 TEST(VulkanPointsTest, HalfFloatTargetsKeepHdrValuesAndSampleBack)

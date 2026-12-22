@@ -38,6 +38,8 @@ namespace Core::Gfx {
             std::uint64_t residentVertexHits() const noexcept;
             // Draws that sampled a rendered array, cube or mip chain copied by an earlier draw.
             std::uint64_t assembledTextureHits() const noexcept;
+            // Assembled arrays updated in place: only the layers rendered since were copied again.
+            std::uint64_t assembledTextureRefreshes() const noexcept;
             // Split passes rendered as extra attachments of the draw's last pass.
             std::uint64_t fusedColorPasses() const noexcept;
             std::uint64_t directTextureBindings() const noexcept;

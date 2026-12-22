@@ -204,14 +204,26 @@ namespace Core::Gfx {
                    : format == ColorFormat::R16Float       ? VK_FORMAT_R16_SFLOAT
                    : format == ColorFormat::RG16Float      ? VK_FORMAT_R16G16_SFLOAT
                    : format == ColorFormat::RGBA16Float    ? VK_FORMAT_R16G16B16A16_SFLOAT
+                   : format == ColorFormat::R16Unorm       ? VK_FORMAT_R16_UNORM
+                   : format == ColorFormat::RG16Unorm      ? VK_FORMAT_R16G16_UNORM
+                   : format == ColorFormat::RGBA16Unorm    ? VK_FORMAT_R16G16B16A16_UNORM
                                                            : VK_FORMAT_R8G8B8A8_UNORM;
         }
         unsigned imageElementBytes(VkFormat format)
         {
-            return format == VK_FORMAT_R32G32B32A32_SFLOAT                                            ? 16u
-                   : format == VK_FORMAT_R32G32_SFLOAT || format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u
-                   : format == VK_FORMAT_R16_SFLOAT                                               ? 2u
-                                                                                                  : 4u;
+            switch (format) {
+                case VK_FORMAT_R32G32B32A32_SFLOAT:
+                    return 16;
+                case VK_FORMAT_R32G32_SFLOAT:
+                case VK_FORMAT_R16G16B16A16_SFLOAT:
+                case VK_FORMAT_R16G16B16A16_UNORM:
+                    return 8;
+                case VK_FORMAT_R16_SFLOAT:
+                case VK_FORMAT_R16_UNORM:
+                    return 2;
+                default:
+                    return 4;
+            }
         }
         VkFormat blockVkFormat(TextureBlockFormat format)
         {
@@ -472,7 +484,7 @@ namespace Core::Gfx {
                 std::string deviceName;
                 bool discrete{}; // separate VRAM: host-visible memory sits across PCIe
                 std::uint64_t readbackTransfers{}, residentTextureCopies{}, directTextureBindings{}, directTextureBytes{}, residentVertexHits{},
-                        assembledTextureHits{}, fusedColorPasses{};
+                        assembledTextureHits{}, assembledTextureRefreshes{}, fusedColorPasses{};
                 bool independentBlend{}; // attachments of one pass may blend and mask differently
                 std::uint64_t targetUploadTransfers{}, targetCopyTransfers{}, fullOverwriteDraws{}, targetClears{}, depthClears{};
                 std::uint64_t pipelineCreations{};
@@ -1266,6 +1278,37 @@ void main() {
                 }
         };
 
+        // The layers of a RenderedLayers list as direct draws use them: resident images at a fixed
+        // version, or null with the bytes of the layer's CPU version.
+        struct LayerSet {
+                const Context *context{};
+                unsigned width{}, height{}, layers{}, pitch{};
+                VkFormat format{};
+                std::vector<std::shared_ptr<ColorImage>> images;
+                std::vector<std::uint64_t> versions;
+                std::vector<std::shared_ptr<const void>> owners; // images, or the readbacks holding `bytes`
+                std::vector<std::span<const std::uint8_t>> bytes;
+                std::vector<std::size_t> pitches; // of `bytes` rows
+                // Copies assembled from this set, one per view of it. Only used while recording.
+                struct Assembled {
+                        VkComponentMapping components{};
+                        unsigned view{};
+                        std::weak_ptr<void> image;
+                        std::uint64_t content{};
+                };
+                mutable std::vector<Assembled> assembled;
+
+                bool current(const Context *owner, unsigned w, unsigned h, unsigned count, unsigned rowPitch, VkFormat layerFormat) const
+                {
+                    if (context != owner || width != w || height != h || layers != count || pitch != rowPitch || format != layerFormat)
+                        return false;
+                    for (std::size_t i = 0; i < images.size(); ++i)
+                        if (images[i] && images[i]->version != versions[i])
+                            return false;
+                    return true;
+                }
+        };
+
         class DrawResources : public std::enable_shared_from_this<DrawResources> {
             public:
                 struct Texture {
@@ -1287,23 +1330,12 @@ void main() {
                         VkSamplerMipmapMode mipFilter{VK_SAMPLER_MIPMAP_MODE_NEAREST};
                         float minLod{}, maxLod{}, lodBias{};
                         std::shared_ptr<ColorImage> rendered;
-                        // Levels x layers for direct draws: resident images, or null with the layer's CPU
-                        // bytes (rows of layerPitches bytes) in layerBytes.
-                        std::vector<std::shared_ptr<ColorImage>> renderedLayers;
-                        // Versions sampled, fixed when the draw is queued: later draws advance the
-                        // images' own counters before this one is recorded.
+                        // Levels x layers for direct draws.
+                        std::shared_ptr<const LayerSet> layerSet;
+                        // Version sampled, fixed when the draw is queued: later draws advance the
+                        // image's own counter before this one is recorded.
                         std::uint64_t renderedVersion{};
-                        std::vector<std::uint64_t> layerVersions;
-                        void captureVersions()
-                        {
-                            renderedVersion = rendered ? rendered->version : 0;
-                            layerVersions.clear();
-                            for (const auto &layer: renderedLayers)
-                                layerVersions.push_back(layer ? layer->version : 0);
-                        }
-                        std::vector<std::shared_ptr<const void>> layerOwners; // immutable CPU readback versions, parallel to renderedLayers
-                        std::vector<std::span<const std::uint8_t>> layerBytes;
-                        std::vector<std::size_t> layerPitches;
+                        void captureVersion() { renderedVersion = rendered ? rendered->version : 0; }
                         unsigned renderedLevels{1};
                         unsigned levelCount() const { return std::max(unsigned(mips.size() + 1), renderedLevels); }
                         std::shared_ptr<const void> snapshotOwner;
@@ -1343,6 +1375,8 @@ void main() {
                                                    : format == VK_FORMAT_R32G32_SFLOAT       ? 8
                                                    : format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8
                                                    : format == VK_FORMAT_R16_SFLOAT          ? 2
+                                                   : format == VK_FORMAT_R16_UNORM           ? 2
+                                                   : format == VK_FORMAT_R16G16B16A16_UNORM  ? 8
                                                                                              : 4;
                             return std::size_t(width) * bytes;
                         }
@@ -3062,7 +3096,7 @@ void main() {
                 RasterResult queue(std::shared_ptr<QueuedDraw> queued)
                 {
                     for (auto &texture: queued->textures)
-                        texture.captureVersions();
+                        texture.captureVersion();
                     const auto &split = queued->draw->split;
                     // Another draw, or a pass out of sequence: the held passes render on their own.
                     if (!held.empty() && (!queued->fusedFragment || split.index != held.size() || queued->fusedFragment != held.back()->fusedFragment ||
@@ -3517,12 +3551,9 @@ void main() {
                     }();
                     for (std::size_t i = 0; i < in.textures.size(); ++i) {
                         const auto &texture = in.textures[i];
-                        if (!texture.renderedLayers.empty()) {
+                        if (texture.layerSet) {
                             sources[i] = Source::Copy;
                             assembled[i] = findAssembled(texture);
-                            if (!assembled[i])
-                                for (const auto bytes: texture.layerBytes)
-                                    reserve(bytes.size());
                             continue;
                         }
                         if (texture.rendered) {
@@ -3546,6 +3577,25 @@ void main() {
                         }
                         sources[i] = Source::Private;
                         reserve(texture.bytes());
+                    }
+                    // Assembled arrays this draw must refresh: start from the superseded copy of the
+                    // same array, once every copy the draw samples as is has been set aside.
+                    std::vector<AssembledBase> bases(in.textures.size());
+                    for (std::size_t i = 0; i < in.textures.size(); ++i) {
+                        const auto &texture = in.textures[i];
+                        if (!texture.layerSet || assembled[i])
+                            continue;
+                        // Another binding of the same view samples the copy made for the first one.
+                        const auto key = assembledKey(texture);
+                        bool repeated = false;
+                        for (std::size_t j = 0; !repeated && j < i; ++j)
+                            repeated = in.textures[j].layerSet && !assembled[j] && assembledKey(in.textures[j]) == key;
+                        if (repeated)
+                            continue;
+                        bases[i] = takeAssembledBase(texture, assembled);
+                        for (std::size_t layer = 0; layer < texture.layerSet->bytes.size(); ++layer)
+                            if (!bases[i].keeps(layer))
+                                reserve(texture.layerSet->bytes[layer].size());
                     }
 
                     // A draw recording no transfer or layout change, into the attachments of the render
@@ -3654,10 +3704,10 @@ void main() {
                                     ++context.assembledTextureHits;
                                     break;
                                 }
-                                const auto key = sources[i] == Source::Copy ? assembledKey(texture) : std::nullopt;
-                                auto scratch = scratchTexture(texture);
+                                auto scratch = bases[i].image ? bases[i].image : scratchTexture(texture);
+                                ++scratch->content;
                                 if (sources[i] == Source::Copy)
-                                    copyRendered(command, texture, *scratch, [&](std::span<const std::uint8_t> bytes) {
+                                    copyRendered(command, texture, *scratch, bases[i], [&](std::span<const std::uint8_t> bytes) {
                                         return std::pair{segment.buffer, pushUpload(bytes.data(), bytes.size(), 0)};
                                     });
                                 else {
@@ -3666,35 +3716,14 @@ void main() {
                                     uploadTexels(command, texture, scratch->image, segment.buffer, offset, true);
                                 }
                                 imageInfos[i].imageView = scratch->view;
-                                if (key) {
-                                    if (assembledTextures.size() >= 64) {
-                                        auto oldest = assembledTextures.begin();
-                                        for (auto it = assembledTextures.begin(); it != assembledTextures.end(); ++it)
-                                            if (it->second.used < oldest->second.used)
-                                                oldest = it;
-                                        assembledTextures.erase(oldest);
-                                    }
-                                    auto &entry = assembledTextures[*key];
-                                    entry.sources.clear();
-                                    entry.cpuSources.clear();
-                                    if (texture.rendered)
-                                        entry.sources.push_back(texture.rendered);
-                                    for (const auto &layer: texture.renderedLayers)
-                                        if (layer)
-                                            entry.sources.push_back(layer);
-                                    for (const auto &owner: texture.layerOwners)
-                                        if (owner)
-                                            entry.cpuSources.push_back(owner);
-                                    entry.image = scratch;
-                                    entry.used = ++assembledClock;
-                                }
+                                if (sources[i] == Source::Copy)
+                                    rememberAssembled(texture, scratch);
                                 segment.retained.push_back(std::move(scratch));
                                 if (sources[i] == Source::Copy) {
                                     if (texture.rendered)
                                         segment.retained.push_back(texture.rendered);
-                                    for (const auto &layer: texture.renderedLayers)
-                                        if (layer)
-                                            segment.retained.push_back(layer);
+                                    if (texture.layerSet)
+                                        segment.retained.push_back(texture.layerSet);
                                     ++context.residentTextureCopies;
                                 }
                                 break;
@@ -4071,7 +4100,15 @@ void main() {
                         unsigned draws{};
                         bool recording{};
                 };
+                struct ScratchTexture;
+                // An assembled copy about to be refreshed, and which of its layers stay as they are.
+                struct AssembledBase {
+                        std::shared_ptr<ScratchTexture> image;
+                        std::vector<bool> kept;
+                        bool keeps(std::size_t layer) const { return layer < kept.size() && kept[layer]; }
+                };
                 struct ScratchTexture {
+                        std::uint64_t content{}, used{}; // times filled; assembledClock of its last use
                         VkDevice device{};
                         VkImage image{};
                         VkImageView view{};
@@ -4378,28 +4415,34 @@ void main() {
                 }
                 // Copies a resident image, or each layer (and level) of an array, into a sampled scratch
                 // texture; D32 depth goes through a device buffer to become R32 float texels. Layers
-                // without a resident image upload their CPU bytes through `upload`.
+                // without a resident image upload their CPU bytes through `upload`. Layers `base` already
+                // holds are left alone.
                 template<typename Upload>
-                void copyRendered(VkCommandBuffer command, const DrawResources::Texture &texture, const ScratchTexture &scratch, Upload &&upload)
+                void copyRendered(VkCommandBuffer command, const DrawResources::Texture &texture, const ScratchTexture &scratch,
+                                  const AssembledBase &base, Upload &&upload)
                 {
-                    const unsigned levels = texture.renderedLayers.empty() ? 1u : texture.renderedLevels;
-                    const unsigned layers = texture.renderedLayers.empty() ? 1u : unsigned(texture.renderedLayers.size()) / levels;
-                    imageBarrier(command, scratch.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                 levels, layers);
+                    const auto *set = texture.layerSet.get();
+                    const unsigned levels = set ? texture.renderedLevels : 1u;
+                    const unsigned layers = set ? unsigned(set->images.size()) / levels : 1u;
+                    imageBarrier(command, scratch.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                 base.image ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, layers);
                     for (unsigned entry = 0; entry < levels * layers; ++entry) {
+                        if (base.keeps(entry))
+                            continue;
                         const unsigned level = entry / layers, layer = entry % layers;
                         const unsigned width = std::max(1u, texture.width >> level), height = std::max(1u, texture.height >> level);
-                        if (!texture.renderedLayers.empty() && !texture.renderedLayers[entry]) {
-                            const auto [buffer, offset] = upload(texture.layerBytes[entry]);
+                        if (set && !set->images[entry]) {
+                            const auto [buffer, offset] = upload(set->bytes[entry]);
                             VkBufferImageCopy copy{};
                             copy.bufferOffset = offset;
-                            copy.bufferRowLength = unsigned(texture.layerPitches[entry] / imageElementBytes(texture.format));
+                            copy.bufferRowLength = unsigned(set->pitches[entry] / imageElementBytes(texture.format));
                             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
                             copy.imageExtent = {width, height, 1};
                             vkCmdCopyBufferToImage(command, buffer, scratch.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
                             continue;
                         }
-                        const auto &source = texture.renderedLayers.empty() ? *texture.rendered : *texture.renderedLayers[entry];
+                        const auto &source = set ? *set->images[entry] : *texture.rendered;
                         if (nativeDepthFormat(source.format)) {
                             const VkDeviceSize bytes = VkDeviceSize(width) * height * sizeof(float);
                             if (scratchCapacity < bytes) {
@@ -4502,21 +4545,104 @@ void main() {
                     return result;
                 }
 
+                static unsigned viewKind(const DrawResources::Texture &texture)
+                {
+                    return unsigned(texture.array) | unsigned(texture.volume) << 1 | unsigned(texture.cube) << 2 | texture.renderedLevels << 3;
+                }
+                static LayerSet::Assembled *assembledView(const DrawResources::Texture &texture)
+                {
+                    const auto &c = texture.components;
+                    for (auto &view: texture.layerSet->assembled)
+                        if (view.view == viewKind(texture) && view.components.r == c.r && view.components.g == c.g && view.components.b == c.b &&
+                            view.components.a == c.a)
+                            return &view;
+                    return nullptr;
+                }
                 // The assembled copy of these image versions, when one is still valid.
                 std::shared_ptr<ScratchTexture> findAssembled(const DrawResources::Texture &texture)
                 {
-                    const auto key = assembledKey(texture);
-                    const auto found = key ? assembledTextures.find(*key) : assembledTextures.end();
-                    const auto expired = [](const auto &source) { return source.expired(); };
-                    if (found == assembledTextures.end() || std::ranges::any_of(found->second.sources, expired) ||
-                        std::ranges::any_of(found->second.cpuSources, expired))
+                    // Draws sharing a layer set find its copy without comparing every layer again.
+                    if (const auto *view = texture.layerSet ? assembledView(texture) : nullptr)
+                        if (auto image = std::static_pointer_cast<ScratchTexture>(view->image.lock()); image && image->content == view->content) {
+                            image->used = ++assembledClock;
+                            return image;
+                        }
+                    const auto found = assembledTextures.find(assembledKey(texture));
+                    if (found == assembledTextures.end() ||
+                        std::ranges::any_of(found->second.sources, [](const auto &source) { return source.expired(); }))
                         return {};
-                    found->second.used = ++assembledClock;
+                    found->second.image->used = ++assembledClock;
+                    if (texture.layerSet)
+                        linkAssembled(texture, found->second.image);
                     return found->second.image;
                 }
-                // Shape and GPU image versions or immutable CPU readback identities. Raw CPU
-                // bytes without an owner cannot establish an unchanged assembled image.
-                static std::optional<std::vector<std::uint64_t>> assembledKey(const DrawResources::Texture &texture)
+                static void linkAssembled(const DrawResources::Texture &texture, const std::shared_ptr<ScratchTexture> &image)
+                {
+                    auto *view = assembledView(texture);
+                    if (!view)
+                        view = &texture.layerSet->assembled.emplace_back(LayerSet::Assembled{texture.components, viewKind(texture), {}, 0});
+                    view->image = image;
+                    view->content = image->content;
+                }
+                void rememberAssembled(const DrawResources::Texture &texture, const std::shared_ptr<ScratchTexture> &image)
+                {
+                    if (assembledTextures.size() >= 64)
+                        assembledTextures.erase(
+                                std::ranges::min_element(assembledTextures, {}, [](const auto &entry) { return entry.second.image->used; }));
+                    auto &entry = assembledTextures[assembledKey(texture)];
+                    entry.sources.clear();
+                    if (texture.layerSet)
+                        entry.sources.assign(texture.layerSet->owners.begin(), texture.layerSet->owners.end());
+                    else
+                        entry.sources.push_back(texture.rendered);
+                    entry.image = image;
+                    image->used = ++assembledClock;
+                    if (texture.layerSet)
+                        linkAssembled(texture, image);
+                }
+                // Takes over the cached copy of an array most of whose layers kept their versions, to
+                // refresh only the others: earlier draws sampled it before the barrier of that copy.
+                // `inUse` lists the copies this draw samples unchanged.
+                AssembledBase takeAssembledBase(const DrawResources::Texture &texture, std::span<const std::shared_ptr<ScratchTexture>> inUse)
+                {
+                    const auto key = assembledKey(texture);
+                    const auto count = texture.layerSet->images.size();
+                    if (count < 2)
+                        return {};
+                    auto best = assembledTextures.end();
+                    std::size_t bestKept = 0;
+                    std::vector<bool> kept(count), bestKeeps;
+                    for (auto it = assembledTextures.begin(); it != assembledTextures.end(); ++it) {
+                        const auto &[words, entry] = *it;
+                        if (words.size() != key.size() || entry.sources.size() != count ||
+                            !std::equal(words.begin(), words.begin() + kAssembledShapeWords, key.begin()) ||
+                            std::ranges::find(inUse, entry.image) != inUse.end())
+                            continue;
+                        std::size_t same = 0;
+                        for (std::size_t layer = 0; layer < count; ++layer) {
+                            const auto word = kAssembledShapeWords + std::ptrdiff_t(layer) * 2;
+                            kept[layer] =
+                                    std::equal(words.begin() + word, words.begin() + word + 2, key.begin() + word) && !entry.sources[layer].expired();
+                            same += kept[layer];
+                        }
+                        if (same > bestKept) {
+                            best = it;
+                            bestKept = same;
+                            bestKeeps = kept;
+                        }
+                    }
+                    // Unrelated arrays may share a few layers: those keep their own copies.
+                    if (bestKept * 2 < count)
+                        return {};
+                    AssembledBase base{std::move(best->second.image), std::move(bestKeeps)};
+                    assembledTextures.erase(best);
+                    ++context.assembledTextureRefreshes;
+                    return base;
+                }
+                // Shape, then the address and version of each source: images, or the immutable
+                // readbacks of CPU layers.
+                static constexpr std::ptrdiff_t kAssembledShapeWords = 8;
+                static std::vector<std::uint64_t> assembledKey(const DrawResources::Texture &texture)
                 {
                     std::vector<std::uint64_t> key{texture.width,
                                                    texture.height,
@@ -4527,17 +4653,11 @@ void main() {
                                                    unsigned(texture.array) | unsigned(texture.volume) << 1 | unsigned(texture.cube) << 2,
                                                    unsigned(texture.components.r) | unsigned(texture.components.g) << 8 |
                                                            unsigned(texture.components.b) << 16 | std::uint64_t(texture.components.a) << 24};
-                    if (texture.rendered)
+                    if (const auto *set = texture.layerSet.get())
+                        for (std::size_t i = 0; i < set->owners.size(); ++i)
+                            key.insert(key.end(), {reinterpret_cast<std::uintptr_t>(set->owners[i].get()), set->versions[i]});
+                    else
                         key.insert(key.end(), {reinterpret_cast<std::uintptr_t>(texture.rendered.get()), texture.renderedVersion});
-                    for (std::size_t i = 0; i < texture.renderedLayers.size(); ++i) {
-                        const auto &layer = texture.renderedLayers[i];
-                        if (layer)
-                            key.insert(key.end(), {1, reinterpret_cast<std::uintptr_t>(layer.get()), texture.layerVersions[i]});
-                        else if (i < texture.layerOwners.size() && texture.layerOwners[i])
-                            key.insert(key.end(), {2, reinterpret_cast<std::uintptr_t>(texture.layerOwners[i].get()), 0});
-                        else
-                            return std::nullopt;
-                    }
                     return key;
                 }
 
@@ -4858,10 +4978,8 @@ void main() {
                 std::size_t framebufferPurgeAt{1024};
                 std::map<std::array<std::uint64_t, 10>, std::vector<std::shared_ptr<ScratchTexture>>> scratchTextures;
                 struct AssembledTexture {
-                        std::vector<std::weak_ptr<ColorImage>> sources; // expired: the key's addresses may be reused
-                        std::vector<std::weak_ptr<const void>> cpuSources;
+                        std::vector<std::weak_ptr<const void>> sources; // as in the key; expired: addresses may be reused
                         std::shared_ptr<ScratchTexture> image;
-                        std::uint64_t used{};
                 };
                 std::unordered_map<std::vector<std::uint64_t>, AssembledTexture, KeyWordsHash> assembledTextures;
                 std::uint64_t assembledClock{};
@@ -5024,6 +5142,11 @@ void main() {
     {
         m_impl->settle();
         return m_impl->context ? m_impl->context->fusedColorPasses : 0;
+    }
+    std::uint64_t VulkanRasterBackend::assembledTextureRefreshes() const noexcept
+    {
+        m_impl->settle();
+        return m_impl->context ? m_impl->context->assembledTextureRefreshes : 0;
     }
     std::uint64_t VulkanRasterBackend::assembledTextureHits() const noexcept
     {
@@ -5345,11 +5468,12 @@ void main() {
                                          texture.r32.size() != std::uint64_t(texture.width) * texture.height * texture.layers))
                 return reject("Invalid R32 texture snapshot");
             if (!texture.halfBytes.empty() &&
-                (!halfFloatFormat(texture.halfFormat) || !texture.unorm8.empty() || !texture.rgba32.empty() || !texture.r32.empty() ||
+                (!wordChannelFormat(texture.halfFormat) || !texture.unorm8.empty() || !texture.rgba32.empty() || !texture.r32.empty() ||
                  !texture.r32Bytes.empty() || !texture.rgba32Bytes.empty() || !texture.rg32Bytes.empty() || !texture.r11g11b10Bytes.empty() ||
                  texture.halfPitch < texture.width ||
-                 std::uint64_t(texture.halfPitch) * texture.height * texture.layers * colorElementBytes(texture.halfFormat) > texture.halfBytes.size()))
-                return reject("Invalid half-float texture snapshot");
+                 std::uint64_t(texture.halfPitch) * texture.height * texture.layers * colorElementBytes(texture.halfFormat) >
+                         texture.halfBytes.size()))
+                return reject("Invalid 16-bit texture snapshot");
             if (!texture.rg32Bytes.empty() &&
                 (!texture.unorm8.empty() || !texture.rgba32.empty() || !texture.r32.empty() || !texture.r32Bytes.empty() ||
                  !texture.rgba32Bytes.empty() || !texture.r11g11b10Bytes.empty() || texture.rg32Pitch < texture.width ||
@@ -5424,8 +5548,10 @@ void main() {
                 return reject(std::format("Unsupported sampler mode {:08X}", r));
             textureBytes += compressed ? texture.blocks.size()
                                        : std::uint64_t(texture.width) * texture.height * texture.layers *
-                                                 (texture.rendered          ? colorElementBytes(texture.renderedFormat)
-                                                  : !texture.unorm8.empty() ? texture.unorm8Channels
+                                                 (texture.rendered || (!texture.renderedLayers.empty() && !texture.renderedDepth)
+                                                          ? colorElementBytes(texture.renderedFormat)
+                                                  : !texture.renderedLayers.empty() ? 4
+                                                  : !texture.unorm8.empty()         ? texture.unorm8Channels
                                                   : !texture.r32.empty() || !texture.r32Bytes.empty() || !texture.r11g11b10Bytes.empty() ? 4
                                                                                                                                          : 16);
             // Immutable mip arrays are uploaded once and reused by many draws.
@@ -5745,7 +5871,7 @@ void main() {
                     texture.rg32Bytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
                     texture.rg32Pitch = texture.unorm8Pitch;
                     texture.unorm8 = {};
-                } else if (halfFloatFormat(texture.renderedFormat)) {
+                } else if (wordChannelFormat(texture.renderedFormat)) {
                     texture.halfBytes = resident ? std::span<const std::uint8_t>{} : texture.rendered->resolve();
                     texture.halfPitch = texture.unorm8Pitch;
                     texture.halfFormat = texture.renderedFormat;
@@ -5771,39 +5897,58 @@ void main() {
                     texture.r32Bytes = {};
                 texture.rgba32 = {};
             }
-            std::vector<std::shared_ptr<ColorImage>> residentLayers;
-            std::vector<std::span<const std::uint8_t>> layerBytes;
-            std::vector<std::size_t> layerPitches;
+            std::shared_ptr<const LayerSet> layerSet;
             if (!texture.renderedLayers.empty()) {
                 // Direct draws assemble the layers (and levels) into one image on the GPU: resident
                 // ones by copy, the others from their CPU version. Otherwise pack a single level's
                 // CPU versions into one tight snapshot.
                 const auto layerFormat = texture.renderedDepth ? VK_FORMAT_D32_SFLOAT : colorVkFormat(texture.renderedFormat);
-                if (direct)
-                    for (std::size_t entry = 0; entry < texture.renderedLayers.size(); ++entry) {
-                        const auto level = unsigned(entry / texture.layers);
-                        const auto native = std::dynamic_pointer_cast<const NativeImage>(texture.renderedLayers[entry]->image());
-                        if (native && native->storage->context == m_impl->context && native->storage->version == native->version &&
-                            native->storage->width == std::max(1u, texture.width >> level) &&
-                            native->storage->height == std::max(1u, texture.height >> level) &&
-                            (texture.renderedDepth ? nativeDepthFormat(native->storage->format) : native->storage->format == layerFormat)) {
-                            residentLayers.push_back(native->storage);
-                            layerBytes.emplace_back();
-                            layerPitches.emplace_back();
-                        } else if (texture.renderedLevels > 1 && native)
-                            return reject("Rendered mip levels are no longer resident");
-                        else {
-                            residentLayers.emplace_back();
-                            layerBytes.push_back(texture.renderedLayers[entry]->resolve());
+                if (direct) {
+                    auto &prepared = texture.renderedLayers.list()->prepared;
+                    layerSet = std::static_pointer_cast<const LayerSet>(prepared);
+                    if (!layerSet ||
+                        !layerSet->current(m_impl->context.get(), texture.width, texture.height, texture.layers, texture.unorm8Pitch, layerFormat)) {
+                        auto set = std::make_shared<LayerSet>();
+                        set->context = m_impl->context.get();
+                        set->width = texture.width;
+                        set->height = texture.height;
+                        set->layers = texture.layers;
+                        set->pitch = texture.unorm8Pitch;
+                        set->format = layerFormat;
+                        for (std::size_t entry = 0; entry < texture.renderedLayers.size(); ++entry) {
+                            const auto &readback = texture.renderedLayers[entry];
+                            const auto level = unsigned(entry / texture.layers);
+                            const auto native = std::dynamic_pointer_cast<const NativeImage>(readback->image());
+                            if (native && native->storage->context == m_impl->context && native->storage->version == native->version &&
+                                native->storage->width == std::max(1u, texture.width >> level) &&
+                                native->storage->height == std::max(1u, texture.height >> level) &&
+                                (texture.renderedDepth ? nativeDepthFormat(native->storage->format) : native->storage->format == layerFormat)) {
+                                set->images.push_back(native->storage);
+                                set->versions.push_back(native->version);
+                                set->owners.push_back(native->storage);
+                                set->bytes.emplace_back();
+                                set->pitches.emplace_back();
+                                continue;
+                            }
+                            if (texture.renderedLevels > 1 && native)
+                                return reject("Rendered mip levels are no longer resident");
+                            const std::span<const std::uint8_t> bytes = readback->resolve();
                             // Smaller levels have their own row pitch.
                             const auto elementBytes = texture.renderedDepth ? 4u : colorElementBytes(texture.renderedFormat);
                             const auto width = std::max(1u, texture.width >> level), height = std::max(1u, texture.height >> level);
-                            const auto pitch = level ? layerBytes.back().size() / height : std::size_t(texture.unorm8Pitch) * elementBytes;
-                            if (pitch < std::size_t(width) * elementBytes || pitch % elementBytes || pitch * height != layerBytes.back().size())
+                            const auto pitch = level ? bytes.size() / height : std::size_t(texture.unorm8Pitch) * elementBytes;
+                            if (pitch < std::size_t(width) * elementBytes || pitch % elementBytes || pitch * height != bytes.size())
                                 return reject("Invalid rendered mip level");
-                            layerPitches.push_back(pitch);
+                            set->images.emplace_back();
+                            set->versions.emplace_back();
+                            set->owners.push_back(readback);
+                            set->bytes.push_back(bytes);
+                            set->pitches.push_back(pitch);
                         }
+                        layerSet = set;
+                        prepared = std::move(set);
                     }
+                }
                 std::span<const std::uint8_t> packed;
                 if (!direct) {
                     const auto elementBytes = texture.renderedDepth ? 4u : colorElementBytes(texture.renderedFormat);
@@ -5828,7 +5973,7 @@ void main() {
                     texture.rg32Bytes = packed;
                     texture.rg32Pitch = texture.width;
                     texture.unorm8 = {};
-                } else if (halfFloatFormat(texture.renderedFormat)) {
+                } else if (wordChannelFormat(texture.renderedFormat)) {
                     texture.halfBytes = packed;
                     texture.halfPitch = texture.width;
                     texture.halfFormat = texture.renderedFormat;
@@ -5852,7 +5997,7 @@ void main() {
                 }
                 texture.unorm8Channels = 4;
             }
-            const bool residentArray = !residentLayers.empty();
+            const bool residentArray = bool(layerSet);
             const auto compressedFormat = blockVkFormat(texture.blockFormat);
             if (compressedFormat != VK_FORMAT_UNDEFINED && !m_impl->context->blockTextures)
                 return reject("Device lacks BC texture compression support");
@@ -5923,16 +6068,8 @@ void main() {
                 }
             }
             uploaded.rendered = resident;
-            uploaded.renderedLayers = std::move(residentLayers);
-            if (!uploaded.renderedLayers.empty()) {
-                uploaded.layerOwners.resize(uploaded.renderedLayers.size());
-                for (std::size_t i = 0; i < uploaded.layerOwners.size(); ++i)
-                    if (!uploaded.renderedLayers[i])
-                        uploaded.layerOwners[i] = texture.renderedLayers[i];
-            }
-            uploaded.layerBytes = std::move(layerBytes);
-            uploaded.layerPitches = std::move(layerPitches);
-            uploaded.renderedLevels = uploaded.renderedLayers.empty() ? 1u : texture.renderedLevels;
+            uploaded.renderedLevels = layerSet ? texture.renderedLevels : 1u;
+            uploaded.layerSet = std::move(layerSet);
             if (compressedFormat != VK_FORMAT_UNDEFINED) {
                 const auto channel = [&](unsigned c) {
                     constexpr VkComponentSwizzle channels[]{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,

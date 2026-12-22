@@ -224,6 +224,12 @@ namespace Core::Gfx {
             };
             // applyClear = false leaves a pending clear in DepthBacking::clear (pixels are stale).
             void dropDepthAliases(const Surface &color);
+            void setColorAlias(DepthBacking &backing, bool aliased) const
+            {
+                m_depthAliases += backing.aliasedByColor != aliased;
+                backing.aliasedByColor = aliased;
+            }
+            mutable std::uint64_t m_depthAliases{}; // advances when liveDepthBacking() may answer differently
             [[nodiscard]] bool liveDepthBacking(const SurfaceKey &key) const;
             DepthBacking *depthBacking(const Surface &s, bool resolve = true, bool applyClear = true) const;
             // Current versions of an array view's layers when at least one was rendered as its own
@@ -241,9 +247,16 @@ namespace Core::Gfx {
                                                             const std::function<std::vector<std::uint8_t>()> &build) const;
             // The immutable current bytes of a target whose version is on the CPU, or null.
             std::shared_ptr<RasterReadback> cpuBackingVersion(const Surface &view) const;
-            // Level-major pending GPU versions of every (level, slice) of a 2D, array or cube view,
-            // or empty unless all of them are still on the GPU.
-            std::vector<std::shared_ptr<RasterReadback>> renderedSubresources(const Surface &surface, unsigned levels) const;
+            // The guest bytes of a view that was never rendered, laid out like a backing, or null
+            // for formats without an exact conversion. Shared until those bytes change.
+            std::shared_ptr<RasterReadback> guestVersion(const Surface &view);
+            // Level-major current versions of every (level, slice) of a 2D, array or cube view, or
+            // empty when none is on the GPU (nor rendered by this draw) or one has no exact version.
+            RenderedLayers renderedSubresources(const Surface &surface, unsigned levels);
+            // Levels an explicit LOD can select in a view.
+            static unsigned viewLevels(const Surface &surface);
+            // Whether rendered mip chains are assembled on the GPU.
+            bool gpuMipLevels() const;
             void clearDepthSurface(const Surface &s, float depth, unsigned flags, unsigned stencil = 0);
             void drawImage(const Gx2Command &cmd);
             void drawPrimitives(const Gx2Command &cmd, bool indexed, int selectedColor = -1, bool preserveColor = false, bool preserveDepth = false);
@@ -349,6 +362,7 @@ namespace Core::Gfx {
             static bool useViewBacking();
             // WEMU_NATIVE_RESIDENT_TARGETS=1: native results stay on the GPU until read.
             static bool residentTargets();
+            static bool deferredReadback();
             // The pending native version of a surface, for binding it on the GPU (null: CPU bytes).
             [[nodiscard]] const std::shared_ptr<RasterReadback> *renderedVersion(const Surface &s) const;
             static SurfaceKey makeSurfaceKey(const Surface &s);
@@ -437,6 +451,24 @@ namespace Core::Gfx {
             std::unordered_multimap<std::uint32_t, GuestArray> m_guestArrays;
             std::uint64_t m_guestArrayLayout{};
             bool guestArray(const Surface &surface);
+            // renderedSubresources() of a view, reused while the versions of its images hold: BotW's
+            // terrain samples the same 32 height images from every draw.
+            struct RenderedChain {
+                    Surface surface;
+                    unsigned levels{};
+                    std::uint64_t checkedLayout{~0ull}; // no view had a backing at this m_backingLayout
+                    std::vector<Surface> views; // level-major, empty until one of them has a backing
+                    std::vector<const std::uint64_t *> versions; // their m_backingVersions
+                    std::vector<std::uint64_t> seen{}; // the values `layers` was built from
+                    std::uint64_t depthAliases{};
+                    std::uint32_t checkedFrame{}, usedFrame{};
+                    bool guestLayers{}; // guest bytes are compared again in each frame
+                    RenderedLayers layers;
+            };
+            std::unordered_multimap<std::uint32_t, RenderedChain> m_renderedChains;
+            std::uint32_t m_renderedChainSweep{};
+            // The 2D view of one (level, slice), as mipSnapshot() and rendering address it.
+            std::optional<Surface> subresourceView(const Surface &surface, unsigned level, unsigned layer) const;
             // Decoded texels of a guest 3D texture, reused while its bytes are unchanged.
             struct VolumeSnapshot {
                     Surface surface;

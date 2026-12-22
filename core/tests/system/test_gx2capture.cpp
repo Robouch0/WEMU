@@ -3132,6 +3132,153 @@ TEST_F(Gx2CaptureTest, RenderedHdrArraySamplingPreservesLayersMappingAndChangedV
     }
 }
 
+TEST_F(Gx2CaptureTest, MipmappedUnorm16ArraysMixRenderedAndGuestSlices)
+{
+    using namespace Core::Gfx;
+    constexpr unsigned VS = 0x28001000, PS = 0x28002000, VSP = 0x28003000, PSP = 0x28004000;
+    constexpr unsigned SLICE = 0x28005000, TEX = 0x28006000, OUT = 0x28007000, SAMPLER = 0x28008000, VERTS = 0x28010000;
+    constexpr unsigned IMAGE = 0x28040000, SLICES = 3, LEVELS = 2, SIZE = 16;
+    const auto record = [&](const char *name, std::initializer_list<unsigned> args) {
+        unsigned r = 3;
+        for (auto arg: args)
+            cpu->m_gpr[r++] = arg;
+        call(name);
+    };
+    const auto shader = [&](unsigned header, unsigned offset, unsigned pointer, const std::vector<unsigned> &words) {
+        for (unsigned i = 0; i < 0x200; i += 4)
+            cpu->m_memory.write<unsigned>(header + i, 0);
+        cpu->m_memory.write<unsigned>(header + offset, words.size() * 4);
+        cpu->m_memory.write<unsigned>(header + offset + 4, pointer);
+        for (unsigned i = 0; i < words.size(); ++i)
+            cpu->m_memory.write<unsigned>(pointer + i * 4, std::byteswap(words[i]));
+    };
+    shader(VS, 0xD0, VSP,
+           {60u | (1u << 13) | (1u << 15), (Latte::CF_EXP << 23) | 0x688u, 2u << 13 | (2u << 15), (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0x688u});
+    cpu->m_memory.write<unsigned>(VS + 0x40, 2);
+    cpu->m_memory.write<unsigned>(VS + 0x44, 0);
+    cpu->m_memory.write<unsigned>(VS + 0x48, 1);
+    cpu->m_memory.write<unsigned>(VS + 0xC, 1);
+    cpu->m_memory.write<unsigned>(VS + 0x10, 0xFFFFFF07);
+    // SAMPLE_L from r0.xy, layer r0.z, LOD r0.w.
+    shader(PS, 0xA4, PSP,
+           {2, Latte::CF_TEX << 23, 0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x11, 0x30000000u | (0x688u << 9),
+            (1u << 23) | (2u << 26) | (3u << 29), 0});
+    cpu->m_memory.write<unsigned>(PS + 0x10, 1);
+    cpu->m_memory.write<unsigned>(PS + 0x14, 7);
+    for (unsigned format: {5u, 0xFu, 0x1Fu}) {
+        SCOPED_TRACE(format);
+        gx2Stream().clear();
+        surface(TEX, IMAGE, 0, SIZE, SIZE, 0, 1);
+        cpu->m_memory.write<unsigned>(TEX, 5);
+        cpu->m_memory.write<unsigned>(TEX + 0xC, SLICES);
+        cpu->m_memory.write<unsigned>(TEX + 0x10, LEVELS);
+        cpu->m_memory.write<unsigned>(TEX + 0x14, format);
+        cpu->m_memory.write<unsigned>(TEX + 0x1C, 3);
+        record("GX2CalcSurfaceSizeAndAlignment", {TEX});
+        const auto imageSize = cpu->m_memory.read<unsigned>(TEX + 0x20), mipSize = cpu->m_memory.read<unsigned>(TEX + 0x28);
+        ASSERT_GT(imageSize, 0u);
+        ASSERT_GT(mipSize, 0u);
+        cpu->m_memory.write<unsigned>(TEX + 0x2C, IMAGE + imageSize);
+        // Every guest slice of a level holds one value, exactly n/255 as 16 bits.
+        const auto fill = [&](unsigned address, unsigned bytes, unsigned level) {
+            const auto layout = latteSurfaceLayout(SIZE, SIZE, SLICES, format, 5, 1, level); // mips pad their slice count
+            ASSERT_TRUE(layout);
+            for (unsigned i = 0; i < bytes; ++i)
+                cpu->m_memory.write<std::uint8_t>(address + i, std::uint8_t(20 * (i / (bytes / layout->depth)) + 100 * level + 10));
+        };
+        fill(IMAGE, imageSize, 0);
+        fill(IMAGE + imageSize, mipSize, 1);
+        cpu->m_memory.write<unsigned>(TEX + 0x74, 0);
+        cpu->m_memory.write<unsigned>(TEX + 0x78, LEVELS);
+        cpu->m_memory.write<unsigned>(TEX + 0x7C, 0);
+        cpu->m_memory.write<unsigned>(TEX + 0x80, SLICES);
+        cpu->m_memory.write<unsigned>(TEX + 0x84, 0x00000005); // R,R,R,1
+        const auto selectSlice = [&](unsigned slice) {
+            for (unsigned off = 0; off < 0x74; off += 4)
+                cpu->m_memory.write<unsigned>(SLICE + off, cpu->m_memory.read<unsigned>(TEX + off));
+            cpu->m_memory.write<unsigned>(SLICE + 0x74, 0);
+            cpu->m_memory.write<unsigned>(SLICE + 0x78, slice);
+            cpu->m_memory.write<unsigned>(SLICE + 0x7C, 1);
+        };
+        const auto viewport = [&](unsigned size) {
+            cpu->m_fpr[1] = cpu->m_fpr[2] = cpu->m_fpr[5] = 0;
+            cpu->m_fpr[3] = cpu->m_fpr[4] = size;
+            cpu->m_fpr[6] = 1;
+            record("GX2SetViewport", {});
+            record("GX2SetScissor", {0, 0, size, size});
+        };
+        surface(OUT, 0x280A0000, 4 * 4 * 4, 4, 4, 4, 1);
+        Gx2Command fetch{Gx2Cmd::SetFetchShader};
+        fetch.payload = {0, 0, 0, 0x813, 0, 0, 0x00010203, 3, 1, 0, 16, 0x813, 0, 0, 0x00010203, 3};
+        gx2Stream().push(fetch);
+        record("GX2SetVertexShader", {VS});
+        record("GX2SetPixelShader", {PS});
+        record("GX2SetColorControl", {0xCC, 0, 0, 1});
+        record("GX2InitSampler", {SAMPLER, 2, 0});
+        record("GX2InitSamplerZMFilter", {SAMPLER, 1, 1});
+        cpu->m_fpr[1] = cpu->m_fpr[3] = 0;
+        cpu->m_fpr[2] = 13;
+        record("GX2InitSamplerLOD", {SAMPLER});
+        record("GX2SetPixelSampler", {SAMPLER, 0});
+        record("GX2SetPixelTexture", {TEX, 0});
+        Gx2Replayer reference, native;
+        std::shared_ptr<VulkanRasterBackend> backend;
+        if (std::getenv("WEMU_TEST_VULKAN")) {
+            backend = std::make_shared<VulkanRasterBackend>(true, true);
+            native.setRasterBackend(backend);
+            native.setNativeVerificationInterval(1);
+        }
+        unsigned vertices = VERTS;
+        // Draws read their vertices when replayed: each gets its own.
+        const auto draw = [&](unsigned slice, unsigned level) {
+            const float positions[3][2]{{-1, 1}, {3, 1}, {-1, -3}};
+            for (unsigned v = 0; v < 3; ++v) {
+                const std::array data{positions[v][0], positions[v][1], 0.f, 1.f, .5f, .5f, float(slice), float(level)};
+                for (unsigned c = 0; c < 8; ++c)
+                    cpu->m_memory.write<unsigned>(vertices + v * 32 + c * 4, std::bit_cast<unsigned>(data[c]));
+            }
+            record("GX2SetAttribBuffer", {0, 3 * 32, 32, vertices});
+            record("GX2DrawEx", {4, 3, 0, 1});
+            vertices += 0x100;
+        };
+        std::array<std::array<unsigned, SLICES>, LEVELS> expected{{{10, 30, 50}, {110, 130, 150}}};
+        const auto expectAll = [&] {
+            for (unsigned level = 0; level < LEVELS; ++level)
+                for (unsigned slice = 0; slice < SLICES; ++slice) {
+                    SCOPED_TRACE(std::format("level={} slice={}", level, slice));
+                    record("GX2SetColorBuffer", {OUT, 0});
+                    viewport(4);
+                    draw(slice, level);
+                    record("GX2CopyColorBufferToScanBuffer", {OUT, 1});
+                    reference.replay(gx2Stream(), &cpu->m_memory);
+                    native.replay(gx2Stream(), &cpu->m_memory);
+                    gx2Stream().clear();
+                    EXPECT_EQ(unsigned(reference.framebuffer()[0]), expected[level][slice]);
+                    EXPECT_EQ(native.framebuffer(), reference.framebuffer());
+                }
+            EXPECT_EQ(native.differingNativeDraws(), 0u);
+        };
+        expectAll(); // guest memory only
+        // One slice cleared, the others still in guest memory.
+        selectSlice(1);
+        cpu->m_fpr[1] = cpu->m_fpr[2] = cpu->m_fpr[3] = cpu->m_fpr[4] = 200.0 / 255;
+        record("GX2ClearColor", {SLICE});
+        expected[0][1] = 200;
+        expectAll();
+        // One slice rendered while the draw samples another slice of the same array.
+        for (const auto source: {std::pair{1u, 0u}, std::pair{0u, 1u}}) {
+            selectSlice(2);
+            record("GX2SetColorBuffer", {SLICE, 0});
+            viewport(SIZE);
+            draw(source.first, source.second);
+            expected[0][2] = expected[source.second][source.first];
+            expectAll();
+        }
+        if (backend)
+            EXPECT_GT(backend->completedDraws(), 0u) << backend->lastError();
+    }
+}
+
 TEST_F(Gx2CaptureTest, ScanoutScalesSmallSourcesAndInvalidSourcesDoNotRetainPreviousPixels)
 {
     using namespace Core::Gfx;

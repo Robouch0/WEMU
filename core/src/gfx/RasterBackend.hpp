@@ -6,6 +6,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -38,6 +39,36 @@ namespace Core::Gfx {
     // rounded to RGBA8 before integer blending on UNORM targets. RGBA32 float
     // and packed R11G11B10 targets preserve HDR values and use float blending. A GPU
     // implementation must validate its conversion/blend tolerances separately.
+    class RasterReadback;
+    // The current versions of a view's layers, immutable and shared by every draw that samples
+    // them: hundreds of draws bind the same array, whose layers need examining only once.
+    class RenderedLayers {
+        public:
+            struct List {
+                    std::vector<std::shared_ptr<RasterReadback>> layers;
+                    mutable std::shared_ptr<const void> prepared; // the backend's own form of `layers`
+            };
+            RenderedLayers() = default;
+            RenderedLayers(std::vector<std::shared_ptr<RasterReadback>> layers)
+            {
+                if (!layers.empty())
+                    m_list = std::make_shared<const List>(List{std::move(layers), {}});
+            }
+            RenderedLayers(std::initializer_list<std::shared_ptr<RasterReadback>> layers) :
+                RenderedLayers(std::vector<std::shared_ptr<RasterReadback>>(layers))
+            {
+            }
+            bool empty() const { return !m_list; }
+            std::size_t size() const { return m_list ? m_list->layers.size() : 0; }
+            const std::shared_ptr<RasterReadback> &operator[](std::size_t index) const { return m_list->layers[index]; }
+            const std::shared_ptr<RasterReadback> *begin() const { return m_list ? m_list->layers.data() : nullptr; }
+            const std::shared_ptr<RasterReadback> *end() const { return begin() + size(); }
+            const std::shared_ptr<const List> &list() const { return m_list; }
+
+        private:
+            std::shared_ptr<const List> m_list;
+    };
+
     struct RasterDraw {
             struct Vertex {
                     float x{}, y{};
@@ -72,8 +103,8 @@ namespace Core::Gfx {
                     // laid out like `rendered` (unorm8Pitch, unorm8Map, renderedFormat/Depth).
                     // With renderedLevels > 1 (2D, array or cube views; backends advertising
                     // supportsRenderedMipLevels), entries are level-major: levels x layers, each
-                    // level max(1, size >> level), and every entry must still be resident.
-                    std::vector<std::shared_ptr<RasterReadback>> renderedLayers;
+                    // level max(1, size >> level); entries may be resident or CPU versions.
+                    RenderedLayers renderedLayers;
                     unsigned renderedLevels{1};
                     // Optional little-endian R32 texels, with pitch in texels. Avoids
                     // expanding guest GPU words into a temporary host float array.
@@ -86,8 +117,8 @@ namespace Core::Gfx {
                     // Little-endian RG32 float texels (B 0, A 1 before component mapping), pitch in texels.
                     std::span<const std::uint8_t> rg32Bytes;
                     unsigned rg32Pitch{};
-                    // Little-endian half-float texels in halfFormat (missing channels read 0, alpha 1),
-                    // pitch in texels.
+                    // Little-endian half-float or 16-bit UNORM texels in halfFormat (missing channels read
+                    // 0, alpha 1), pitch in texels.
                     std::span<const std::uint8_t> halfBytes;
                     unsigned halfPitch{};
                     ColorFormat halfFormat{ColorFormat::RGBA16Float};

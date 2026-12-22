@@ -8,7 +8,19 @@
 #include <cstring>
 
 namespace Core::Gfx {
-    enum class ColorFormat { RGBA8, RGBA32Float, R11G11B10Float, RG32Float, R32Float, R16Float, RG16Float, RGBA16Float };
+    enum class ColorFormat {
+        RGBA8,
+        RGBA32Float,
+        R11G11B10Float,
+        RG32Float,
+        R32Float,
+        R16Float,
+        RG16Float,
+        RGBA16Float,
+        R16Unorm,
+        RG16Unorm,
+        RGBA16Unorm
+    };
     constexpr unsigned colorElementBytes(ColorFormat format)
     {
         switch (format) {
@@ -16,8 +28,10 @@ namespace Core::Gfx {
                 return 16;
             case ColorFormat::RG32Float:
             case ColorFormat::RGBA16Float:
+            case ColorFormat::RGBA16Unorm:
                 return 8;
             case ColorFormat::R16Float:
+            case ColorFormat::R16Unorm:
                 return 2;
             default:
                 return 4;
@@ -26,9 +40,16 @@ namespace Core::Gfx {
     // Float formats keep their own range and precision. Eight bits per channel clamped HDR values
     // and quantized depths: MK8's shadow maps (0x81E, 0x80E) turned into bands and saw teeth, and
     // its half-float lighting and tone data (0x806, 0x810, 0x820) burnt highlights yellow.
+    // 16-bit UNORM (5, 0xF, 0x1F) holds what eight bits cannot: BotW renders terrain heights to it.
     constexpr ColorFormat colorFormat(unsigned gx2Format)
     {
         switch (gx2Format) {
+            case 5:
+                return ColorFormat::R16Unorm;
+            case 0xF:
+                return ColorFormat::RG16Unorm;
+            case 0x1F:
+                return ColorFormat::RGBA16Unorm;
             case 0x823:
                 return ColorFormat::RGBA32Float;
             case 0x816:
@@ -53,9 +74,11 @@ namespace Core::Gfx {
         switch (format) {
             case ColorFormat::R32Float:
             case ColorFormat::R16Float:
+            case ColorFormat::R16Unorm:
                 return 1;
             case ColorFormat::RG32Float:
             case ColorFormat::RG16Float:
+            case ColorFormat::RG16Unorm:
                 return 2;
             case ColorFormat::R11G11B10Float:
                 return 3;
@@ -67,6 +90,12 @@ namespace Core::Gfx {
     {
         return format == ColorFormat::R16Float || format == ColorFormat::RG16Float || format == ColorFormat::RGBA16Float;
     }
+    constexpr bool unorm16Format(ColorFormat format)
+    {
+        return format == ColorFormat::R16Unorm || format == ColorFormat::RG16Unorm || format == ColorFormat::RGBA16Unorm;
+    }
+    // Stored as one little-endian 16-bit word per channel.
+    constexpr bool wordChannelFormat(ColorFormat format) { return halfFloatFormat(format) || unorm16Format(format); }
     inline float decodeHalf(std::uint16_t bits)
     {
         const std::uint32_t sign = std::uint32_t(bits & 0x8000u) << 16, exponent = (bits >> 10) & 0x1F, mantissa = bits & 0x3FF;
@@ -172,6 +201,11 @@ namespace Core::Gfx {
             return {decodeUnsignedFloat(bits & 0x7FF, 6), decodeUnsignedFloat((bits >> 11) & 0x7FF, 6), decodeUnsignedFloat(bits >> 22, 5), 1.f};
         }
         std::array<float, 4> value{0, 0, 0, 1};
+        if (unorm16Format(format)) {
+            for (unsigned c = 0; c < colorChannels(format); ++c)
+                value[c] = float(bytes[c * 2] | (bytes[c * 2 + 1] << 8)) / 65535.f;
+            return value;
+        }
         if (halfFloatFormat(format)) {
             for (unsigned c = 0; c < colorChannels(format); ++c)
                 value[c] = decodeHalf(std::uint16_t(bytes[c * 2] | (bytes[c * 2 + 1] << 8)));
@@ -190,6 +224,16 @@ namespace Core::Gfx {
                     bits = (bits & ~(masks[c] << shifts[c])) | (encodeUnsignedFloat(value[c], c == 2 ? 5 : 6) << shifts[c]);
             for (unsigned b = 0; b < 4; ++b)
                 bytes[b] = bits >> (b * 8);
+            return;
+        }
+        if (unorm16Format(format)) {
+            for (unsigned c = 0; c < colorChannels(format); ++c)
+                if (mask & (1u << c)) {
+                    // NaN converts to 0, like every UNORM export.
+                    const auto word = std::uint16_t(value[c] > 0.f ? std::lround(double(std::min(value[c], 1.f)) * 65535.0) : 0);
+                    bytes[c * 2] = std::uint8_t(word);
+                    bytes[c * 2 + 1] = std::uint8_t(word >> 8);
+                }
             return;
         }
         if (halfFloatFormat(format)) {

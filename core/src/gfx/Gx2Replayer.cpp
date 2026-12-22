@@ -691,6 +691,23 @@ namespace Core::Gfx {
         return enabled;
     }
 
+    bool Gx2Replayer::deferredReadback()
+    {
+        static const bool enabled = [] {
+            const auto *value = std::getenv("WEMU_NATIVE_DEFER_READBACK");
+            return value && std::string_view(value) == "1";
+        }();
+        return enabled;
+    }
+
+    bool Gx2Replayer::gpuMipLevels() const { return deferredReadback() && m_rasterBackend && m_rasterBackend->supportsRenderedMipLevels(); }
+
+    unsigned Gx2Replayer::viewLevels(const Surface &surface)
+    {
+        const auto levels = std::max(1u, surface.mipCount);
+        return std::min(surface.viewMipCount ? surface.viewMipCount : levels, levels - std::min(levels, surface.firstMip));
+    }
+
     bool Gx2Replayer::useViewBacking()
     {
         static const bool enabled = []() {
@@ -742,6 +759,7 @@ namespace Core::Gfx {
                         backing.stencil[std::size_t(y) * s.pitch + x] = word >> 24;
                 }
             found = m_depthBackings.emplace(key, std::move(backing)).first;
+            ++m_depthAliases;
         }
         auto &backing = found->second;
         if (backing.stencilClear && applyClear) {
@@ -783,7 +801,7 @@ namespace Core::Gfx {
             return;
         // A clear still pending is replaced, never written.
         if (auto *backing = depthBacking(s, false, false)) {
-            backing->aliasedByColor = false;
+            setColorAlias(*backing, false);
             if (flags & 1) {
                 backing->pending.reset();
                 backing->clear = quantizeDepth(depth, backing->format);
@@ -1008,6 +1026,39 @@ namespace Core::Gfx {
         return cpuLayerVersion(key, generation, {}, [&] { return backing->second; });
     }
 
+    std::shared_ptr<RasterReadback> Gx2Replayer::guestVersion(const Surface &view)
+    {
+        const auto format = colorFormat(view.format);
+        const bool elements = format != ColorFormat::RGBA8;
+        if (view.pitch < view.width)
+            return {};
+        const auto decoded = decodedTexture(view, elements);
+        if (!decoded)
+            return {};
+        const auto &texels = elements ? decoded->blocks : decoded->rgba;
+        const auto elementBytes = colorElementBytes(format);
+        const auto rowBytes = std::size_t(view.width) * elementBytes, pitchBytes = std::size_t(view.pitch) * elementBytes;
+        if (texels.size() != rowBytes * view.height)
+            return {};
+        return cpuLayerVersion(makeSurfaceKey(view), 0, decoded, [&] {
+            std::vector<std::uint8_t> bytes(pitchBytes * view.height);
+            for (unsigned y = 0; y < view.height; ++y)
+                std::memcpy(bytes.data() + y * pitchBytes, texels.data() + y * rowBytes, rowBytes);
+            return bytes;
+        });
+    }
+
+    std::optional<Gx2Replayer::Surface> Gx2Replayer::subresourceView(const Surface &surface, unsigned level, unsigned layer) const
+    {
+        auto view = mipSurface(surface, level + surface.firstMip);
+        if (!view)
+            return {};
+        view->firstMip = 0;
+        if (view->dimension == 3)
+            view->dimension = 5;
+        return view->dimension == 5 ? arraySlice(*view, layer) : view;
+    }
+
     bool Gx2Replayer::guestArray(const Surface &surface)
     {
         if (m_guestArrayLayout != m_backingLayout) {
@@ -1069,7 +1120,8 @@ namespace Core::Gfx {
         // memory snapshot paths keep the array.
         depthLayers = surface.format == 0x80E || surface.format == 5 || surface.format == 0x11;
         // R16_UNORM is also a color attachment. Use the same view as the
-        // reference sampler, refusing mixed color/depth arrays.
+        // reference sampler, refusing mixed color/depth arrays. Layers never rendered
+        // complete a color array from guest memory.
         bool colorR16 = false;
         if (surface.format == 5) {
             for (unsigned layer = 0; layer < surface.sliceCount; ++layer) {
@@ -1077,15 +1129,15 @@ namespace Core::Gfx {
                 if (!view)
                     return {};
                 auto key = makeSurfaceKey(*view);
-                const bool color = m_viewBackings.contains(key);
+                colorR16 |= m_viewBackings.contains(key);
                 key.format = surface.format;
                 const bool depth = liveDepthBacking(key);
-                if (!depth && !color)
-                    return {};
                 if (layer && depth != depthLayers)
                     return {};
                 depthLayers = depth;
             }
+            if (!depthLayers && !colorR16)
+                return {};
             colorR16 = !depthLayers;
         }
         // Avoid decoding every guest layer just to discard the whole array
@@ -1140,16 +1192,10 @@ namespace Core::Gfx {
                 }
                 // A layer never rendered keeps its guest data (MK8 renders 17 of a 32-slice
                 // R8 volume array and samples all of them): decode it like an ordinary texture.
-                const auto decoded = view->format == surface.format ? decodedTexture(*view) : nullptr;
-                const auto rowBytes = std::size_t(surface.width) * 4;
-                if (!decoded || decoded->rgba.size() != rowBytes * surface.height || surface.pitch < surface.width)
+                auto version = guestVersion(*view);
+                if (!version)
                     return {};
-                layers.push_back(cpuLayerVersion(key, 0, decoded, [&] {
-                    std::vector<std::uint8_t> bytes(std::size_t(surface.pitch) * surface.height * 4);
-                    for (unsigned y = 0; y < surface.height; ++y)
-                        std::memcpy(bytes.data() + std::size_t(y) * surface.pitch * 4, decoded->rgba.data() + y * rowBytes, rowBytes);
-                    return bytes;
-                }));
+                layers.push_back(std::move(version));
             }
         }
         // Without a GPU layer, layerSnapshot() (CPU-rendered layers, possibly with guest ones) or
@@ -1159,45 +1205,98 @@ namespace Core::Gfx {
         return {};
     }
 
-    std::vector<std::shared_ptr<RasterReadback>> Gx2Replayer::renderedSubresources(const Surface &surface, unsigned levels) const
+    RenderedLayers Gx2Replayer::renderedSubresources(const Surface &surface, unsigned levels)
     {
         // Same views as mipSnapshot(), so rendered targets match by surface key. MK8 renders its
         // HDR glare chain and environment cube faces on the GPU every frame; decoding them on the
         // CPU cost a readback and ~50 ms per frame.
-        if (surface.format == 5 || surface.format == 0x11 || surface.format == 0x80E || surface.aa || !surface.sliceCount ||
-            surface.sliceCount > 256 || (surface.dimension != 1 && surface.dimension != 3 && surface.dimension != 5) ||
-            (surface.dimension == 1 && surface.sliceCount != 1) || !levels)
+        if (surface.format == 0x11 || surface.format == 0x80E || surface.aa || !surface.sliceCount || surface.sliceCount > 256 ||
+            (surface.dimension != 1 && surface.dimension != 3 && surface.dimension != 5) || (surface.dimension == 1 && surface.sliceCount != 1) ||
+            !levels)
             return {};
-        std::vector<std::shared_ptr<RasterReadback>> result;
-        result.reserve(std::size_t(levels) * surface.sliceCount);
-        bool rendered = false;
-        for (unsigned level = 0; level < levels; ++level) {
-            const auto selected = mipSurface(surface, level + surface.firstMip);
-            if (!selected)
+        // Chains hold the versions they were built from: forget those no draw samples any more.
+        constexpr std::uint32_t lifetime = 64;
+        if (m_presentCount - m_renderedChainSweep >= lifetime) {
+            std::erase_if(m_renderedChains, [&](const auto &entry) { return m_presentCount - entry.second.usedFrame >= lifetime; });
+            m_renderedChainSweep = m_presentCount;
+        }
+        const auto [first, last] = m_renderedChains.equal_range(surface.imagePtr);
+        auto found = first;
+        while (found != last && !(found->second.levels == levels && found->second.surface == surface))
+            ++found;
+        if (found == last)
+            found = m_renderedChains.emplace(surface.imagePtr, RenderedChain{.surface = surface, .levels = levels});
+        auto &chain = found->second;
+        chain.usedFrame = m_presentCount;
+        if (chain.views.empty()) {
+            // Most arrays are never rendered: only a new backing can change that.
+            if (chain.checkedLayout == m_backingLayout)
                 return {};
-            auto view = *selected;
-            view.firstMip = 0;
-            if (view.dimension == 3)
-                view.dimension = 5;
-            if (view.width != std::max(1u, surface.width >> level) || view.height != std::max(1u, surface.height >> level))
+            chain.checkedLayout = m_backingLayout;
+            std::vector<Surface> views;
+            bool backed = false;
+            for (unsigned level = 0; level < levels; ++level)
+                for (unsigned layer = 0; layer < surface.sliceCount; ++layer) {
+                    const auto view = subresourceView(surface, level, layer);
+                    if (!view || view->width != std::max(1u, surface.width >> level) || view->height != std::max(1u, surface.height >> level))
+                        return {};
+                    backed |= m_viewBackings.contains(makeSurfaceKey(*view));
+                    views.push_back(*view);
+                }
+            if (!backed)
                 return {};
-            for (unsigned layer = 0; layer < surface.sliceCount; ++layer) {
-                const auto slice = view.dimension == 5 ? arraySlice(view, layer) : std::optional{view};
-                if (!slice)
-                    return {};
-                if (const auto *pending = renderedVersion(*slice)) {
-                    result.push_back(*pending);
-                    rendered = true;
-                } else if (auto version = cpuBackingVersion(*slice)) // left on the CPU by a software draw or a readback
-                    result.push_back(std::move(version));
-                else
-                    return {};
+            for (const auto &view: views) // map nodes are stable and never erased
+                chain.versions.push_back(&m_backingVersions[makeSurfaceKey(view)]);
+            chain.views = std::move(views);
+        }
+        // Entirely on the CPU, the chain is shared as one snapshot instead. Not when this draw
+        // renders into it: BotW updates one slice of a mipmapped R16 height array while sampling
+        // it, and snapshotting all 32 images again for each of those draws took up to 650 ms.
+        const auto colorEnd =
+                std::uint64_t(m_color.imagePtr) + std::uint64_t(m_color.pitch) * m_color.height * colorElementBytes(colorFormat(m_color.format));
+        const bool target = std::ranges::any_of(chain.views, [&](const auto &view) {
+            return view.imagePtr < colorEnd && std::uint64_t(m_color.imagePtr) < std::uint64_t(view.imagePtr) + view.imageSize;
+        });
+        const bool current = chain.seen.size() == chain.versions.size() && chain.depthAliases == m_depthAliases &&
+                             (!chain.guestLayers || chain.checkedFrame == m_presentCount) &&
+                             std::ranges::equal(chain.versions, chain.seen, [](const auto *version, auto seen) { return *version == seen; });
+        if (current && (!chain.layers.empty() || !target))
+            return chain.layers;
+        chain.layers = {};
+        chain.guestLayers = false;
+        chain.checkedFrame = m_presentCount;
+        chain.depthAliases = m_depthAliases;
+        std::vector<std::shared_ptr<RasterReadback>> layers;
+        bool complete = true, rendered = target;
+        for (const auto &view: chain.views) {
+            // Live depth layers have their own versions; see renderedArrayLayers().
+            auto depthKey = makeSurfaceKey(view);
+            depthKey.format = view.format;
+            complete &= surface.format != 5 || !liveDepthBacking(depthKey);
+            rendered |= renderedVersion(view) != nullptr;
+        }
+        if (complete && rendered) {
+            layers.reserve(chain.views.size());
+            for (const auto &view: chain.views) {
+                std::shared_ptr<RasterReadback> version;
+                if (const auto *pending = renderedVersion(view))
+                    version = *pending;
+                else if (!(version = cpuBackingVersion(view))) { // else left on the CPU by a software draw or a readback
+                    version = guestVersion(view);
+                    chain.guestLayers = true;
+                }
+                if (!version) {
+                    layers.clear();
+                    break;
+                }
+                layers.push_back(std::move(version));
             }
         }
-        // Entirely on the CPU, the chain is shared as one snapshot instead.
-        if (!rendered)
-            return {};
-        return result;
+        chain.layers = std::move(layers);
+        chain.seen.clear();
+        for (const auto *version: chain.versions) // after the lookups above, which may resolve clears
+            chain.seen.push_back(*version);
+        return chain.layers;
     }
 
     std::shared_ptr<const std::vector<std::uint8_t>> Gx2Replayer::layerSnapshot(const Surface &surface)
@@ -1351,8 +1450,8 @@ namespace Core::Gfx {
             return {};
         const bool knownUnorm =
                 !(surface.format & 0x300u) && (format == 1 || format == 7 || format == 8 || format == 0x1A || (format >= 0x31 && format <= 0x35));
-        if (!knownUnorm && surface.format != 5 && surface.format != 0x234 && surface.format != 0x235 && surface.format != 0x80E && surface.format != 0x816 &&
-            surface.format != 0x820 && surface.format != 0x823)
+        if (!knownUnorm && !unorm16Format(colorFormat(surface.format)) && surface.format != 0x234 && surface.format != 0x235 &&
+            surface.format != 0x80E && surface.format != 0x816 && surface.format != 0x820 && surface.format != 0x823)
             return {}; // Do not turn the legacy decoder's unknown-format placeholder into a native texture.
         if (!m_mem || surface.aa || (surface.dimension != 1 && surface.dimension != 3 && surface.dimension != 5) || !surface.sliceCount ||
             surface.sliceCount > 256 || (surface.dimension == 1 && surface.sliceCount != 1) || surface.firstMip >= std::max(1u, surface.mipCount) ||
@@ -1545,14 +1644,14 @@ namespace Core::Gfx {
                 const auto &slice = slices[level * surface.sliceCount + layer];
                 if (singleChannel) {
                     // Preserve R16_UNORM precision and defer the component map to
-                    // the image view. Mixed chains may include color passes
-                    // rendered into the replayer's canonical RGBA8 backing.
+                    // the image view. Mixed chains may include color passes, whose
+                    // backings are linear.
                     if (const auto *backing = findViewBacking(slice)) {
-                        if (slice.pitch < view.width || std::uint64_t(slice.pitch) * view.height * 4 > backing->size())
+                        if (slice.pitch < view.width || std::uint64_t(slice.pitch) * view.height * 2 > backing->size())
                             return {};
                         for (unsigned y = 0; y < view.height; ++y)
                             for (unsigned x = 0; x < view.width; ++x)
-                                values.push_back(float((*backing)[(std::size_t(y) * slice.pitch + x) * 4]) / 255.f);
+                                values.push_back(readFloatColor(backing->data() + (std::size_t(y) * slice.pitch + x) * 2, ColorFormat::R16Unorm)[0]);
                         continue;
                     }
                     const auto *pixels = m_mem->hostPtr(slice.imagePtr, slice.imageSize);
@@ -1856,15 +1955,20 @@ namespace Core::Gfx {
         const bool signedBc = surface.format == 0x234 || surface.format == 0x235;
         const bool blockFormat = surface.format == 0x31 || surface.format == 0x431 || surface.format == 0x32 || surface.format == 0x33 ||
                                  surface.format == 0x34 || surface.format == 0x35 || signedBc;
-        if ((blocksOnly && !blockFormat) ||
-            (floatTexels && (blocksOnly || (colorFormat(surface.format) == ColorFormat::RGBA8 && surface.format != 0xF))))
+        // Raw elements of the other color formats detile like blocks of a single texel.
+        const bool elements = blocksOnly && colorFormat(surface.format) != ColorFormat::RGBA8;
+        if ((blocksOnly && !blockFormat && !elements) || (floatTexels && (blocksOnly || colorFormat(surface.format) == ColorFormat::RGBA8)))
             return {};
         const bool floating = floatTexels || signedBc;
         const std::uint64_t pixels = std::uint64_t(surface.width) * surface.height;
         if (!blocksOnly && pixels > entryBudget / (floating ? 16 : 4))
             return {};
-        const unsigned blockBytes = surface.format == 0x235 || surface.format == 0x35 || surface.format == 0x32 || surface.format == 0x33 ? 16 : 8;
-        const std::uint64_t bytes = blocksOnly ? ((std::uint64_t(surface.width) + 3) / 4) * ((std::uint64_t(surface.height) + 3) / 4) * blockBytes
+        const unsigned blockSize = elements ? 1 : 4;
+        const unsigned blockBytes = elements ? colorElementBytes(colorFormat(surface.format))
+                                    : surface.format == 0x235 || surface.format == 0x35 || surface.format == 0x32 || surface.format == 0x33 ? 16
+                                                                                                                                            : 8;
+        const std::uint64_t bytes = blocksOnly ? ((std::uint64_t(surface.width) + blockSize - 1) / blockSize) *
+                                                         ((std::uint64_t(surface.height) + blockSize - 1) / blockSize) * blockBytes
                                                : pixels * (floating ? 16 : 4);
         if (!m_mem || !surface.imagePtr || !surface.imageSize || !surface.width || !surface.height || bytes > entryBudget ||
             surface.imageSize > entryBudget - bytes || std::uint64_t(surface.imagePtr) + surface.imageSize > 0x100000000ull ||
@@ -1915,7 +2019,7 @@ namespace Core::Gfx {
                             std::copy(texel.begin(), texel.end(), decoded->floating.data() + (std::size_t(y) * surface.width + x) * 4);
                         }
                 } else if (blocksOnly) {
-                    const auto width = (surface.width + 3) / 4, height = (surface.height + 3) / 4;
+                    const auto width = (surface.width + blockSize - 1) / blockSize, height = (surface.height + blockSize - 1) / blockSize;
                     for (unsigned y = 0; y < height; ++y)
                         for (unsigned x = 0; x < width; ++x) {
                             const auto offset = tiledElementOffset(x, y, surface.pitch, blockBytes * 8, surface.tileMode, surface.swizzle);
@@ -2187,7 +2291,7 @@ namespace Core::Gfx {
                 }
                 return mapped;
             }
-            if (format != ColorFormat::RGBA8 && !depthPixels && s.width && s.height && m_mem) {
+            if (format != ColorFormat::RGBA8 && (s.format != 5 || floatBacking) && !depthPixels && s.width && s.height && m_mem) {
                 std::array<float, 4> raw{};
                 const auto offset = floatBacking ? (std::size_t(y) * s.pitch + x) * elementBytes
                                                  : tiledElementOffset(x, y, s.pitch, elementBytes * 8, s.tileMode, s.swizzle);
@@ -2530,7 +2634,7 @@ namespace Core::Gfx {
             const std::uint64_t base = it->first.imagePtr;
             const std::uint64_t bytes = std::uint64_t(it->first.pitch) * it->first.height * depthElementBytes(it->second.format);
             if (base < end && begin < base + bytes && !(m_depthTest && it->first.imagePtr == m_depth.imagePtr))
-                it->second.aliasedByColor = true;
+                setColorAlias(it->second, true);
             ++it;
         }
     }
@@ -2824,13 +2928,14 @@ namespace Core::Gfx {
                 return {128, 128, 128, 255};
             return {px[1], 0, 0, 255};
         }
-        if (s.format == 0xF) {
-            const auto off = tiledElementOffset(tx, ty, s.pitch, 32, tile, s.swizzle);
-            if (std::uint64_t(off) + 4 > s.imageSize || std::uint64_t(s.imagePtr) + off + 4 > 0x100000000ull)
+        if (const auto format = colorFormat(s.format); unorm16Format(format)) {
+            const auto bytes = colorElementBytes(format);
+            const auto off = tiledElementOffset(tx, ty, s.pitch, bytes * 8, tile, s.swizzle);
+            if (std::uint64_t(off) + bytes > s.imageSize || std::uint64_t(s.imagePtr) + off + bytes > 0x100000000ull)
                 return {128, 128, 128, 255};
-            if (const auto *px = m_mem->hostPtr(s.imagePtr + off, 4)) {
-                const auto value = decodeRg16Unorm(px);
-                return {byteFromUnit(value[0]), byteFromUnit(value[1]), 0, 255};
+            if (const auto *px = m_mem->hostPtr(s.imagePtr + off, bytes)) {
+                const auto value = readFloatColor(px, format);
+                return {byteFromUnit(value[0]), byteFromUnit(value[1]), byteFromUnit(value[2]), byteFromUnit(value[3])};
             }
             return {128, 128, 128, 255};
         }
@@ -3854,7 +3959,7 @@ namespace Core::Gfx {
         // CPU readers below apply it first (prepareSoftwareInputs).
         auto *drawDepth = m_depthTest ? depthBacking(m_depth, false, false) : nullptr;
         if (drawDepth && m_depthWrite)
-            drawDepth->aliasedByColor = false;
+            setColorAlias(*drawDepth, false);
         auto *drawStencil = m_stencilTest ? depthBacking(m_depth, false, false) : nullptr;
         // Software raster and copied-back native results write drawDepth->pixels during this call.
         struct DepthWrites {
@@ -4054,6 +4159,7 @@ namespace Core::Gfx {
         std::uint32_t preshadedBase = 0;
         std::array<std::shared_ptr<MipSnapshot>, 18> vertexMips{};
         std::array<bool, 18> vertexMipChecked{};
+        std::array<RenderedLayers, 18> vertexChains; // renderedSubresources() of mipmapped views
         const LatteVsInterp::TextureFetch vertexFetch = [&](const LatteVsInterp::TextureRequest &request, std::array<float, 4> &rgba) {
             if (request.resource >= m_vertexTextures.size() || request.resource >= vertexMips.size() || request.sampler >= m_vertexSamplers.size())
                 return false;
@@ -4522,7 +4628,7 @@ namespace Core::Gfx {
                 texBase = nullptr;
         }
         auto sampleTexel = [&](float uu, float vv) -> std::array<std::uint8_t, 4> {
-            if (colorFormat(m_texture.format) != ColorFormat::RGBA8 || m_texture.format == 0xF) {
+            if (colorFormat(m_texture.format) != ColorFormat::RGBA8) {
                 const auto value = sampleTexture(m_texture, TextureSampler{}, uu, vv);
                 return {byteFromUnit(value[0]), byteFromUnit(value[1]), byteFromUnit(value[2]), byteFromUnit(value[3])};
             }
@@ -4924,6 +5030,9 @@ namespace Core::Gfx {
                 if (!pixel.colorValid)
                     for (unsigned c = 0; c < 4; ++c)
                         color[c] = float(texel[c]) / 255.f;
+                if (unorm16Format(targetFormat)) // blending sees the clamped export
+                    for (auto &channel: color)
+                        channel = channel > 0.f ? std::min(channel, 1.f) : 0.f;
                 if (targetBlendEnabled)
                     color = blendFloatColor(color, readFloatColor(dst, targetFormat), blend.colorSrcBlend, blend.colorDstBlend, blend.colorCombine,
                                             blend.useAlphaBlend ? blend.alphaSrcBlend : blend.colorSrcBlend,
@@ -5113,6 +5222,12 @@ namespace Core::Gfx {
                     // If the chain cannot be bound, assemble indexed vertices
                     // once each instead of interpreting them per triangle corner.
                     if (binding.explicitLod && surface.mipCount > 1) {
+                        // Rendered chains are assembled on the GPU instead (see the bindings below).
+                        auto &rendered = vertexChains[binding.resource];
+                        if (rendered.empty() && !vertexMipChecked[binding.resource] && gpuMipLevels())
+                            rendered = renderedSubresources(surface, viewLevels(surface));
+                        if (!rendered.empty())
+                            return true;
                         auto &snapshot = vertexMips[binding.resource];
                         if (!vertexMipChecked[binding.resource]) {
                             vertexMipChecked[binding.resource] = true;
@@ -5969,10 +6084,6 @@ namespace Core::Gfx {
                 }
             ownedTextures.reserve(allBindings.size());
             ownedFloatTextures.reserve(allBindings.size());
-            static const bool deferredRender = [] {
-                const auto *value = std::getenv("WEMU_NATIVE_DEFER_READBACK");
-                return value && std::string_view(value) == "1";
-            }();
             // Reject derivative-dependent draws before resolving large texture
             // arrays. The backend checks the same constraints at submission.
             if (shader.requiresDerivativeFreeSampling && dynamic_cast<VulkanRasterBackend *>(m_rasterBackend.get()))
@@ -6038,7 +6149,7 @@ namespace Core::Gfx {
                         } else if (colorFormat(surface.format) == ColorFormat::RG32Float) {
                             texture.rg32Bytes = *layers;
                             texture.rg32Pitch = surface.width;
-                        } else if (halfFloatFormat(colorFormat(surface.format))) {
+                        } else if (wordChannelFormat(colorFormat(surface.format))) {
                             texture.halfBytes = *layers;
                             texture.halfPitch = surface.width;
                             texture.halfFormat = colorFormat(surface.format);
@@ -6058,14 +6169,13 @@ namespace Core::Gfx {
                         continue;
                     }
                 }
-                if (!vertexBinding && (surface.dimension == 3 || binding.explicitLod) && m_rasterBackend->supportsRenderedMipLevels() &&
-                    deferredRender) {
+                if ((surface.dimension == 3 || binding.explicitLod) && gpuMipLevels()) {
                     // Levels and cube faces still on the GPU are assembled there, not snapshotted.
-                    const auto levels = binding.explicitLod ? std::min(surface.viewMipCount ? surface.viewMipCount : std::max(1u, surface.mipCount),
-                                                                       std::max(1u, surface.mipCount) - surface.firstMip)
-                                                            : 1u;
+                    const auto levels = binding.explicitLod ? viewLevels(surface) : 1u;
                     // A single-level 2D view keeps the ordinary rendered-texture path below.
-                    if (auto subresources = surface.dimension == 1 && levels == 1 ? decltype(renderedSubresources(surface, levels)){}
+                    const bool vertexChain = vertexBinding && levels > 1 && !vertexChains[binding.resource].empty();
+                    if (auto subresources = surface.dimension == 1 && levels == 1 ? RenderedLayers{}
+                                            : vertexChain                         ? vertexChains[binding.resource]
                                                                                   : renderedSubresources(surface, levels);
                         !subresources.empty()) {
                         textures.push_back(
@@ -6105,7 +6215,7 @@ namespace Core::Gfx {
                 // GPU is bound as is: snapshotting it waited for the whole frame rendered so far.
                 const bool singleResident = !vertexBinding && residentTextures && surface.dimension == 1 && surface.mipCount <= 1 &&
                                             !surface.firstMip && !surface.firstSlice && surface.sliceCount == 1 && !surface.aa &&
-                                            surface.format != 5 && surface.format != 0x11 && surface.format != 0x80E && renderedVersion(surface);
+                                            surface.format != 0x11 && surface.format != 0x80E && renderedVersion(surface);
                 if ((vertexBinding && binding.explicitLod && surface.mipCount > 1) ||
                     (!vertexBinding && !singleResident && (surface.dimension == 3 || binding.explicitLod ||
                                        (surface.dimension == 5 &&
@@ -6158,8 +6268,10 @@ namespace Core::Gfx {
                     texture.layers = surface.sliceCount;
                     texture.unorm8Map = texture.r32Map = surface.compMap;
                     if (residentTextures && std::ranges::all_of(layers, [](const auto *layer) { return bool(layer->pending); })) {
+                        std::vector<std::shared_ptr<RasterReadback>> versions;
                         for (const auto *layer: layers)
-                            texture.renderedLayers.push_back(layer->pending);
+                            versions.push_back(layer->pending);
+                        texture.renderedLayers = std::move(versions);
                         texture.renderedDepth = true;
                         texture.unorm8Pitch = surface.pitch;
                         continue;
@@ -6331,7 +6443,8 @@ namespace Core::Gfx {
                     textures.back().snapshotOwner = decoded;
                     continue;
                 }
-                if (colorFormat(surface.format) != ColorFormat::RGBA8) {
+                // Never rendered, R16_UNORM is decoded from guest memory further down.
+                if (colorFormat(surface.format) != ColorFormat::RGBA8 && (surface.format != 5 || backing || renderedVersion(surface))) {
                     textures.back().renderedFormat = colorFormat(surface.format);
                     textures.back().unorm8Map = surface.compMap;
                     textures.back().unorm8Pitch = surface.pitch;
@@ -6346,7 +6459,7 @@ namespace Core::Gfx {
                         } else if (colorFormat(surface.format) == ColorFormat::RG32Float) {
                             textures.back().rg32Bytes = *backing;
                             textures.back().rg32Pitch = surface.pitch;
-                        } else if (halfFloatFormat(colorFormat(surface.format))) {
+                        } else if (wordChannelFormat(colorFormat(surface.format))) {
                             textures.back().halfBytes = *backing;
                             textures.back().halfPitch = surface.pitch;
                             textures.back().halfFormat = colorFormat(surface.format);
@@ -6678,14 +6791,10 @@ namespace Core::Gfx {
                                           drawDepth->stencil, drawDepth->pendingStencil,    drawDepth->stencilClear};
                 draw.depth.preserveInput = preserveDepth;
                 draw.depth.clamp = !m_zClipEnabled;
-                static const bool deferReadback = [] {
-                    const auto *value = std::getenv("WEMU_NATIVE_DEFER_READBACK");
-                    return value && std::string_view(value) == "1";
-                }();
                 const auto executeStart = (profile || nativeAudit) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (profile || nativeAudit)
                     nativePrepareUs = std::chrono::duration_cast<std::chrono::microseconds>(executeStart - prepareStart).count();
-                auto result = deferReadback ? m_rasterBackend->renderDeferred(draw) : m_rasterBackend->render(draw);
+                auto result = deferredReadback() ? m_rasterBackend->renderDeferred(draw) : m_rasterBackend->render(draw);
                 if (profile || nativeAudit)
                     nativeExecuteUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - executeStart).count();
                 if (result) {
@@ -6775,7 +6884,9 @@ namespace Core::Gfx {
                                     const auto error = reference == native || (std::isnan(reference) && std::isnan(native)) ? 0.f
                                                        : std::isfinite(reference) && std::isfinite(native) ? std::abs(reference - native)
                                                                                                            : std::numeric_limits<float>::infinity();
-                                    differences += error > (std::isfinite(reference) ? 1e-5f * std::max(1.f, std::abs(reference)) : 0.f);
+                                    // One step of a 16-bit UNORM channel: ties may round either way.
+                                    const auto tolerance = unorm16Format(targetFormat) ? 1.5f / 65535.f : 1e-5f;
+                                    differences += error > (std::isfinite(reference) ? tolerance * std::max(1.f, std::abs(reference)) : 0.f);
                                     maximum = std::max(maximum, error);
                                 }
                             }
