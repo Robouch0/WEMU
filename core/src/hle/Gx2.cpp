@@ -4,10 +4,13 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <pthread.h>
 #include <thread>
 #include <unordered_map>
@@ -136,6 +139,13 @@ namespace {
             // while these are presented; `replayed` marks newer ones still in the replayer.
             std::vector<std::uint8_t> tvImage, drcImage;
             bool replayed{};
+            // Replayed images the GPU has not delivered yet, oldest first (see gx2_swap).
+            struct ScanImage {
+                    std::vector<std::uint8_t> tv, drc;
+                    std::optional<Core::Gfx::Gx2Replayer::DeferredScan> scan;
+            };
+            std::deque<ScanImage> scans;
+            unsigned timelyScans{};
     };
     HostReplayState &hostReplayState()
     {
@@ -1046,13 +1056,22 @@ namespace {
         };
         // The previous frame is presented after this one is handed to the replay thread, which
         // then renders while the presentation sends it.
-        if (asyncReplay && std::exchange(host.replayed, false))
-            replayer.exchangeFramebuffers(host.tvImage, host.drcImage);
+        // Its pixels may still be on their way from the GPU, which then overlaps the next replay.
+        if (asyncReplay && std::exchange(host.replayed, false)) {
+            auto &image = host.scans.emplace_back();
+            std::swap(image.tv, host.tvImage); // recycle the last presented buffers
+            std::swap(image.drc, host.drcImage);
+            replayer.exchangeFramebuffers(image.tv, image.drc);
+            image.scan = replayer.takeDeferredScan();
+        }
         const bool presentPrevious = asyncReplay && s_haveFrame;
         // A remote GamePad attached during a static stretch needs one rebuild to get its first image.
         const bool drcWanted = cpu.m_renderer && cpu.m_renderer->drc_wanted();
         replayer.setDrcCapture(drcWanted);
-        if (!sameFrame || (drcWanted && (asyncReplay ? host.drcImage : replayer.drcFramebuffer()).empty())) {
+        const auto &latestDrc = !asyncReplay ? replayer.drcFramebuffer() : host.scans.empty() ? host.drcImage : host.scans.back().drc;
+        static const bool dumpsFrames = std::getenv("WEMU_FB_DUMP") || std::getenv("WEMU_FB_DUMP_RICH") || std::getenv("WEMU_FB_DUMP_EVERY");
+        replayer.setDeferredScan(asyncReplay && !dumpsFrames);
+        if (!sameFrame || (drcWanted && latestDrc.empty())) {
             if (asyncReplay) {
                 host.replayed = true;
                 std::swap(host.frame, Core::Gfx::gx2Stream());
@@ -1067,8 +1086,37 @@ namespace {
             s_lastHash = hash;
             s_haveFrame = true;
         }
-        if (presentPrevious)
-            present(host.tvImage, host.drcImage);
+        if (presentPrevious) {
+            const auto presentOldest = [&] {
+                auto &image = host.scans.front();
+                if (image.scan)
+                    image.scan->finish(image.tv);
+                host.tvImage = std::move(image.tv);
+                host.drcImage = std::move(image.drc);
+                host.scans.pop_front();
+                present(host.tvImage, host.drcImage);
+            };
+            const auto arrived = [](const HostReplayState::ScanImage &image, std::chrono::nanoseconds timeout) {
+                return !image.scan || image.scan->ready(timeout);
+            };
+            // Every image is presented, in order. While the GPU is still drawing the only one, the
+            // guest goes on and presents it at the next swap: the GPU then runs alongside the replay
+            // instead of stopping it. The extra frame of latency ends once images arrive in time again.
+            constexpr unsigned steadySwaps = 8;
+            if (host.scans.empty())
+                present(host.tvImage, host.drcImage); // unchanged frame
+            else if (host.scans.size() == 1) {
+                if (sameFrame || arrived(host.scans.front(), std::chrono::milliseconds(1)))
+                    presentOldest();
+                else
+                    host.timelyScans = 0;
+            } else {
+                host.timelyScans = arrived(host.scans.back(), {}) ? host.timelyScans + 1 : 0;
+                presentOldest();
+                if (host.timelyScans >= steadySwaps)
+                    presentOldest();
+            }
+        }
         if (!asyncReplay)
             present(replayer.framebuffer(), replayer.drcFramebuffer());
         Core::Gfx::gx2Stream().clear();
@@ -1762,6 +1810,8 @@ void ReleaseGx2HostResources() noexcept
     host.resourceAlloc = host.resourceFree = 0;
     host.worker.reset(); // finish the frame in flight before its replayer goes away
     host.bufferSnapshots.reset();
+    host.scans.clear();
+    host.timelyScans = 0;
     host.replayer.reset();
     host.frame.clear();
     host.nativeInitialized = false;
