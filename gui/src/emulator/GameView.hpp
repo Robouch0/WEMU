@@ -14,6 +14,8 @@ class GameView : public QQuickItem {
         bool upscaling() const { return m_upscaling; }
         void setUpscaling(bool enabled);
         static bool upscalingAvailable();
+        // Off, the game does not wait for its frames to be shown: the view shows the newest one.
+        void setFrameLimit(bool enabled);
     public slots:
         void setFrame(const QImage &image, quint64 sequence);
     signals:
@@ -31,4 +33,5 @@ class GameView : public QQuickItem {
         QImage m_frame;
         quint64 m_sequence{}, m_revision{}, m_uploaded{}, m_ready{};
         bool m_upscaling{};
+        bool m_frameLimit;
 };

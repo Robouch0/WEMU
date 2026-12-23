@@ -14,21 +14,17 @@ struct FrameNode : QSGSimpleTextureNode {
 };
 
 // WEMU_UNTHROTTLED=1 measures the core, not the display.
-bool unthrottled()
-{
-    static const bool value = qEnvironmentVariableIntValue("WEMU_UNTHROTTLED") == 1;
-    return value;
-}
+bool unthrottled() { return qEnvironmentVariableIntValue("WEMU_UNTHROTTLED") == 1; }
 } // namespace
 
-GameView::GameView(QQuickItem *parent) : QQuickItem(parent)
+GameView::GameView(QQuickItem *parent) : QQuickItem(parent), m_frameLimit(!unthrottled())
 {
     setFlag(ItemHasContents, true);
     connect(
             this, &GameView::frameUploaded, this,
             [this](quint64 sequence, quint64 revision) {
                 // These callbacks and all revision/sequence writes run on the GUI thread.
-                if (!unthrottled() && revision == m_revision && sequence == m_sequence)
+                if (m_frameLimit && revision == m_revision && sequence == m_sequence)
                     m_ready = sequence;
             },
             Qt::QueuedConnection);
@@ -67,6 +63,15 @@ bool GameView::eventFilter(QObject *object, QEvent *event)
     return QQuickItem::eventFilter(object, event);
 }
 
+void GameView::setFrameLimit(bool enabled)
+{
+    if (unthrottled() || enabled == m_frameLimit)
+        return;
+    m_frameLimit = enabled;
+    if (!m_frameLimit)
+        releaseFrame();
+}
+
 bool GameView::upscalingAvailable() { return FrameUpscaler::available(); }
 
 void GameView::setUpscaling(bool enabled)
@@ -89,9 +94,9 @@ void GameView::setFrame(const QImage &image, quint64 sequence)
     if (!sequence)
         m_ready = 0;
     update();
-    // Unthrottled: acknowledge on receipt (the image is already a private copy) so the
+    // No frame limit: acknowledge on receipt (the image is already a private copy) so the
     // window's refresh rate does not pace the core. Each refresh shows the newest frame.
-    if (unthrottled() && sequence) {
+    if (!m_frameLimit && sequence) {
         m_ready = 0;
         QMetaObject::invokeMethod(this, [this, sequence] { emit framePresented(sequence); }, Qt::QueuedConnection);
         return;

@@ -92,6 +92,13 @@ namespace Core::Audio {
             stretcher = std::make_unique<TimeStretcher>();
         resetQueue();
     }
+    void Output::setFastForward(bool enabled)
+    {
+        std::lock_guard lock(mutex);
+        maximumTempo = enabled ? TimeStretcher::fastForwardTempo : TimeStretcher::maximumTempo;
+        stats.productionRate = std::min(stats.productionRate, maximumTempo);
+        stats.tempo = std::min(stats.tempo, maximumTempo);
+    }
     template<typename Sample>
     void Output::enqueue(std::span<const Sample> stereo)
     {
@@ -165,12 +172,12 @@ namespace Core::Audio {
         meterDemand += frames;
         if (meterDemand < sampleRate / 10)
             return; // 100 ms, not the video FPS
-        const double observed = std::clamp(double(meterInput) / double(meterDemand), .25, 1.25);
+        const double observed = std::clamp(double(meterInput) / double(meterDemand), TimeStretcher::minimumTempo, maximumTempo);
         stats.productionRate = meterMeasured ? stats.productionRate * .75 + observed * .25 : observed;
         // Slow feedback corrects queue drift without periodically inserting
         // silence. Source pitch and the guest clock are untouched.
         const double errorSeconds = ((double(size) / 2) - latencyFrames) / sampleRate;
-        const double target = std::clamp(stats.productionRate + std::clamp(errorSeconds * .5, -.06, .06), .25, 1.25);
+        const double target = std::clamp(stats.productionRate + std::clamp(errorSeconds * .5, -.06, .06), TimeStretcher::minimumTempo, maximumTempo);
         stats.tempo = meterMeasured ? stats.tempo * .5 + target * .5 : target;
         meterMeasured = true;
         meterInput = meterDemand = 0;

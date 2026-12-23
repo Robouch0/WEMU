@@ -138,13 +138,8 @@
     </message>
     <message>
         <location filename="../qml/pages/GameSessionView.qml" line="34"/>
-        <source>Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear in full screen.</source>
-        <translation>Espera a la pantalla antes de mostrar un fotograma. Sin ella, el juego responde antes a tus controles, pero la imagen puede cortarse a pantalla completa.</translation>
-    </message>
-    <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="35"/>
-        <source>Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear. Applies when WEMU next starts.</source>
-        <translation>Espera a la pantalla antes de mostrar un fotograma. Sin ella, el juego responde antes a tus controles, pero la imagen puede cortarse. Se aplica la próxima vez que se inicie WEMU.</translation>
+        <source>Runs the game at its intended frame rate. Off, the frame rate is unlimited: a game may run faster than it should, and the image may tear.</source>
+        <translation>El juego va a la velocidad prevista. Sin ella, los FPS no tienen límite: un juego puede ir demasiado rápido y la imagen puede cortarse.</translation>
     </message>
     <message>
         <location filename="../qml/pages/GameSessionView.qml" line="41"/>

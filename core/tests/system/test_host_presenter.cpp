@@ -58,6 +58,28 @@ TEST(HostPresenterTest, FramesCarryTheGuestSwapInterval)
     EXPECT_EQ(transport->lastStatistics.swapInterval, 2u);
 }
 
+TEST(HostPresenterTest, WithoutAFrameLimitPresentsDoNotWait)
+{
+    auto presenter = std::make_unique<TestPresenter>();
+    auto *transport = presenter.get();
+    Renderer renderer(std::move(presenter));
+    const std::vector<std::uint8_t> frame(4 * 4 * 4, 37);
+    const auto elapsed = [&] {
+        const auto started = std::chrono::steady_clock::now();
+        for (unsigned i = 0; i < 6; ++i)
+            renderer.flip_tv(frame.data(), 4, 4);
+        return std::chrono::steady_clock::now() - started;
+    };
+    // The first present starts the cadence: five refreshes at 60 Hz follow.
+    EXPECT_GE(elapsed(), std::chrono::milliseconds(80));
+    transport->commands = {{Action::FrameLimit, 0}};
+    ASSERT_TRUE(renderer.poll_events());
+    EXPECT_LT(elapsed(), std::chrono::milliseconds(40));
+    transport->commands = {{Action::FrameLimit, 1}};
+    ASSERT_TRUE(renderer.poll_events());
+    EXPECT_GE(elapsed(), std::chrono::milliseconds(80));
+}
+
 TEST(HostPresenterTest, SafePauseAcknowledgementPreservesCountersAndStopsInput)
 {
     auto presenter = std::make_unique<TestPresenter>();

@@ -8,6 +8,9 @@ namespace Core::Audio {
     // units. Processing belongs to the producer, never the SDL callback.
     class TimeStretcher {
         public:
+            static constexpr double minimumTempo = .25, maximumTempo = 1.25;
+            // For a game that runs faster than it should.
+            static constexpr double fastForwardTempo = 4;
             TimeStretcher();
             ~TimeStretcher();
             void reset();

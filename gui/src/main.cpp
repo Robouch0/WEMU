@@ -144,6 +144,13 @@ int main(int argc, char *argv[])
         qFatal("The game presentation item was not created");
     QObject::connect(&launcher, &EmulatorLauncher::frameReady, gameView, &GameView::setFrame);
     QObject::connect(gameView, &GameView::framePresented, &launcher, &EmulatorLauncher::acknowledgeFrame);
+    // Without vertical sync the game runs as fast as it can, not at the rate it is made for.
+    const auto applyFrameLimit = [&] {
+        launcher.setFrameLimit(preferences.verticalSync());
+        gameView->setFrameLimit(preferences.verticalSync());
+    };
+    QObject::connect(&preferences, &AppPreferences::changed, gameView, applyFrameLimit);
+    applyFrameLimit();
     installSessionProbe(app, launcher, *gameView);
     const int result = app.exec();
     input.stopPolling();

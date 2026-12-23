@@ -138,13 +138,8 @@
     </message>
     <message>
         <location filename="../qml/pages/GameSessionView.qml" line="34"/>
-        <source>Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear in full screen.</source>
-        <translation>화면 주기에 맞춰 프레임을 표시합니다. 끄면 조작에 더 빨리 반응하지만 전체 화면에서 화면이 찢어져 보일 수 있습니다.</translation>
-    </message>
-    <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="35"/>
-        <source>Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear. Applies when WEMU next starts.</source>
-        <translation>화면 주기에 맞춰 프레임을 표시합니다. 끄면 조작에 더 빨리 반응하지만 화면이 찢어져 보일 수 있습니다. 다음에 WEMU를 시작할 때 적용됩니다.</translation>
+        <source>Runs the game at its intended frame rate. Off, the frame rate is unlimited: a game may run faster than it should, and the image may tear.</source>
+        <translation>게임을 원래 속도로 실행합니다. 끄면 FPS 제한이 없어져 게임이 너무 빨라지거나 화면이 찢어져 보일 수 있습니다.</translation>
     </message>
     <message>
         <location filename="../qml/pages/GameSessionView.qml" line="41"/>

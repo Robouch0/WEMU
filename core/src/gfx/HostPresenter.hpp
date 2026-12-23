@@ -31,7 +31,8 @@ namespace Core::Gfx {
     // Presentation/control transport, independent of the guest GPU and toolkit.
     class HostPresenter {
         public:
-            enum class Action : std::uint32_t { Pause = 1, Resume, Stop, Buttons, DrcStream, AudioVolume };
+            // FrameLimit 1 paces presents to the rate the guest asks for, 0 presents as fast as it can.
+            enum class Action : std::uint32_t { Pause = 1, Resume, Stop, Buttons, DrcStream, AudioVolume, FrameLimit };
             struct Command {
                     Action action{};
                     std::uint32_t value{};

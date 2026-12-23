@@ -247,7 +247,7 @@ void Renderer::pacePresentation(unsigned swapInterval)
     // the full rate. At most one refresh of delay is made up; longer stalls restart the cadence.
     const auto target = std::chrono::duration_cast<Clock::duration>(Core::Timing::swapDuration(swapInterval));
     const auto now = Clock::now();
-    if (unthrottled || !m_pacingReady) {
+    if (unthrottled || !m_frameLimit || !m_pacingReady) {
         m_lastFlip = now;
     } else {
         const auto deadline = m_lastFlip + target;
@@ -298,6 +298,10 @@ void Renderer::processHostCommands(std::chrono::milliseconds wait)
                 break;
             case Action::DrcStream:
                 m_drcWanted = command.value != 0;
+                break;
+            case Action::FrameLimit:
+                m_frameLimit = command.value != 0;
+                Core::Audio::output().setFastForward(!m_frameLimit);
                 break;
         }
     }

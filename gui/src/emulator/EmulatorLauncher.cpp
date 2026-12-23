@@ -349,6 +349,7 @@ void EmulatorLauncher::readChannel()
                     throw std::runtime_error("Incompatible game display protocol");
                 m_connected = true;
                 sendCommand(quint32(Core::Gfx::HostPresenter::Action::AudioVolume), sessionVolume());
+                sendCommand(quint32(Core::Gfx::HostPresenter::Action::FrameLimit), m_frameLimit);
                 if (m_drcStreaming)
                     sendCommand(5, 1);
                 m_gamepadDirty = true;
@@ -574,6 +575,14 @@ void EmulatorLauncher::setDrcStreaming(bool enabled)
         return;
     m_drcStreaming = enabled;
     sendCommand(5, enabled ? 1 : 0);
+}
+
+void EmulatorLauncher::setFrameLimit(bool enabled)
+{
+    if (enabled == m_frameLimit)
+        return;
+    m_frameLimit = enabled;
+    sendCommand(quint32(Core::Gfx::HostPresenter::Action::FrameLimit), enabled);
 }
 
 void EmulatorLauncher::sendButtons()

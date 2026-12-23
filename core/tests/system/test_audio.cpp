@@ -307,6 +307,43 @@ TEST(AudioTimeStretchTest, MissingInputEventuallyProducesSilenceInsteadOfRepeati
     EXPECT_TRUE(std::all_of(received.begin(), received.end(), [](auto value) { return value == 0; }));
 }
 
+TEST(AudioTimeStretchTest, FastForwardPlaysEverySoundAtItsPitch)
+{
+    const auto run = [](bool fastForward) {
+        Core::Audio::Output output(Core::Audio::Output::defaultLatencyFrames, true);
+        output.setFastForward(fastForward);
+        std::array<float, 1600> source{};
+        std::array<std::int16_t, 1024> block{};
+        std::vector<std::int16_t> steady;
+        unsigned producer = 0;
+        std::uint64_t warmDrops = 0;
+        for (unsigned now = 0; now < 48000 * 6; now += 512) {
+            for (; producer * 800u <= now * 2; ++producer) { // twice the speed
+                for (unsigned i = 0; i < 800; ++i)
+                    source[i * 2] = source[i * 2 + 1] = std::sin((producer * 800 + i) * 440.0 * 2 * M_PI / 48000) * 10000;
+                output.submit(source);
+            }
+            output.read(block);
+            if (now < 48000 * 3)
+                warmDrops = output.statistics().droppedFrames;
+            else
+                steady.insert(steady.end(), block.begin(), block.end());
+        }
+        const auto stats = output.statistics();
+        if (fastForward) {
+            EXPECT_EQ(stats.droppedFrames, warmDrops);
+            EXPECT_NEAR(stats.tempo, 2, .1);
+            EXPECT_NEAR(toneFrequency(steady, 0), 440, 3);
+        } else
+            EXPECT_GT(stats.droppedFrames, warmDrops);
+        // Back to a limited frame rate, the tempo is one the game's normal speed allows.
+        output.setFastForward(false);
+        EXPECT_LE(output.statistics().tempo, 1.25);
+    };
+    run(false);
+    run(true);
+}
+
 TEST(AudioTimeStretchTest, Sustained35And40FpsDeliveryDoesNotCycleThroughSilence)
 {
     const auto run = [](unsigned fps, bool enabled) {

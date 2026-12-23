@@ -29,6 +29,8 @@ namespace Core::Audio {
             void setVolume(unsigned percent);
             void setLatencyFrames(unsigned frames);
             void setTimeStretchEnabled(bool enabled);
+            // The game has no frame limit: play all of its sound faster rather than drop what is late.
+            void setFastForward(bool enabled);
             void submit(std::span<const std::int16_t> stereo);
             void submit(std::span<const float> stereo);
             void read(std::span<std::int16_t> stereo);
@@ -52,6 +54,7 @@ namespace Core::Audio {
             Statistics stats{};
             std::unique_ptr<TimeStretcher> stretcher;
             std::uint64_t meterInput{}, meterDemand{};
+            double maximumTempo{1.25};
             bool stretchEnabled{}, meterStarted{}, meterMeasured{};
             std::uint32_t device{};
             bool ownsSubsystem{}, paused{};

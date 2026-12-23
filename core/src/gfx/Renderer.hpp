@@ -300,6 +300,7 @@ class Renderer {
         std::unique_ptr<Core::Gfx::HostPresenter> m_hostPresenter;
         std::uint32_t m_hostButtons{};
         bool m_drcWanted{};
+        bool m_frameLimit{true};
         std::deque<std::uint32_t> m_hostButtonSamples;
         Core::UI::FrameRate m_presentRate, m_movieRate;
         std::vector<std::uint8_t> m_pauseBackground;

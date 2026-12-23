@@ -30,9 +30,7 @@ Item {
             },
             {
                 text: qsTr("Vertical sync: %1").arg(onOff(AppPreferences.verticalSync)),
-                description: Qt.platform.os === "osx"
-                             ? qsTr("Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear in full screen.")
-                             : qsTr("Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear. Applies when WEMU next starts."),
+                description: qsTr("Runs the game at its intended frame rate. Off, the frame rate is unlimited: a game may run faster than it should, and the image may tear."),
                 apply: () => AppPreferences.verticalSync = !AppPreferences.verticalSync
             }
         ]

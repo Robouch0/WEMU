@@ -282,7 +282,7 @@ def main():
                 body = read_exact(connection, size)
                 kind, = struct.unpack_from("<I", body)
                 if kind == 1:
-                    if body != struct.pack("<II", 1, 7):
+                    if body not in (struct.pack("<II", 1, 7), struct.pack("<II", 1, 8)):
                         raise ValueError("unsupported desktop protocol version")
                     if args.drc:
                         send(connection, struct.pack("<III", 4, 5, 1))

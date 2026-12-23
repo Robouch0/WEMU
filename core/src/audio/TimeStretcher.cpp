@@ -31,7 +31,7 @@ namespace Core::Audio {
     }
     void TimeStretcher::setTempo(double tempo)
     {
-        if (!std::isfinite(tempo) || tempo < .25 || tempo > 1.25)
+        if (!std::isfinite(tempo) || tempo < minimumTempo || tempo > fastForwardTempo)
             throw std::invalid_argument("Audio tempo is outside the supported range");
         if (std::abs(tempo - impl->tempo) >= .0001) {
             impl->processor.setTempo(tempo);
