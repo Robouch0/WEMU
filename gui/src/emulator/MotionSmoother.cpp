@@ -3,12 +3,18 @@
 #include <algorithm>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "FrameGenerator.hpp"
 
 namespace {
     // Milliseconds. Slower than this is a loading screen or a pause, not motion.
     constexpr double slowestFrame = 100;
+    // Milliseconds without generated images once the machine or the display cannot keep up with them,
+    // longer each time it happens again soon.
+    constexpr double shortestRest = 5000, longestRest = 80000, soon = 30000;
+    // One late image in five, lasting, is too many.
+    constexpr int lateCost = 4, tooLate = 40;
 } // namespace
 
 class MotionSmoother::Worker : public QObject {
@@ -49,85 +55,122 @@ MotionSmoother::~MotionSmoother()
     m_thread.wait();
 }
 
-// Average over the last frames, or 0 until two have arrived.
+double MotionSmoother::now() const { return double(m_clock.nsecsElapsed()) / 1e6; }
+
+// Median over the last frames, which a few slow ones do not change, or 0 until there are enough.
 double MotionSmoother::frameTime() const
 {
-    return m_arrivals.size() < 2 ? 0 : (m_arrivals.back() - m_arrivals.front()) / double(m_arrivals.size() - 1);
+    if (m_arrivals.size() < 5)
+        return 0;
+    std::vector<double> times;
+    for (std::size_t i = 1; i < m_arrivals.size(); ++i)
+        times.push_back(m_arrivals[i] - m_arrivals[i - 1]);
+    const auto middle = times.begin() + std::ptrdiff_t(times.size() / 2);
+    std::ranges::nth_element(times, middle);
+    return *middle;
 }
 
-void MotionSmoother::push(const QImage &frame, quint64 sequence, double refreshRate)
+bool MotionSmoother::push(const QImage &frame, double refreshRate)
 {
-    const double now = double(m_clock.nsecsElapsed()) / 1e6;
-    if (!m_arrivals.empty() && now - m_arrivals.back() > slowestFrame) {
+    const double time = now();
+    if (!m_arrivals.empty() && time - m_arrivals.back() > slowestFrame) {
         m_arrivals.clear();
         m_following = false;
     }
-    m_arrivals.push_back(now);
-    if (m_arrivals.size() > 9)
+    m_arrivals.push_back(time);
+    if (m_arrivals.size() > 10)
         m_arrivals.pop_front();
+    if (frame.size() != m_requestedSize)
+        prepare(frame.size());
     // A little under two refreshes a frame still fits: the frame time varies.
-    if (frameTime() * refreshRate / 1000 < 1.8) {
-        m_following = false;
-        m_images.push_back({frame, sequence});
-        showNext();
-        return;
+    if (frame.size() != m_generatorSize || time < m_resume || frameTime() * refreshRate / 1000 < 1.8) {
+        dropImages();
+        return false;
     }
-    if (frame.size() != m_requestedSize) {
-        m_requestedSize = frame.size();
-        m_generatorSize = {};
-        QMetaObject::invokeMethod(m_worker, [this, size = frame.size()] {
-            if (m_worker->prepare(size))
-                QMetaObject::invokeMethod(this, [this, size] { generatorReady(size); }, Qt::QueuedConnection);
-        });
+    if (m_generating.isNull())
+        generate(frame);
+    else {
+        if (!m_next.isNull())
+            late();
+        m_next = frame;
     }
-    if (frame.size() != m_generatorSize) {
-        m_images.push_back({frame, sequence});
-        showNext();
-        return;
-    }
-    m_generating.push_back({frame, sequence});
-    QMetaObject::invokeMethod(m_worker, [this, frame, follows = std::exchange(m_following, true), session = m_session] {
-        const auto image = m_worker->advance(frame, follows);
-        QMetaObject::invokeMethod(this, [this, image, session] { generated(image, session); }, Qt::QueuedConnection);
+    return true;
+}
+
+void MotionSmoother::prepare(QSize size)
+{
+    m_requestedSize = size;
+    m_generatorSize = {};
+    QMetaObject::invokeMethod(m_worker, [this, size] {
+        if (m_worker->prepare(size))
+            QMetaObject::invokeMethod(
+                    this,
+                    [this, size] {
+                        if (size == m_requestedSize)
+                            m_generatorSize = size;
+                    },
+                    Qt::QueuedConnection);
     });
 }
 
-void MotionSmoother::generatorReady(QSize size)
+void MotionSmoother::generate(const QImage &frame)
 {
-    if (size == m_requestedSize)
-        m_generatorSize = size;
+    m_generating = frame;
+    QMetaObject::invokeMethod(m_worker, [this, frame, follows = std::exchange(m_following, true), session = m_session] {
+        const auto image = m_worker->advance(frame, follows);
+        QMetaObject::invokeMethod(
+                this,
+                [this, image, session] {
+                    if (session == m_session)
+                        generated(image);
+                },
+                Qt::QueuedConnection);
+    });
 }
 
-void MotionSmoother::generated(const QImage &image, unsigned session)
+void MotionSmoother::generated(const QImage &image)
 {
-    if (session != m_session)
-        return;
-    auto frame = std::move(m_generating.front());
-    m_generating.pop_front();
-    if (!image.isNull()) {
-        // Slightly closer than evenly spaced, so that a late image does not delay all those after it.
-        frame.wait = frameTime() / 2 * 0.9;
-        m_images.push_back({image, std::exchange(frame.sequence, 0), frame.wait});
+    // Images still waiting are from the frame before: showing them now would only delay these ones.
+    if (m_images.empty())
+        m_lateness = std::max(0, m_lateness - 1);
+    else {
+        m_images.clear();
+        late();
     }
-    m_images.push_back(std::move(frame));
+    if (!image.isNull())
+        m_images.push_back({image});
+    // Slightly closer than evenly spaced, so that a late image does not delay all those after it.
+    m_images.push_back({std::exchange(m_generating, {}), image.isNull() ? 0 : frameTime() / 2 * 0.9});
+    if (!m_next.isNull())
+        generate(std::exchange(m_next, {}));
     showNext();
+}
+
+void MotionSmoother::late()
+{
+    m_lateness += lateCost;
+    if (m_lateness < tooLate)
+        return;
+    m_lateness = 0;
+    m_rest = m_resume > 0 && now() - m_resume < soon ? std::min(m_rest * 2, longestRest) : shortestRest;
+    m_resume = now() + m_rest;
 }
 
 void MotionSmoother::showNext()
 {
-    // One at a time: the display would skip an image replaced before its refresh.
-    if (m_showing || m_images.empty())
+    // One at a time: the display would skip an image replaced before its refresh. A window that
+    // stopped refreshing without a word must not hold them forever.
+    if (m_images.empty() || (m_showing && now() - m_lastShow < slowestFrame))
         return;
-    const double now = double(m_clock.nsecsElapsed()) / 1e6;
-    if (const double wait = m_lastShow + m_images.front().wait - now; wait >= 0.5) {
+    if (const double wait = m_lastShow + m_images.front().wait - now(); wait >= 0.5) {
         m_timer.start(std::max(1, qRound(wait)));
         return;
     }
-    const auto image = std::move(m_images.front());
+    const auto image = std::move(m_images.front().pixels);
     m_images.pop_front();
-    m_lastShow = now;
+    m_lastShow = now();
     m_showing = true;
-    emit show(image.pixels, image.sequence);
+    emit show(image);
 }
 
 void MotionSmoother::shown()
@@ -138,13 +181,13 @@ void MotionSmoother::shown()
 
 void MotionSmoother::flush()
 {
-    Image newest;
-    for (auto *images: {&m_images, &m_generating})
-        for (auto &image: *images)
-            newest = {image.pixels, std::max(newest.sequence, image.sequence), 0};
+    const auto newest = !m_next.isNull()         ? m_next
+                        : !m_generating.isNull() ? m_generating
+                        : !m_images.empty()      ? m_images.back().pixels
+                                                 : QImage();
     clear();
-    if (!newest.pixels.isNull())
-        emit show(newest.pixels, newest.sequence);
+    if (!newest.isNull())
+        emit show(newest);
 }
 
 void MotionSmoother::release()
@@ -153,12 +196,20 @@ void MotionSmoother::release()
     QMetaObject::invokeMethod(m_worker, [this] { m_worker->release(); });
 }
 
-void MotionSmoother::clear()
+// The next frame is shown without them, and does not follow the last one generated from.
+void MotionSmoother::dropImages()
 {
     ++m_session;
     m_timer.stop();
     m_images.clear();
-    m_generating.clear();
-    m_arrivals.clear();
+    m_generating = m_next = {};
     m_following = m_showing = false;
+}
+
+void MotionSmoother::clear()
+{
+    dropImages();
+    m_arrivals.clear();
+    m_lateness = 0;
+    m_resume = 0;
 }

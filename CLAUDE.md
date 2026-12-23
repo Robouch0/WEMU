@@ -200,15 +200,20 @@ Réglages d'affichage en jeu (menu pause, 23 décembre 2026) :
   de l'eau de BotW ressort aussi ;
 - génération d'images (`MotionSmoother`, `MetalFrameGenerator.mm`, macOS 15.4) : une image calculée
   entre deux images du jeu, éteinte par défaut. À l'écran, BotW (lac, Link qui court) passe de 29,2
-  à 59,6 images par seconde et MK8 conduit de 59,7 à 119,0, sans perte de FPS du jeu. Coût : 10 à
-  12 ms de GPU par image, et l'image réelle s'affiche 20 à 30 ms plus tard. Il faut un écran deux
+  à 59,6 images par seconde et MK8 conduit de 59,7 à 119,0. Coût : 10 à 12 ms de GPU par image, 1 FPS
+  du jeu sur BotW (30,8 → 29,7, aucun sur MK8), et l'image réelle s'affiche 20 à 30 ms plus tard. Il faut un écran deux
   fois plus rapide que le jeu, sinon elle ne s'active pas (MK8 sur un écran 60 Hz) ;
 - le mouvement est estimé par `VTOpticalFlow` en demi-résolution (4,5 ms, aussi bon qu'en pleine
   résolution), puis `FrameGenerator.metal` déplace les vrais pixels. Écart avec la vraie image du
   milieu, une image sur deux retirée (PSNR, mélange simple → générateur) : MK8 20,2 → 23,3 dB, BotW à
   terre 22,7 → 26,9 dB. `VTLowLatencyFrameInterpolation` est plus rapide (4 ms) mais rend Link flou ;
   `VTFrameRateConversion` est aussi net mais prend 25 à 30 ms. Défauts restants : bords crénelés sur
-  ce qui passe très vite près de la caméra.
+  ce qui passe très vite près de la caméra ;
+- le jeu n'attend jamais la génération : une image prise par `MotionSmoother` est confirmée au cœur dès
+  sa réception, et ce qui serait en retard est jeté. Quand la confirmation attendait l'affichage, un
+  à-coup allongeait le délai entre deux images, qui ralentissait le jeu, qui allongeait le délai : MK8
+  restait à 30 FPS (60 à l'écran) plusieurs secondes. Si la machine ou l'écran ne suit pas, la
+  génération s'arrête 5 s, puis de plus en plus longtemps.
 
 Pièges de mesure :
 - le dossier `WEMU_SHADER_CACHE_DIR` doit être en droits 700, sinon le cache est
@@ -230,4 +235,6 @@ Pièges de mesure :
 - `QT_WEMU_SESSION_PROBE` mesure l'application entière : donner un dossier `settings`, sinon elle
   lit les vrais réglages du joueur. Une fenêtre recouverte n'affiche rien, donc ses images
   manquent dans `frames.csv`. `shown.csv` donne l'heure de chaque image montrée, générées
-  comprises. `captureEvery` arrête le jeu 0,8 s à chaque capture : jamais pendant une mesure.
+  comprises. `captureEvery` arrête le jeu 0,8 s à chaque capture : jamais pendant une mesure ;
+- regarder aussi les FPS de chaque seconde sur toute la session, pas seulement la moyenne d'une plage
+  stable : la chute à 30 FPS de la génération d'images commençait à un à-coup, avant la plage mesurée.

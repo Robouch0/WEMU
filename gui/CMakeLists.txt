@@ -216,6 +216,12 @@ if(APPLE)
                           "-framework Metal" "-framework VideoToolbox")
     qt_add_resources(wemu_frame_generator_tests shaders PREFIX "/shaders" BASE src/gfx FILES src/gfx/FrameGenerator.metal)
     add_test(NAME wemu_frame_generator_tests COMMAND wemu_frame_generator_tests)
+
+    # With a generator of its own
+    add_executable(wemu_motion_smoother_tests tests/MotionSmootherTest.cpp src/emulator/MotionSmoother.cpp src/emulator/MotionSmoother.hpp)
+    target_include_directories(wemu_motion_smoother_tests PRIVATE src/emulator src/gfx)
+    target_link_libraries(wemu_motion_smoother_tests PRIVATE Qt6::Core Qt6::Gui gtest)
+    add_test(NAME wemu_motion_smoother_tests COMMAND wemu_motion_smoother_tests)
 endif()
 
 add_executable(wemu_app_language_tests tests/AppLanguageTest.cpp src/i18n/AppLanguage.cpp src/i18n/AppLanguage.hpp)

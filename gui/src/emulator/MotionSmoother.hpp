@@ -9,13 +9,15 @@
 
 // Shows a generated image between two game frames (FrameGenerator), at twice the game's frame rate.
 // Each frame then shows half a frame later than it would, plus the time to generate that image.
+// The game never waits for it: images that would be late are dropped.
 class MotionSmoother : public QObject {
         Q_OBJECT
     public:
         explicit MotionSmoother(QObject *parent = nullptr);
         ~MotionSmoother() override;
-        // The game's next frame. `refreshRate` is the display's, in hertz: it must have room for the images.
-        void push(const QImage &frame, quint64 sequence, double refreshRate);
+        // The game's next frame. `refreshRate` is the display's, in hertz. Returns whether the frame will
+        // come through show; otherwise there is no room or no time for more images, and the caller shows it.
+        bool push(const QImage &frame, double refreshRate);
         // The image last given by show is on the display.
         void shown();
         // Shows the newest frame at once and forgets the rest.
@@ -25,19 +27,22 @@ class MotionSmoother : public QObject {
         // Gives back the memory images are generated with. The next frame asks for it again.
         void release();
     signals:
-        // The next image to show. A frame's sequence comes with the first image made from it, then 0.
-        void show(const QImage &image, quint64 sequence);
+        // The next image to show.
+        void show(const QImage &image);
 
     private:
         struct Image {
                 QImage pixels;
-                quint64 sequence{};
                 double wait{}; // least time after the image before it, in milliseconds
         };
-        void generatorReady(QSize size);
-        void generated(const QImage &image, unsigned session);
-        void showNext();
+        double now() const;
         double frameTime() const;
+        void prepare(QSize size);
+        void generate(const QImage &frame);
+        void generated(const QImage &image);
+        void late();
+        void showNext();
+        void dropImages();
 
         class Worker;
         QThread m_thread;
@@ -47,7 +52,9 @@ class MotionSmoother : public QObject {
         unsigned m_session{};
         QElapsedTimer m_clock;
         std::deque<double> m_arrivals; // milliseconds
-        std::deque<Image> m_generating, m_images;
-        double m_lastShow{};
+        QImage m_generating, m_next; // the frame being worked on, and the newest one after it
+        std::deque<Image> m_images;
+        double m_lastShow{}, m_resume{}, m_rest{};
+        int m_lateness{};
         QTimer m_timer;
 };

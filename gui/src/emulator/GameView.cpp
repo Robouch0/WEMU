@@ -113,7 +113,7 @@ void GameView::setFrameGeneration(bool enabled)
     m_frameGeneration = enabled;
     if (enabled && !m_smoother) {
         m_smoother = std::make_unique<MotionSmoother>();
-        connect(m_smoother.get(), &MotionSmoother::show, this, &GameView::showImage);
+        connect(m_smoother.get(), &MotionSmoother::show, this, [this](const QImage &image) { showImage(image, 0); });
         connect(this, &GameView::imageShown, m_smoother.get(), &MotionSmoother::shown);
     } else if (!enabled) {
         m_smoother->flush();
@@ -141,10 +141,13 @@ void GameView::setFrame(const QImage &image, quint64 sequence)
 {
     if (m_smoother) {
         if (m_frameGeneration && sequence && window() && window()->isExposed()) {
-            m_smoother->push(image, sequence, window()->screen()->refreshRate());
-            return;
-        }
-        m_smoother->clear();
+            if (m_smoother->push(image, window()->screen()->refreshRate())) {
+                // The core keeps its own pace: waiting for the images to show would slow the game down.
+                QMetaObject::invokeMethod(this, [this, sequence] { emit framePresented(sequence); }, Qt::QueuedConnection);
+                return;
+            }
+        } else
+            m_smoother->clear();
     }
     showImage(image, sequence);
 }
@@ -154,7 +157,8 @@ void GameView::showImage(const QImage &image, quint64 sequence)
     {
         QMutexLocker lock(&m_mutex);
         m_frame = image;
-        if (sequence || image.isNull()) // a frame's second image leaves the first one's acknowledgement to come
+        // An image without a sequence leaves the acknowledgement of the frame before it to come.
+        if (sequence || image.isNull())
             m_sequence = sequence;
         ++m_revision;
     }
