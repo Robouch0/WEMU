@@ -102,16 +102,81 @@ Goulots de départ, tous sur le thread de replay (chemin critique) :
 Rendu : les exports de couleur suivent `CB_SHADER_MASK` (l'export 3 de BotW va
 dans la cible 3). C'était la cause des stries, du voile et des lumières absentes.
 
-Reste à faire :
-- pics de 100 à 650 ms toutes les 10 images vers les images 1690-1770, en attente
-  du GPU, déjà présents avant cette session ;
-- ~180 draws par image relisent la cible qu'ils écrivent : une copie et une passe
-  chacun ;
-- CPU : invité ~30 ms et replay ~39 ms par image, donc 30 FPS hors d'atteinte sans
-  y toucher ;
-- 3 tests échouent avec `WEMU_TEST_VULKAN=1` sous MoltenVK, déjà avant cette
-  session (deux sur les NaN, un sur les coins de cube).
+Session BotW 2 (décembre 2026, commits 74671d8..125d463, M5 Pro, sans limite, cache chaud,
+séries entrelacées contre ec0e721) :
 
-Pièges de mesure : le dossier `WEMU_SHADER_CACHE_DIR` doit être en droits 700,
-sinon le cache est ignoré sans message. Vérifier qu'un `vk-pipeline-*.cache` y est
-écrit en fin de session.
+Médiane des runs ; la pire image est celle de tous les runs.
+
+| Scène | FPS moyen | médiane (ms) | 1 % low (FPS) | pire image (ms) |
+|---|---|---|---|---|
+| BotW, sanctuaire, images 1340-1800 (3 runs) | 18,7 → 32,9 | 46,9 → 29,8 | 2 → 18 | 694 → 66 |
+| BotW, lac, joueur qui court (2 runs) | 14,9 → 31,7 | 41,3 → 31,6 | 1,5 → 25 | 654 → 40 |
+| BotW, forte pluie, joueur qui court (2 runs) | 14,4 → 32,6 | 58,2 → 28,8 | 2 → 21 | 738 → 48 |
+| MK8, scénario officiel (3 runs) | 95 → 107 | 10,3 → 9,1 | 29 → 60 | 108 → 358 |
+| MK8, kart conduit (6 runs) | 109 → 128 | 9,0 → 7,6 | 50 → 42 | 145 → 168 |
+| MK8, kart conduit, 60 Hz (4 runs) | 59,9 → 59,7 | 16,7 | 42 → 40 | 65 → 173 |
+
+Les images longues de MK8 sont celles qui compilent un shader ou un pipeline jamais vu :
+elles font tout l'écart du 1 % low. Une fois le cache rempli, les deux versions en ont
+autant, et le 60 Hz donne 59,8 FPS et un 1 % low de 41 → 44. À froid, le temps perdu
+dans ces images passe de 5,8 à 3,7 s par course en validant les shaders sur un autre
+thread (125d463, non compris dans le tableau). BotW était monté à 38,6 FPS au
+sanctuaire (8e85f43) ; les corrections de rendu qui ont suivi (particules, cibles
+données au CPU) en ont repris une partie.
+
+Principaux leviers :
+1. chaque draw multi-cibles rejoué une seule fois avec toutes ses cibles ; une
+   cible relue par ses propres draws copiée une fois par vidage de cache GX2 ;
+2. textures liées sans recopier leur surface ; offsets de texels, tableaux
+   16 bits, passes de profondeur seule et textures de sommet absentes traités
+   par le GPU au lieu du CPU ;
+3. recompilateur AArch64 : registres invités gardés dans des registres hôtes au
+   sein d'un bloc, chemins lents partagés (code compilé par session BotW :
+   1100 → 204 Mo, vidages du tampon 10 → 2), accès direct à l'arène overlay.
+
+Rendu corrigé : personnages enfoncés dans le sol et herbe absente (microcode de
+fetch shader ou de shader modifié sur place, draws instanciés), bandes dans le
+ciel (textures 3D en tuiles épaisses), particules qui échantillonnent des
+textures, couches de tableaux flottants 16 bits, couleurs sRGB de MK8 (commit de
+Hugo repris de `dev`), eau blanche des lacs.
+
+Cibles linéaires : une cible couleur linéaire arrive en mémoire invitée deux
+swaps après son envoi. Celles que seul le CPU lit (jamais échantillonnées, jamais
+retirées du cache de données) et dessinées tôt dans l'image arrivent au
+`GX2DrawDone`, comme sur console. Les autres gardent une image de retard : c'est
+un écart connu, sans effet visible trouvé.
+
+Scènes de BotW vérifiées à l'œil : sanctuaire, plateau, plaine, village, fontaine,
+montagne, boss, lac, nuit, pluie, orage, menus. Sans capture de vraie Wii U, ni
+l'exposition ni la teinte exacte (verdâtre par temps couvert) ne peuvent être
+jugées.
+
+Reste à faire :
+- BotW est limité à la fois par le CPU invité (~22 à 28 ms par image) et par le
+  replay (~26 à 30 ms) : passer nettement au-dessus de 30 FPS demande de traiter
+  les deux ;
+- à-coups au premier passage d'un effet (jusqu'à ~200 ms en course, 1,4 s au
+  chargement) : les pipelines d'une même image se créent l'un après l'autre sur le
+  thread d'enregistrement. `dev` les crée en parallèle (09b0c3a), à reprendre au
+  prochain `git merge dev` : 24 commits d'avance, conflits dans une douzaine de
+  fichiers. Vérifier alors que MoltenVK ne verrouille pas son cache pendant la
+  compilation ;
+- textures sRGB lues par un vertex shader : pas décodées ;
+- 3 tests échouent toujours avec `WEMU_TEST_VULKAN=1` sous MoltenVK (deux sur les
+  NaN, un sur les coins de cube) ;
+- compilation Linux non vérifiée (ni Docker ni Podman sur la machine) : `#else`
+  relus seulement.
+
+Pièges de mesure :
+- le dossier `WEMU_SHADER_CACHE_DIR` doit être en droits 700, sinon le cache est
+  ignoré sans message. Vérifier qu'un `vk-pipeline-*.cache` y est écrit en fin de
+  session. Un cache par version comparée, chauffé par deux passages ;
+- mesurer avec un joueur qui bouge : `mk8-stadium-gp.json` laisse le kart arrêté.
+  `mk8-drive.json` (images 2400-4200) conduit, `botw-run.json` (images 1520-1820)
+  fait courir Link depuis une sauvegarde en plein air ;
+- dans `botw-walk.json`, l'événement de chargement tombe à l'image ~1316 ou ~1497
+  selon les runs et l'écran reste noir jusqu'à ~1500 : comparer des runs qui ont
+  suivi la même trajectoire ;
+- les pics des images 1690-1770 n'étaient pas une attente du GPU, mais du temps CPU
+  sur le thread de replay, puis des vidages du tampon du recompilateur ;
+- lancer une seule mesure à la fois, sans compilation en parallèle.

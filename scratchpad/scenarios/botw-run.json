@@ -1,0 +1,126 @@
+[
+ {
+  "frame": 360,
+  "buttons": 32768
+ },
+ {
+  "frame": 366,
+  "buttons": 0
+ },
+ {
+  "frame": 520,
+  "buttons": 32768
+ },
+ {
+  "frame": 526,
+  "buttons": 0
+ },
+ {
+  "frame": 700,
+  "buttons": 32768
+ },
+ {
+  "frame": 706,
+  "buttons": 0
+ },
+ {
+  "frame": 900,
+  "buttons": 32768
+ },
+ {
+  "frame": 906,
+  "buttons": 0
+ },
+ {
+  "frame": 1200,
+  "buttons": 32768
+ },
+ {
+  "frame": 1206,
+  "buttons": 0
+ },
+ {
+  "frame": 1330,
+  "buttons": 0,
+  "left_stick": [
+   0,
+   1
+  ],
+  "right_stick": [
+   0.4,
+   0
+  ]
+ },
+ {
+  "frame": 1490,
+  "buttons": 0,
+  "left_stick": [
+   0,
+   1
+  ],
+  "right_stick": [
+   -0.4,
+   0
+  ]
+ },
+ {
+  "frame": 1650,
+  "buttons": 0,
+  "left_stick": [
+   0,
+   1
+  ],
+  "right_stick": [
+   0.4,
+   0
+  ]
+ },
+ {
+  "frame": 1810,
+  "buttons": 0,
+  "left_stick": [
+   0,
+   1
+  ],
+  "right_stick": [
+   -0.4,
+   0
+  ]
+ },
+ {
+  "frame": 1970,
+  "buttons": 0,
+  "left_stick": [
+   0,
+   1
+  ],
+  "right_stick": [
+   0.4,
+   0
+  ]
+ },
+ {
+  "frame": 2130,
+  "buttons": 0,
+  "left_stick": [
+   0,
+   1
+  ],
+  "right_stick": [
+   -0.4,
+   0
+  ]
+ },
+ {
+  "frame": 2290,
+  "buttons": 0,
+  "left_stick": [
+   0,
+   1
+  ],
+  "right_stick": [
+   0.4,
+   0
+  ]
+ }
+]
