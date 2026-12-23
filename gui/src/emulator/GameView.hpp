@@ -16,8 +16,10 @@ class GameView : public QQuickItem {
 
     protected:
         QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) override;
+        bool eventFilter(QObject *object, QEvent *event) override;
 
     private:
+        void releaseFrame();
         QMutex m_mutex;
         QImage m_frame;
         quint64 m_sequence{}, m_revision{}, m_uploaded{}, m_ready{};

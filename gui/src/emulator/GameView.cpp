@@ -37,18 +37,27 @@ GameView::GameView(QQuickItem *parent) : QQuickItem(parent)
                     }
                 },
                 Qt::QueuedConnection);
-        // A minimized window does not render. Release backpressure without counting
-        // UI redraws.
         connect(window, &QWindow::visibilityChanged, this, [this](QWindow::Visibility visibility) {
-            if (visibility == QWindow::Minimized || visibility == QWindow::Hidden) {
-                quint64 sequence{};
-                sequence = m_sequence;
-                m_ready = 0;
-                if (sequence)
-                    emit framePresented(sequence);
-            }
+            if (visibility == QWindow::Minimized || visibility == QWindow::Hidden)
+                releaseFrame();
         });
+        window->installEventFilter(this);
     });
+}
+
+// A minimized or covered window does not render. Release backpressure without counting UI redraws.
+void GameView::releaseFrame()
+{
+    m_ready = 0;
+    if (m_sequence)
+        emit framePresented(m_sequence);
+}
+
+bool GameView::eventFilter(QObject *object, QEvent *event)
+{
+    if (event->type() == QEvent::Expose && object == window() && !window()->isExposed())
+        releaseFrame();
+    return QQuickItem::eventFilter(object, event);
 }
 
 void GameView::setFrame(const QImage &image, quint64 sequence)
