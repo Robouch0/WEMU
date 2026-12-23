@@ -160,6 +160,5 @@ void installSessionProbe(QCoreApplication &application, EmulatorLauncher &launch
     const auto content = config["content"].toString(QFileInfo(rpx).absoluteDir().absoluteFilePath("../content"));
     QTimer::singleShot(300, &application, [&launcher, rpx, content] {
         launcher.launch(rpx, "Desktop probe", content);
-        launcher.toggleFps();
     });
 }

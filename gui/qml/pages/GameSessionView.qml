@@ -11,42 +11,67 @@ Item {
     focus: visible
     property int selection: 0
     property bool confirmingQuit: false
+    property bool inDisplaySettings: false
+    // The entries of the open menu. `apply` runs on Enter or A; a setting also has a description.
+    readonly property var entries: confirmingQuit ? [
+        { text: qsTr("Cancel"), apply: () => back() },
+        { text: qsTr("Stop and return to library"), apply: () => EmulatorLauncher.stop() }
+    ] : inDisplaySettings ? displaySettings.concat([{ text: qsTr("Back"), apply: () => back() }]) : [
+        { text: qsTr("Resume"), apply: () => EmulatorLauncher.resume() },
+        { text: qsTr("Display settings"), apply: () => { inDisplaySettings = true; selection = 0 } },
+        { text: qsTr("Return to library"), apply: () => { confirmingQuit = true; selection = 0 } }
+    ]
+    readonly property var displaySettings: [
+        {
+            text: qsTr("Show FPS: %1").arg(onOff(AppPreferences.showFps)),
+            description: qsTr("Shows the frame rate in a corner of the game."),
+            apply: () => AppPreferences.showFps = !AppPreferences.showFps
+        },
+        {
+            text: qsTr("Vertical sync: %1").arg(onOff(AppPreferences.verticalSync)),
+            description: Qt.platform.os === "osx"
+                         ? qsTr("Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear in full screen.")
+                         : qsTr("Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear. Applies when WEMU next starts."),
+            apply: () => AppPreferences.verticalSync = !AppPreferences.verticalSync
+        }
+    ]
     property bool wasPaused: false
     property int stickDir: 0
 
     onVisibleChanged: if (visible)
         forceActiveFocus()
 
+    function onOff(enabled) {
+        return enabled ? qsTr("On") : qsTr("Off");
+    }
+
     function activateSelection() {
         if (!EmulatorLauncher.paused || EmulatorLauncher.pausePending || EmulatorLauncher.stopping)
             return;
-        if (confirmingQuit) {
-            if (selection === 0) {
-                confirmingQuit = false;
-                selection = 2;
-            } else
-                EmulatorLauncher.stop();
-        } else if (selection === 0)
-            EmulatorLauncher.resume();
-        else if (selection === 1)
-            EmulatorLauncher.toggleFps();
-        else {
-            confirmingQuit = true;
-            selection = 0;
-        }
+        entries[selection].apply();
+    }
+
+    // Left and right: the selected setting, or the volume in the main menu.
+    function adjust(step) {
+        if (!inDisplaySettings)
+            EmulatorLauncher.audioVolume += 5 * step;
+        else if (entries[selection].description)
+            activateSelection();
     }
 
     function back() {
         if (confirmingQuit) {
             confirmingQuit = false;
             selection = 2;
+        } else if (inDisplaySettings) {
+            inDisplaySettings = false;
+            selection = 1;
         } else
             EmulatorLauncher.togglePause();
     }
 
     function moveSelection(step) {
-        var count = confirmingQuit ? 2 : 3;
-        selection = (selection + count + step) % count;
+        selection = (selection + entries.length + step) % entries.length;
     }
 
     Keys.onPressed: function (event) {
@@ -62,9 +87,9 @@ Item {
             else if (event.key === Qt.Key_Down)
                 moveSelection(1);
             else if (event.key === Qt.Key_Left)
-                EmulatorLauncher.audioVolume -= 5;
+                adjust(-1);
             else if (event.key === Qt.Key_Right)
-                EmulatorLauncher.audioVolume += 5;
+                adjust(1);
             else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
                 activateSelection();
         }
@@ -87,9 +112,9 @@ Item {
             else if (button === "Down")
                 page.moveSelection(1);
             else if (button === "Left")
-                EmulatorLauncher.audioVolume -= 5;
+                page.adjust(-1);
             else if (button === "Right")
-                EmulatorLauncher.audioVolume += 5;
+                page.adjust(1);
             else if (button === "A")
                 page.activateSelection();
             else if (button === "B")
@@ -174,7 +199,7 @@ Item {
     }
 
     Rectangle {
-        visible: EmulatorLauncher.showFps && EmulatorLauncher.hasFrame && !EmulatorLauncher.paused
+        visible: AppPreferences.showFps && EmulatorLauncher.hasFrame && !EmulatorLauncher.paused
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.margins: 16
@@ -243,20 +268,27 @@ Item {
                     color: Theme.sessionPanelText
                     font.pixelSize: 28
                     font.bold: true
-                    text: EmulatorLauncher.stopping ? qsTr("Returning to library…") : EmulatorLauncher.pausePending ? (EmulatorLauncher.paused ? qsTr("Resuming…") : qsTr("Pausing…")) : page.confirmingQuit ? qsTr("Return to library?") : qsTr("Game paused")
+                    text: EmulatorLauncher.stopping ? qsTr("Returning to library…") : EmulatorLauncher.pausePending ? (EmulatorLauncher.paused ? qsTr("Resuming…") : qsTr("Pausing…")) : page.confirmingQuit ? qsTr("Return to library?") : page.inDisplaySettings ? qsTr("Display settings") : qsTr("Game paused")
+                }
+                FontMetrics {
+                    id: descriptionMetrics
+                    font: menuDescription.font
                 }
                 Text {
+                    id: menuDescription
                     width: parent.width
+                    // Room for the longest setting description, so that the menu stays in place.
+                    height: Math.max(implicitHeight, page.inDisplaySettings ? 3 * descriptionMetrics.lineSpacing : 0)
                     wrapMode: Text.WordWrap
                     color: Theme.sessionMutedText
                     font.pixelSize: 14
-                    text: page.confirmingQuit ? qsTr("The game will stop. Unsaved progress will be lost.") : qsTr("O, Escape or the controller's Menu button to resume.")
+                    text: page.confirmingQuit ? qsTr("The game will stop. Unsaved progress will be lost.") : page.entries[page.selection]?.description ?? qsTr("O, Escape or the controller's Menu button to resume.")
                 }
                 Repeater {
-                    model: page.confirmingQuit ? [qsTr("Cancel"), qsTr("Stop and return to library")] : [qsTr("Resume"), qsTr("Show FPS: %1").arg(EmulatorLauncher.showFps ? qsTr("On") : qsTr("Off")), qsTr("Return to library")]
+                    model: page.entries
                     SessionMenuButton {
                         width: menuColumn.width
-                        text: modelData
+                        text: modelData.text
                         highlighted: index === page.selection
                         enabled: EmulatorLauncher.paused && !EmulatorLauncher.pausePending && !EmulatorLauncher.stopping
                         onClicked: {
@@ -267,7 +299,7 @@ Item {
                 }
                 RowLayout {
                     width: parent.width
-                    visible: !page.confirmingQuit
+                    visible: !page.confirmingQuit && !page.inDisplaySettings
                     enabled: EmulatorLauncher.paused && !EmulatorLauncher.pausePending && !EmulatorLauncher.stopping
                     Label { text: qsTr("Volume"); color: Theme.sessionPanelText }
                     Slider {
@@ -289,7 +321,7 @@ Item {
                     width: parent.width
                     color: Theme.sessionMutedText
                     font.pixelSize: 12
-                    text: qsTr("↑ / ↓ select     Enter or A accept     ← / → volume")
+                    text: page.inDisplaySettings ? qsTr("↑ / ↓ select     Enter or A change     Escape or B back") : qsTr("↑ / ↓ select     Enter or A accept     ← / → volume")
                 }
             }
         }
@@ -301,6 +333,7 @@ Item {
             if (EmulatorLauncher.paused && !page.wasPaused) {
                 page.selection = 0;
                 page.confirmingQuit = false;
+                page.inDisplaySettings = false;
             }
             if (!EmulatorLauncher.paused)
                 page.confirmingQuit = false;

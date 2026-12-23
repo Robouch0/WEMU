@@ -14,6 +14,22 @@ void AppPreferences::setFullscreen(bool fullscreen)
     emit changed();
 }
 
+bool AppPreferences::showFps() const { return QSettings().value("display/showFps", false).toBool(); }
+
+void AppPreferences::setShowFps(bool show)
+{
+    QSettings().setValue("display/showFps", show);
+    emit changed();
+}
+
+bool AppPreferences::verticalSync() const { return QSettings().value("display/verticalSync", true).toBool(); }
+
+void AppPreferences::setVerticalSync(bool enabled)
+{
+    QSettings().setValue("display/verticalSync", enabled);
+    emit changed();
+}
+
 QString AppPreferences::themeMode() const
 {
     const auto mode = QSettings().value("appearance/mode").toString();

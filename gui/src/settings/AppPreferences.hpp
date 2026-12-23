@@ -6,6 +6,8 @@
 class AppPreferences : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool fullscreen READ fullscreen WRITE setFullscreen NOTIFY changed)
+    Q_PROPERTY(bool showFps READ showFps WRITE setShowFps NOTIFY changed)
+    Q_PROPERTY(bool verticalSync READ verticalSync WRITE setVerticalSync NOTIFY changed)
     Q_PROPERTY(QString themeMode READ themeMode WRITE setThemeMode NOTIFY changed)
     Q_PROPERTY(QString accentColor READ accentColor WRITE setAccentColor NOTIFY changed)
     Q_PROPERTY(bool rememberLastGame READ rememberLastGame WRITE setRememberLastGame NOTIFY changed)
@@ -17,6 +19,10 @@ public:
 
     [[nodiscard]] bool fullscreen() const;
     void setFullscreen(bool fullscreen);
+    [[nodiscard]] bool showFps() const;
+    void setShowFps(bool show);
+    [[nodiscard]] bool verticalSync() const;
+    void setVerticalSync(bool enabled);
     [[nodiscard]] QString themeMode() const;
     void setThemeMode(const QString &mode);
     [[nodiscard]] QString accentColor() const;

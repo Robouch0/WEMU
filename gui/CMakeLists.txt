@@ -45,6 +45,7 @@ target_sources(appgui PRIVATE
         src/audio/MenuAudio.hpp
         src/audio/MenuMixer.hpp
         src/audio/SpectrumAnalyzer.hpp
+        src/gfx/DisplaySync.hpp
         src/gfx/GlobeDots.hpp
         src/gfx/GlobeLand.hpp
         src/input/IInputDevice.hpp
@@ -63,6 +64,15 @@ target_sources(appgui PRIVATE
         src/remote/RemoteProtocol.hpp
         src/remote/RemoteGamepadServer.hpp
 )
+
+if(APPLE)
+    enable_language(OBJCXX)
+    target_sources(appgui PRIVATE src/gfx/DisplaySync.mm)
+    set_source_files_properties(src/gfx/DisplaySync.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    target_link_libraries(appgui PRIVATE "-framework AppKit" "-framework QuartzCore")
+else()
+    target_sources(appgui PRIVATE src/gfx/DisplaySync.cpp)
+endif()
 
 set_source_files_properties(qml/components/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 

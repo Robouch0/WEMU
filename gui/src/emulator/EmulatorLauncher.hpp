@@ -21,7 +21,6 @@ class EmulatorLauncher : public QObject {
         Q_PROPERTY(bool paused READ paused NOTIFY sessionChanged)
         Q_PROPERTY(bool pausePending READ pausePending NOTIFY sessionChanged)
         Q_PROPERTY(bool stopping READ stopping NOTIFY sessionChanged)
-        Q_PROPERTY(bool showFps READ showFps NOTIFY sessionChanged)
         Q_PROPERTY(double presentFps READ presentFps NOTIFY statisticsChanged)
         Q_PROPERTY(double movieFps READ movieFps NOTIFY statisticsChanged)
         Q_PROPERTY(QString gameTitle READ gameTitle NOTIFY sessionChanged)
@@ -44,7 +43,6 @@ class EmulatorLauncher : public QObject {
         bool paused() const { return m_paused; }
         bool pausePending() const { return m_pausePending; }
         bool stopping() const { return m_stopping; }
-        bool showFps() const { return m_showFps; }
         double presentFps() const { return m_presentFps; }
         double movieFps() const { return m_movieFps; }
         QString gameTitle() const { return m_title; }
@@ -62,7 +60,6 @@ class EmulatorLauncher : public QObject {
         Q_INVOKABLE void openLog();
         Q_INVOKABLE void togglePause();
         Q_INVOKABLE void resume();
-        Q_INVOKABLE void toggleFps();
         void acknowledgeFrame(quint64 sequence);
         // Remote GamePad (phone): its buttons merge with the keyboard's; analog state is forwarded
         // as-is. setDrcStreaming asks the core for GamePad-screen frames (drcFrameReady).
@@ -112,7 +109,7 @@ class EmulatorLauncher : public QObject {
 #ifdef __APPLE__
         WemuSession::SharedFrameReader m_sharedFrames; // TV frames from the core, see SharedFrameBuffer.hpp
 #endif
-        bool m_connected{}, m_hasFrame{}, m_paused{}, m_pausePending{}, m_showFps{};
+        bool m_connected{}, m_hasFrame{}, m_paused{}, m_pausePending{};
         double m_presentFps{-1}, m_movieFps{-1};
         quint64 m_awaitingFrame{}, m_lastFrame{};
         quint32 m_swapInterval{1};

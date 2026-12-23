@@ -5,6 +5,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
+#include <QQuickWindow>
 #include <QSettings>
 #include <SDL2/SDL.h>
 
@@ -12,6 +13,7 @@
 #include "emulator/EmulatorLauncher.hpp"
 #include "emulator/GameView.hpp"
 #include "emulator/SessionProbe.hpp"
+#include "gfx/DisplaySync.hpp"
 #include "gfx/GlobeDots.hpp"
 #include "i18n/AppLanguage.hpp"
 #include "input/InputManager.hpp"
@@ -68,6 +70,7 @@ int main(int argc, char *argv[])
     parser.process(app);
     AppLanguage language;
     AppPreferences preferences;
+    DisplaySync::setDefault(preferences.verticalSync());
     InputManager input;
     auto *keyboard = new KeyboardInput();
     input.addDevice(keyboard);
@@ -130,6 +133,12 @@ int main(int argc, char *argv[])
     engine.load(QUrl("qrc:/assets/qml/Main.qml"));
     if (engine.rootObjects().isEmpty()) return 1;
     menuKeys.setWindow(qobject_cast<QWindow *>(engine.rootObjects().first()));
+    DisplaySync displaySync(*qobject_cast<QQuickWindow *>(engine.rootObjects().first()));
+    // Only a game gains from skipping the wait: the menus would redraw their animations as fast as they can.
+    const auto applyVerticalSync = [&] { displaySync.setEnabled(preferences.verticalSync() || !launcher.running()); };
+    QObject::connect(&preferences, &AppPreferences::changed, &displaySync, applyVerticalSync);
+    QObject::connect(&launcher, &EmulatorLauncher::runningChanged, &displaySync, applyVerticalSync);
+    applyVerticalSync();
     auto *gameView = engine.rootObjects().first()->findChild<GameView *>("gameView");
     if (!gameView)
         qFatal("The game presentation item was not created");

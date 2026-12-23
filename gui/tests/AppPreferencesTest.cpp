@@ -10,6 +10,8 @@ TEST(AppPreferencesTest, HasSafeDefaults)
     QSettings().clear();
     const AppPreferences preferences;
     EXPECT_FALSE(preferences.fullscreen());
+    EXPECT_FALSE(preferences.showFps());
+    EXPECT_TRUE(preferences.verticalSync());
     EXPECT_TRUE(preferences.rememberLastGame());
     EXPECT_TRUE(preferences.lastGame().isEmpty());
     EXPECT_TRUE(preferences.gamePreviews());
@@ -21,12 +23,16 @@ TEST(AppPreferencesTest, KeepsChangesAcrossInstances)
     {
         AppPreferences preferences;
         preferences.setFullscreen(true);
+        preferences.setShowFps(true);
+        preferences.setVerticalSync(false);
         preferences.setRememberLastGame(false);
         preferences.setLastGame("/games/pong/code/pong.rpx");
         preferences.setGamePreviews(false);
     }
     const AppPreferences reloaded;
     EXPECT_TRUE(reloaded.fullscreen());
+    EXPECT_TRUE(reloaded.showFps());
+    EXPECT_FALSE(reloaded.verticalSync());
     EXPECT_FALSE(reloaded.rememberLastGame());
     EXPECT_EQ(reloaded.lastGame(), "/games/pong/code/pong.rpx");
     EXPECT_FALSE(reloaded.gamePreviews());

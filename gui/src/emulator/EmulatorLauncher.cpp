@@ -156,7 +156,6 @@ void EmulatorLauncher::launch(const QString &rpxPath, const QString &title, cons
     clearChannel();
     m_title = title;
     m_rpxPath = rpxPath;
-    m_showFps = false;
     m_suppressedControllerButtons = m_controllerButtons;
     for (std::size_t channel = 0; channel < m_players.size(); ++channel)
         m_suppressedPlayerButtons[channel] = m_players[channel].buttons;
@@ -461,12 +460,6 @@ void EmulatorLauncher::resume()
         m_suppressedPlayerButtons[channel] |= m_players[channel].buttons;
     m_pausePending = true;
     sendCommand(2);
-    emit sessionChanged();
-}
-
-void EmulatorLauncher::toggleFps()
-{
-    m_showFps = !m_showFps;
     emit sessionChanged();
 }
 

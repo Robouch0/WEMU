@@ -17,22 +17,22 @@
         <translation>에뮬레이션이 중단되었습니다(코드 %1). 세션 로그를 확인하세요.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="165"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="164"/>
         <source>Game files are missing. Choose the games folder again.</source>
         <translation>게임 파일이 없습니다. 게임 폴더를 다시 선택하세요.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="185"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="184"/>
         <source>The WEMU core executable was not found.</source>
         <translation>WEMU 코어 실행 파일을 찾을 수 없습니다.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="218"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="217"/>
         <source>Cannot create the session log directory.</source>
         <translation>세션 로그 폴더를 만들 수 없습니다.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="231"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="230"/>
         <source>Cannot open the game display channel: %1</source>
         <translation>게임 화면 채널을 열 수 없습니다: %1</translation>
     </message>
@@ -40,105 +40,141 @@
 <context>
     <name>GameSessionView</name>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="170"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="205"/>
         <source>GamePad connected · %1</source>
         <translation>GamePad 연결됨 · %1</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="170"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="205"/>
         <source>GamePad disconnected</source>
         <translation>GamePad 연결 끊김</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="204"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="239"/>
         <source>Starting %1</source>
         <translation>%1 시작 중</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="215"/>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="22"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="250"/>
         <source>Return to library</source>
         <translation>라이브러리로 돌아가기</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
         <source>Returning to library…</source>
         <translation>라이브러리로 돌아가는 중…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
         <source>Resuming…</source>
         <translation>다시 시작하는 중…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
         <source>Pausing…</source>
         <translation>일시 정지하는 중…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
         <source>Return to library?</source>
         <translation>라이브러리로 돌아갈까요?</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
         <source>Game paused</source>
         <translation>게임 일시 정지</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="253"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="295"/>
         <source>The game will stop. Unsaved progress will be lost.</source>
         <translation>게임이 종료됩니다. 저장하지 않은 진행 상황은 사라집니다.</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="253"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="295"/>
         <source>O, Escape or the controller&apos;s Menu button to resume.</source>
         <translation>다시 시작하려면 O, Esc 또는 컨트롤러의 메뉴 버튼을 누르세요.</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="17"/>
         <source>Cancel</source>
         <translation>취소</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="18"/>
         <source>Stop and return to library</source>
         <translation>종료하고 라이브러리로 돌아가기</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="19"/>
+        <source>Back</source>
+        <translation>뒤로</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="20"/>
         <source>Resume</source>
         <translation>다시 시작</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="21"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
+        <source>Display settings</source>
+        <translation>화면 설정</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="27"/>
         <source>Show FPS: %1</source>
         <translation>FPS 표시: %1</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="28"/>
+        <source>Shows the frame rate in a corner of the game.</source>
+        <translation>게임 화면 구석에 초당 프레임 수를 표시합니다.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="32"/>
+        <source>Vertical sync: %1</source>
+        <translation>수직 동기화: %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="34"/>
+        <source>Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear in full screen.</source>
+        <translation>화면 주기에 맞춰 프레임을 표시합니다. 끄면 조작에 더 빨리 반응하지만 전체 화면에서 화면이 찢어져 보일 수 있습니다.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="35"/>
+        <source>Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear. Applies when WEMU next starts.</source>
+        <translation>화면 주기에 맞춰 프레임을 표시합니다. 끄면 조작에 더 빨리 반응하지만 화면이 찢어져 보일 수 있습니다. 다음에 WEMU를 시작할 때 적용됩니다.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="54"/>
         <source>On</source>
         <translation>켜짐</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="54"/>
         <source>Off</source>
         <translation>꺼짐</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="272"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="314"/>
         <source>Volume</source>
         <translation>음량</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="283"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="325"/>
         <source>Muted</source>
         <translation>음소거</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="292"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="334"/>
         <source>↑ / ↓ select     Enter or A accept     ← / → volume</source>
         <translation>↑ / ↓ 선택     Enter 또는 A 확인     ← / → 음량</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="334"/>
+        <source>↑ / ↓ select     Enter or A change     Escape or B back</source>
+        <translation>↑ / ↓ 선택     Enter 또는 A 변경     Escape 또는 B 뒤로</translation>
     </message>
 </context>
 <context>

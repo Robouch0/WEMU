@@ -17,22 +17,22 @@
         <translation>L&apos;émulation s&apos;est arrêtée (code %1). Consultez le journal de session.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="165"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="164"/>
         <source>Game files are missing. Choose the games folder again.</source>
         <translation>Des fichiers du jeu sont manquants. Choisissez à nouveau le dossier des jeux.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="185"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="184"/>
         <source>The WEMU core executable was not found.</source>
         <translation>L&apos;exécutable du cœur WEMU est introuvable.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="218"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="217"/>
         <source>Cannot create the session log directory.</source>
         <translation>Impossible de créer le dossier des journaux de session.</translation>
     </message>
     <message>
-        <location filename="../src/emulator/EmulatorLauncher.cpp" line="231"/>
+        <location filename="../src/emulator/EmulatorLauncher.cpp" line="230"/>
         <source>Cannot open the game display channel: %1</source>
         <translation>Impossible d&apos;ouvrir le canal d&apos;affichage du jeu : %1</translation>
     </message>
@@ -40,105 +40,141 @@
 <context>
     <name>GameSessionView</name>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="170"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="205"/>
         <source>GamePad connected · %1</source>
         <translation>GamePad connecté · %1</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="170"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="205"/>
         <source>GamePad disconnected</source>
         <translation>GamePad déconnecté</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="204"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="239"/>
         <source>Starting %1</source>
         <translation>Lancement de %1</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="215"/>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="22"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="250"/>
         <source>Return to library</source>
         <translation>Retour à la bibliothèque</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
         <source>Returning to library…</source>
         <translation>Retour à la bibliothèque…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
         <source>Resuming…</source>
         <translation>Reprise…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
         <source>Pausing…</source>
         <translation>Mise en pause…</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
         <source>Return to library?</source>
         <translation>Retourner à la bibliothèque ?</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="246"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
         <source>Game paused</source>
         <translation>Jeu en pause</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="253"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="295"/>
         <source>The game will stop. Unsaved progress will be lost.</source>
         <translation>Le jeu va s&apos;arrêter. La progression non sauvegardée sera perdue.</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="253"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="295"/>
         <source>O, Escape or the controller&apos;s Menu button to resume.</source>
         <translation>O, Échap ou le bouton Menu de la manette pour reprendre.</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="17"/>
         <source>Cancel</source>
         <translation>Annuler</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="18"/>
         <source>Stop and return to library</source>
         <translation>Arrêter et revenir à la bibliothèque</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="19"/>
+        <source>Back</source>
+        <translation>Retour</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="20"/>
         <source>Resume</source>
         <translation>Reprendre</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="21"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="281"/>
+        <source>Display settings</source>
+        <translation>Réglages d&apos;affichage</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="27"/>
         <source>Show FPS: %1</source>
         <translation>Afficher les FPS : %1</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="28"/>
+        <source>Shows the frame rate in a corner of the game.</source>
+        <translation>Affiche le nombre d&apos;images par seconde dans un coin du jeu.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="32"/>
+        <source>Vertical sync: %1</source>
+        <translation>Synchro verticale : %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="34"/>
+        <source>Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear in full screen.</source>
+        <translation>Attend l&apos;écran avant d&apos;afficher une image. Sans elle, le jeu répond plus vite à vos commandes, mais l&apos;image peut se déchirer en plein écran.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="35"/>
+        <source>Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear. Applies when WEMU next starts.</source>
+        <translation>Attend l&apos;écran avant d&apos;afficher une image. Sans elle, le jeu répond plus vite à vos commandes, mais l&apos;image peut se déchirer. Appliqué au prochain démarrage de WEMU.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="54"/>
         <source>On</source>
-        <translation>Activé</translation>
+        <translation>Oui</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="256"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="54"/>
         <source>Off</source>
-        <translation>Désactivé</translation>
+        <translation>Non</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="272"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="314"/>
         <source>Volume</source>
         <translation>Volume</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="283"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="325"/>
         <source>Muted</source>
         <translation>Muet</translation>
     </message>
     <message>
-        <location filename="../qml/pages/GameSessionView.qml" line="292"/>
+        <location filename="../qml/pages/GameSessionView.qml" line="334"/>
         <source>↑ / ↓ select     Enter or A accept     ← / → volume</source>
         <translation>↑ / ↓ choisir     Entrée ou A valider     ← / → volume</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="334"/>
+        <source>↑ / ↓ select     Enter or A change     Escape or B back</source>
+        <translation>↑ / ↓ choisir     Entrée ou A modifier     Échap ou B retour</translation>
     </message>
 </context>
 <context>
