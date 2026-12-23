@@ -5653,6 +5653,9 @@ namespace Core::Gfx {
                 if (binding.resource >= m_vertexTextures.size() || binding.sampler >= m_vertexSamplers.size())
                     return false;
                 const auto &surface = m_vertexTextures[binding.resource];
+                // A declared but unbound unit reads zero texels, like in the pixel stage.
+                if (!surface.imagePtr && !surface.width && !surface.height && binding.type == Latte::TextureType::TwoD)
+                    return true;
                 if (!surface.imagePtr || surface.aa || surface.firstMip)
                     return false;
                 if (binding.type == Latte::TextureType::TwoDArray) {
