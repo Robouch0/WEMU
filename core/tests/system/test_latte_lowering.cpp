@@ -6130,6 +6130,42 @@ TEST(VulkanRasterBackendTest, QueuedDrawsAreReleasedWithTheBackend)
         EXPECT_TRUE(version.expired());
 }
 
+// The TV image of an SRGB scan buffer: encoding it on the CPU cost the guest 0.6 ms per frame.
+TEST(VulkanRasterBackendTest, StagedReadbackEncodesLinearColorsToSrgb)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN") || !SpirvCompiler::available())
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    // Red holds every byte value once, green and blue its reverse, alpha a constant.
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {512, 0, {}}, {0, 512, {}}}};
+    for (auto &vertex: vertices) {
+        const float red = (vertex.x - .5f) / 255.f;
+        vertex.inputs[0] = {red, 1 - red, 1 - red, .5f};
+    }
+    const std::vector<std::uint8_t> target(256 * 4 * 4);
+    VulkanRasterBackend backend(true, true);
+    RasterDraw draw{shader, vertices, {}, {}, target, 256, 4, 256, {0, 0, 256, 4}, 15, {}};
+    draw.supersedesTarget = true;
+    const auto result = backend.renderDeferred(draw);
+    ASSERT_TRUE(result && result->readback) << backend.lastError();
+    const auto plain = result->readback->stage(), encoded = result->readback->stage(true);
+    ASSERT_TRUE(plain && encoded);
+    EXPECT_FALSE(plain->encoded());
+    ASSERT_TRUE(encoded->encoded());
+    const auto linear = plain->pixels(), srgb = encoded->pixels();
+    ASSERT_EQ(linear.size(), target.size());
+    ASSERT_EQ(srgb.size(), target.size());
+    for (std::size_t i = 0; i < linear.size(); ++i) {
+        SCOPED_TRACE(i);
+        if (i % 4 == 0)
+            EXPECT_EQ(linear[i], i / 4 % 256);
+        const double value = linear[i] / 255., curve = value <= .0031308 ? value * 12.92 : 1.055 * std::pow(value, 1 / 2.4) - .055;
+        // Alpha stays linear. Drivers may round the curve the other way.
+        EXPECT_NEAR(srgb[i], i % 4 == 3 ? linear[i] : std::round(curve * 255), i % 4 == 3 ? 0 : 1);
+    }
+}
+
 TEST(VulkanRasterBackendTest, StagedReadbackKeepsItsVersionWhileTheTargetIsOverwritten)
 {
     using namespace Core::Gfx;

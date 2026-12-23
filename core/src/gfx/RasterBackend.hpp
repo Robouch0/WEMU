@@ -273,6 +273,8 @@ namespace Core::Gfx {
             virtual bool ready(std::chrono::nanoseconds timeout) = 0;
             // Waits for the rows, at the target's pitch; bytes past its width are unspecified.
             virtual std::span<const std::uint8_t> pixels() = 0;
+            // Whether the copy holds the sRGB encoding of the target's linear colors, as asked.
+            [[nodiscard]] virtual bool encoded() const { return false; }
     };
 
     class RasterReadback {
@@ -285,10 +287,11 @@ namespace Core::Gfx {
             }
             std::size_t size() const { return m_size; }
             const std::shared_ptr<const RasterImage> &image() const { return m_image; }
-            void setStage(std::function<std::shared_ptr<StagedReadback>()> stage) { m_stage = std::move(stage); }
+            void setStage(std::function<std::shared_ptr<StagedReadback>(bool)> stage) { m_stage = std::move(stage); }
             // Starts copying the current version without waiting for it, or returns null when the
-            // backend cannot or the bytes are already here.
-            std::shared_ptr<StagedReadback> stage() const { return m_stage && m_read ? m_stage() : nullptr; }
+            // backend cannot or the bytes are already here. `encodeSrgb` asks for encoded colors: see
+            // StagedReadback::encoded().
+            std::shared_ptr<StagedReadback> stage(bool encodeSrgb = false) const { return m_stage && m_read ? m_stage(encodeSrgb) : nullptr; }
             const std::vector<std::uint8_t> &resolve()
             {
                 if (m_error)
@@ -312,7 +315,7 @@ namespace Core::Gfx {
         private:
             std::size_t m_size;
             std::function<std::vector<std::uint8_t>()> m_read;
-            std::function<std::shared_ptr<StagedReadback>()> m_stage;
+            std::function<std::shared_ptr<StagedReadback>(bool)> m_stage;
             std::vector<std::uint8_t> m_pixels;
             std::exception_ptr m_error;
             std::shared_ptr<const RasterImage> m_image;

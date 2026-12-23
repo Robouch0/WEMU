@@ -345,15 +345,15 @@ namespace Core::Gfx {
         // written unencoded), so it encodes whatever the source format.
         bool scanEncodesSrgb(std::uint32_t scanFormat) { return srgbFormat(scanFormat); }
 
-        // IEC 61966-2-1 encoding of a unit value, through a table fine enough for 10-bit sources.
+        // IEC 61966-2-1 encoding of a unit value.
+        std::uint8_t srgbByte(double linear) { return unitByte(linear <= 0.0031308 ? linear * 12.92 : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055); }
+        // The same through a table fine enough for 10-bit sources.
         std::uint8_t srgbByteFromUnit(float v)
         {
             static const auto table = [] {
                 std::array<std::uint8_t, 4096> encoded{};
-                for (unsigned i = 0; i < encoded.size(); ++i) {
-                    const double linear = double(i) / double(encoded.size() - 1);
-                    encoded[i] = unitByte(linear <= 0.0031308 ? linear * 12.92 : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055);
-                }
+                for (unsigned i = 0; i < encoded.size(); ++i)
+                    encoded[i] = srgbByte(double(i) / double(encoded.size() - 1));
                 return encoded;
             }();
             return table[std::size_t(std::lround(std::clamp(std::isnan(v) ? 0.f : v, 0.f, 1.f) * float(table.size() - 1)))];
@@ -372,7 +372,7 @@ namespace Core::Gfx {
             static const auto table = [] {
                 std::array<std::uint8_t, 256> encoded{};
                 for (unsigned i = 0; i < encoded.size(); ++i)
-                    encoded[i] = srgbByteFromUnit(float(i) / 255.f);
+                    encoded[i] = srgbByte(i / 255.);
                 return encoded;
             }();
             for (std::size_t i = 0; i < count; ++i, pixels += 4) {
@@ -7873,11 +7873,12 @@ namespace Core::Gfx {
         }
         if (m_deferScan && useViewBacking())
             if (const auto *pending = renderedVersion(s))
-                if (auto staged = (*pending)->stage()) {
+                if (auto staged = (*pending)->stage(scanEncodesSrgb(m_tvScanFormat))) {
+                    // The GPU encodes the usual formats for free; the guest would wait for the CPU.
+                    const auto format = staged->encoded() ? s.format & 0x3F : m_tvScanFormat;
                     m_deferredScan.emplace();
                     m_deferredScan->m_pixels = std::move(staged);
-                    m_deferredScan->m_convert = [s, clear = m_clear, format = m_tvScanFormat](std::span<const std::uint8_t> pixels,
-                                                                                              std::vector<std::uint8_t> &frame) {
+                    m_deferredScan->m_convert = [s, clear = m_clear, format](std::span<const std::uint8_t> pixels, std::vector<std::uint8_t> &frame) {
                         scanOut(s, pixels.data(), clear, format, frame);
                     };
                     return;
@@ -7921,8 +7922,6 @@ namespace Core::Gfx {
                     auto *dst = frame.data() + (std::size_t(y) * kWidth + x) * 4;
                     if (format == ColorFormat::RGBA8) {
                         std::memcpy(dst, row + columns[x], 4);
-                        if (srgb)
-                            encodeSrgbPixels(dst, 1);
                     } else {
                         const auto value = readFloatColor(row + columns[x], format);
                         for (unsigned c = 0; c < 3; ++c)
@@ -7930,6 +7929,8 @@ namespace Core::Gfx {
                         dst[3] = byteFromUnit(value[3]);
                     }
                 }
+                if (srgb && format == ColorFormat::RGBA8)
+                    encodeSrgbPixels(frame.data() + std::size_t(y) * kWidth * 4, kWidth);
             }
             return 0;
         }

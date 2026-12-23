@@ -152,6 +152,46 @@ TEST_F(Gx2CaptureTest, SrgbScanBuffersEncodeTheCopiedColorBuffer)
     EXPECT_EQ(gx2Stream().commands().back().gpr[0], 4u);
 }
 
+TEST_F(Gx2CaptureTest, SrgbScanBuffersEncodeEveryByteValue)
+{
+    using namespace Core::Gfx;
+    constexpr unsigned color = 0x28001000, image = 0x28100000;
+    constexpr unsigned kWidth = Gx2Replayer::kWidth, kHeight = Gx2Replayer::kHeight;
+    // At the TV's size, then scaled up from half of it.
+    for (const unsigned scale: {1u, 2u}) {
+        SCOPED_TRACE(scale);
+        const unsigned width = kWidth / scale, height = kHeight / scale;
+        surface(color, image, width * height * 4, width, height, width, 1);
+        auto *source = cpu->m_memory.hostPtr(image, std::size_t(width) * height * 4);
+        ASSERT_NE(source, nullptr);
+        for (std::size_t i = 0; i < std::size_t(width) * height * 4; ++i)
+            source[i] = static_cast<std::uint8_t>(i / 4 + i % 4 * 85);
+        gx2Stream().clear();
+        cpu->m_gpr[3] = 0x30000000;
+        cpu->m_gpr[4] = 0x708000;
+        cpu->m_gpr[5] = 3;
+        cpu->m_gpr[6] = 0x41A;
+        cpu->m_gpr[7] = 2;
+        call("GX2SetTVBuffer");
+        cpu->m_gpr[3] = color;
+        cpu->m_gpr[4] = 1;
+        call("GX2CopyColorBufferToScanBuffer");
+        gx2Stream().push(Gx2Command{Gx2Cmd::SwapScanBuffers});
+        Gx2Replayer replay;
+        replay.replay(gx2Stream(), &cpu->m_memory);
+        const auto &pixels = replay.framebuffer();
+        ASSERT_EQ(pixels.size(), std::size_t(kWidth) * kHeight * 4);
+        for (unsigned y = 0; y < kHeight; y += 90)
+            for (unsigned x = 0; x < kWidth; ++x)
+                for (unsigned c = 0; c < 4; ++c) {
+                    const auto stored = source[(std::size_t(y / scale) * width + x / scale) * 4 + c];
+                    const double linear = stored / 255., encoded = linear <= .0031308 ? linear * 12.92 : 1.055 * std::pow(linear, 1 / 2.4) - .055;
+                    const auto expected = c == 3 ? stored : static_cast<std::uint8_t>(std::lround(encoded * 255));
+                    ASSERT_EQ(pixels[(std::size_t(y) * kWidth + x) * 4 + c], expected) << x << ',' << y << ',' << c << " stored " << unsigned(stored);
+                }
+    }
+}
+
 TEST_F(Gx2CaptureTest, HiZSizeCoversDepthTilesAndScalesWithSurfaceSize)
 {
     constexpr unsigned header = 0x28001000, sizeOut = 0x28002000, alignOut = 0x28002004;

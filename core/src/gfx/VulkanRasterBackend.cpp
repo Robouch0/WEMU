@@ -3210,7 +3210,7 @@ void main() {
                         VkDeviceMemory memory{};
                         VkDeviceSize capacity{};
                         const std::uint8_t *mapped{};
-                        std::shared_ptr<ColorImage> image; // kept until the copy completed
+                        std::shared_ptr<ColorImage> image, encoded; // kept until the copy completed
                         std::shared_ptr<Context::BatchFence> fence;
                         std::atomic<bool> reading{};
                         // Set once the record thread submitted the copy, after which `fence` is valid.
@@ -3239,7 +3239,8 @@ void main() {
                 };
                 class Staged final : public StagedReadback {
                     public:
-                        Staged(std::shared_ptr<StageSlot> slot, std::size_t bytes) : m_slot(std::move(slot)), m_bytes(bytes)
+                        Staged(std::shared_ptr<StageSlot> slot, std::size_t bytes) :
+                            m_slot(std::move(slot)), m_bytes(bytes), m_encoded(m_slot->encoded)
                         {
                             m_slot->reading.store(true, std::memory_order_relaxed);
                         }
@@ -3251,12 +3252,15 @@ void main() {
                             m_slot->context->wait(m_slot->fence);
                             return {m_slot->mapped, m_bytes};
                         }
+                        [[nodiscard]] bool encoded() const override { return m_encoded; }
 
                     private:
                         std::shared_ptr<StageSlot> m_slot;
                         std::size_t m_bytes;
+                        bool m_encoded;
                 };
-                std::shared_ptr<StagedReadback> stage(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height, unsigned pitch)
+                std::shared_ptr<StagedReadback> stage(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height, unsigned pitch,
+                                                      bool encodeSrgb)
                 {
                     Profile::Scope reading(Profile::Stage::Readback);
                     flushHeld();
@@ -3294,6 +3298,9 @@ void main() {
                         slot->capacity = bytes;
                     }
                     slot->image = image;
+                    slot->encoded = encodeSrgb && image->format == VK_FORMAT_R8G8B8A8_UNORM
+                                            ? createImage(width, height, VK_FORMAT_R8G8B8A8_SRGB, false)
+                                            : nullptr;
                     ++context.readbackTransfers;
                     // The copy follows the draws queued so far, without waiting for their recording.
                     auto submitted = std::make_shared<std::promise<void>>();
@@ -3301,7 +3308,8 @@ void main() {
                     auto result = std::make_shared<Staged>(slot, std::size_t(bytes));
                     auto copy = [this, slot, submitted = std::move(submitted), width, height, pitch] {
                         submit();
-                        recordReadback(slot->command, slot->image->image, VK_IMAGE_ASPECT_COLOR_BIT, width, height, pitch, slot->buffer);
+                        recordReadback(slot->command, slot->image->image, VK_IMAGE_ASPECT_COLOR_BIT, width, height, pitch, slot->buffer,
+                                       slot->encoded ? slot->encoded->image : VK_NULL_HANDLE);
                         slot->fence = context.enqueue(slot->command);
                         context.flush();
                         submitted->set_value();
@@ -3313,12 +3321,36 @@ void main() {
                         copy();
                     return result;
                 }
-                void recordReadback(VkCommandBuffer command, VkImage image, VkImageAspectFlags aspect, unsigned width, unsigned height, unsigned pitch,
-                                    VkBuffer buffer)
+                // With `encoded`, an SRGB image, the target goes through it: a blit encodes linear colors.
+                void recordReadback(VkCommandBuffer command, VkImage image, VkImageAspectFlags aspect, unsigned width, unsigned height,
+                                    unsigned pitch, VkBuffer buffer, VkImage encoded = VK_NULL_HANDLE)
                 {
                     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                     check(vkBeginCommandBuffer(command, &begin), "begin direct readback");
+                    if (encoded) {
+                        VkImageMemoryBarrier layout{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                        layout.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                        layout.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                        layout.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        layout.srcQueueFamilyIndex = layout.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        layout.image = encoded;
+                        layout.subresourceRange = {aspect, 0, 1, 0, 1};
+                        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                             &layout);
+                        VkImageBlit blit{};
+                        blit.srcSubresource = blit.dstSubresource = {aspect, 0, 0, 1};
+                        blit.srcOffsets[1] = blit.dstOffsets[1] = {int(width), int(height), 1};
+                        vkCmdBlitImage(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, encoded, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                                       VK_FILTER_NEAREST);
+                        layout.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                        layout.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                        layout.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        layout.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                             &layout);
+                        image = encoded;
+                    }
                     VkBufferImageCopy copy{};
                     copy.bufferRowLength = pitch;
                     copy.imageSubresource = {aspect, 0, 0, 1};
@@ -3500,7 +3532,9 @@ void main() {
                                 return self->read(image, false, width, height, pitch, padding);
                             },
                             std::make_shared<NativeImage>(image, pitch, padding));
-                    version->setStage([self = shared_from_this(), image, width, height, pitch] { return self->stage(image, width, height, pitch); });
+                    version->setStage([self = shared_from_this(), image, width, height, pitch](bool encodeSrgb) {
+                        return self->stage(image, width, height, pitch, encodeSrgb);
+                    });
                     return version;
                 }
 
