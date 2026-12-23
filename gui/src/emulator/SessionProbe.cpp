@@ -12,20 +12,40 @@
 #include <QTextStream>
 #include <QTimer>
 #include <QQuickWindow>
+#include <QSettings>
 #include <memory>
 
 #include "EmulatorLauncher.hpp"
 #include "GameView.hpp"
 
+namespace {
+    // Empty without a probe.
+    QJsonObject probeConfig()
+    {
+        const auto path = qEnvironmentVariable("QT_WEMU_SESSION_PROBE");
+        if (path.isEmpty())
+            return {};
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+            qFatal("Cannot open desktop session probe configuration");
+        return QJsonDocument::fromJson(file.readAll()).object();
+    }
+} // namespace
+
+void useSessionProbeSettings()
+{
+    const auto directory = probeConfig()["settings"].toString();
+    if (directory.isEmpty())
+        return;
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory);
+}
+
 void installSessionProbe(QCoreApplication &application, EmulatorLauncher &launcher, GameView &view)
 {
-    const auto path = qEnvironmentVariable("QT_WEMU_SESSION_PROBE");
-    if (path.isEmpty())
+    const auto config = probeConfig();
+    if (config.isEmpty())
         return;
-    QFile configFile(path);
-    if (!configFile.open(QIODevice::ReadOnly))
-        qFatal("Cannot open desktop session probe configuration");
-    const auto config = QJsonDocument::fromJson(configFile.readAll()).object();
     const auto rpx = config["rpx"].toString();
     const auto output = config["output"].toString();
     const auto limit = config["frames"].toInt(4200), measureFrom = config["measureFrom"].toInt(3200);
@@ -136,8 +156,10 @@ void installSessionProbe(QCoreApplication &application, EmulatorLauncher &launch
         launcher.stop();
         application.exit(2);
     });
-    QTimer::singleShot(300, &application, [&launcher, rpx] {
-        launcher.launch(rpx, "Smash desktop probe", QFileInfo(rpx).absoluteDir().absoluteFilePath("../content"));
+    // An update's executable runs with the content of its base game.
+    const auto content = config["content"].toString(QFileInfo(rpx).absoluteDir().absoluteFilePath("../content"));
+    QTimer::singleShot(300, &application, [&launcher, rpx, content] {
+        launcher.launch(rpx, "Desktop probe", content);
         launcher.toggleFps();
     });
 }
