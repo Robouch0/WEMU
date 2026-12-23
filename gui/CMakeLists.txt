@@ -32,6 +32,7 @@ qt_add_executable(appgui
     src/library/TitleScanner.cpp
     src/emulator/EmulatorLauncher.cpp
     src/emulator/GameView.cpp
+    src/emulator/MotionSmoother.cpp
     src/emulator/SessionProbe.cpp
     src/preview/GamePreviews.cpp
     src/preview/PreviewRecorder.cpp
@@ -46,6 +47,7 @@ target_sources(appgui PRIVATE
         src/audio/MenuMixer.hpp
         src/audio/SpectrumAnalyzer.hpp
         src/gfx/DisplaySync.hpp
+        src/gfx/FrameGenerator.hpp
         src/gfx/FrameUpscaler.hpp
         src/gfx/GlobeDots.hpp
         src/gfx/GlobeLand.hpp
@@ -68,9 +70,12 @@ target_sources(appgui PRIVATE
 
 if(APPLE)
     enable_language(OBJCXX)
-    target_sources(appgui PRIVATE src/gfx/DisplaySync.mm src/gfx/MetalFxUpscaler.mm)
-    set_source_files_properties(src/gfx/DisplaySync.mm src/gfx/MetalFxUpscaler.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
-    target_link_libraries(appgui PRIVATE "-framework AppKit" "-framework Metal" "-framework MetalFX" "-framework QuartzCore")
+    set(APPGUI_OBJCXX src/gfx/DisplaySync.mm src/gfx/MetalFrameGenerator.mm src/gfx/MetalFxUpscaler.mm)
+    target_sources(appgui PRIVATE ${APPGUI_OBJCXX})
+    set_source_files_properties(${APPGUI_OBJCXX} PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    target_link_libraries(appgui PRIVATE "-framework AppKit" "-framework CoreMedia" "-framework CoreVideo" "-framework Metal"
+                          "-framework MetalFX" "-framework QuartzCore" "-framework VideoToolbox")
+    qt_add_resources(appgui shaders PREFIX "/shaders" BASE src/gfx FILES src/gfx/FrameGenerator.metal)
 else()
     target_sources(appgui PRIVATE src/gfx/DisplaySync.cpp)
 endif()
@@ -203,6 +208,15 @@ add_executable(wemu_app_preferences_tests tests/AppPreferencesTest.cpp src/setti
 target_include_directories(wemu_app_preferences_tests PRIVATE src/settings)
 target_link_libraries(wemu_app_preferences_tests PRIVATE Qt6::Core gtest)
 add_test(NAME wemu_app_preferences_tests COMMAND wemu_app_preferences_tests)
+
+if(APPLE)
+    add_executable(wemu_frame_generator_tests tests/FrameGeneratorTest.cpp src/gfx/MetalFrameGenerator.mm)
+    target_include_directories(wemu_frame_generator_tests PRIVATE src/gfx)
+    target_link_libraries(wemu_frame_generator_tests PRIVATE Qt6::Core Qt6::Gui gtest_main "-framework CoreMedia" "-framework CoreVideo"
+                          "-framework Metal" "-framework VideoToolbox")
+    qt_add_resources(wemu_frame_generator_tests shaders PREFIX "/shaders" BASE src/gfx FILES src/gfx/FrameGenerator.metal)
+    add_test(NAME wemu_frame_generator_tests COMMAND wemu_frame_generator_tests)
+endif()
 
 add_executable(wemu_app_language_tests tests/AppLanguageTest.cpp src/i18n/AppLanguage.cpp src/i18n/AppLanguage.hpp)
 target_include_directories(wemu_app_language_tests PRIVATE src/i18n)

@@ -152,6 +152,16 @@
         <translation>창이 게임 이미지보다 클 때 윤곽을 더 선명하게 표시합니다. 게임 자체의 렌더링은 그대로입니다.</translation>
     </message>
     <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="49"/>
+        <source>Frame generation: %1</source>
+        <translation>프레임 생성: %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="50"/>
+        <source>Adds a computed image between two of the game&apos;s. Motion is smoother, but the game answers slightly later and small flaws may show.</source>
+        <translation>게임의 두 이미지 사이에 계산된 이미지를 넣습니다. 움직임이 더 부드러워지지만 조금 늦게 반응하고 작은 결함이 보일 수 있습니다.</translation>
+    </message>
+    <message>
         <location filename="../qml/pages/GameSessionView.qml" line="54"/>
         <source>On</source>
         <translation>켜짐</translation>

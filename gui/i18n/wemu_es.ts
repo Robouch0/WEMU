@@ -152,6 +152,16 @@
         <translation>Dibuja bordes más nítidos cuando la ventana es mayor que la imagen del juego. El juego se dibuja igual que antes.</translation>
     </message>
     <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="49"/>
+        <source>Frame generation: %1</source>
+        <translation>Generación de fotogramas: %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="50"/>
+        <source>Adds a computed image between two of the game&apos;s. Motion is smoother, but the game answers slightly later and small flaws may show.</source>
+        <translation>Añade una imagen calculada entre dos del juego. El movimiento es más fluido, pero el juego responde un poco más tarde y pueden verse pequeños defectos.</translation>
+    </message>
+    <message>
         <location filename="../qml/pages/GameSessionView.qml" line="54"/>
         <source>On</source>
         <translation>Activado</translation>

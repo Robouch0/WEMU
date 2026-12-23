@@ -58,9 +58,10 @@ void installSessionProbe(QCoreApplication &application, EmulatorLauncher &launch
             QJsonArray events;
             qsizetype next{};
             QElapsedTimer clock;
-            QFile csv;
+            QFile csv, shown;
             QMap<quint64, double> received;
             double first{}, last{};
+            quint64 newest{}; // last frame received
             unsigned measured{};
             bool stopping{};
     };
@@ -72,6 +73,15 @@ void installSessionProbe(QCoreApplication &application, EmulatorLauncher &launch
     if (!probe->csv.open(QIODevice::WriteOnly))
         qFatal("Cannot open desktop frame measurements");
     probe->csv.write("sequence,received_seconds,presented_seconds,ack_ms,reported_fps\n");
+    // When each image reached the window: more of them than frames when some are generated.
+    probe->shown.setFileName(output + "/shown.csv");
+    if (!probe->shown.open(QIODevice::WriteOnly))
+        qFatal("Cannot open desktop image measurements");
+    probe->shown.write("frame,shown_seconds\n");
+    QObject::connect(&view, &GameView::imageShown, &application, [probe] {
+        probe->shown.write(QByteArray::number(probe->newest) + ',' +
+                           QByteArray::number(double(probe->clock.nsecsElapsed()) / 1e9, 'f', 6) + '\n');
+    });
     probe->clock.start();
     const auto setInput = [&launcher](const QJsonObject &event) {
         const auto left = event["left_stick"].toArray(), right = event["right_stick"].toArray();
@@ -96,6 +106,7 @@ void installSessionProbe(QCoreApplication &application, EmulatorLauncher &launch
                              return;
                          const auto now = double(probe->clock.nsecsElapsed()) / 1e9;
                          probe->received.insert(sequence, now);
+                         probe->newest = sequence;
                          while (probe->next < probe->events.size() && quint64(probe->events[probe->next].toObject()["frame"].toInt()) <= sequence) {
                              const auto event = probe->events[probe->next++].toObject();
                              const auto left = event["left_stick"].toArray(), right = event["right_stick"].toArray();
@@ -129,6 +140,7 @@ void installSessionProbe(QCoreApplication &application, EmulatorLauncher &launch
         if (sequence >= quint64(limit) && !probe->stopping) {
             probe->stopping = true;
             probe->csv.flush();
+            probe->shown.flush();
             const QJsonObject summary{{"frames", qint64(sequence)},
                                       {"measured_frames", int(probe->measured)},
                                       {"fps", (probe->measured - 1) / (probe->last - probe->first)},

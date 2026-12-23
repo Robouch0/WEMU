@@ -2,10 +2,13 @@
 
 #include <QMutexLocker>
 #include <QQuickWindow>
+#include <QScreen>
 #include <QSGSimpleTextureNode>
 #include <utility>
 
+#include "FrameGenerator.hpp"
 #include "FrameUpscaler.hpp"
+#include "MotionSmoother.hpp"
 
 namespace {
 struct FrameNode : QSGSimpleTextureNode {
@@ -24,20 +27,24 @@ GameView::GameView(QQuickItem *parent) : QQuickItem(parent), m_frameLimit(!unthr
             this, &GameView::frameUploaded, this,
             [this](quint64 sequence, quint64 revision) {
                 // These callbacks and all revision/sequence writes run on the GUI thread.
-                if (m_frameLimit && revision == m_revision && sequence == m_sequence)
+                if (revision != m_revision)
+                    return;
+                m_unseen = true;
+                if (m_frameLimit && sequence && sequence == m_sequence)
                     m_ready = sequence;
             },
             Qt::QueuedConnection);
+    connect(this, &GameView::imageShown, this, &GameView::countImage);
     connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) {
         if (!window)
             return;
         connect(
                 window, &QQuickWindow::frameSwapped, this,
                 [this] {
-                    if (m_ready) {
-                        const auto sequence = std::exchange(m_ready, 0);
-                        emit framePresented(sequence);
-                    }
+                    if (m_ready)
+                        acknowledge();
+                    if (std::exchange(m_unseen, false))
+                        emit imageShown();
                 },
                 Qt::QueuedConnection);
         connect(window, &QWindow::visibilityChanged, this, [this](QWindow::Visibility visibility) {
@@ -51,9 +58,21 @@ GameView::GameView(QQuickItem *parent) : QQuickItem(parent), m_frameLimit(!unthr
 // A minimized or covered window does not render. Release backpressure without counting UI redraws.
 void GameView::releaseFrame()
 {
+    if (m_smoother)
+        m_smoother->flush();
+    acknowledge();
+}
+
+void GameView::acknowledge()
+{
     m_ready = 0;
-    if (m_sequence)
-        emit framePresented(m_sequence);
+    quint64 sequence{};
+    {
+        QMutexLocker lock(&m_mutex);
+        sequence = std::exchange(m_sequence, 0);
+    }
+    if (sequence)
+        emit framePresented(sequence);
 }
 
 bool GameView::eventFilter(QObject *object, QEvent *event)
@@ -83,26 +102,73 @@ void GameView::setUpscaling(bool enabled)
     emit upscalingChanged();
 }
 
+GameView::~GameView() = default;
+
+bool GameView::frameGenerationAvailable() { return FrameGenerator::available(); }
+
+void GameView::setFrameGeneration(bool enabled)
+{
+    if (enabled == m_frameGeneration)
+        return;
+    m_frameGeneration = enabled;
+    if (enabled && !m_smoother) {
+        m_smoother = std::make_unique<MotionSmoother>();
+        connect(m_smoother.get(), &MotionSmoother::show, this, &GameView::showImage);
+        connect(this, &GameView::imageShown, m_smoother.get(), &MotionSmoother::shown);
+    } else if (!enabled) {
+        m_smoother->flush();
+        m_smoother->release();
+    }
+    emit frameGenerationChanged();
+}
+
+void GameView::countImage()
+{
+    ++m_shown;
+    if (!m_shownSince.isValid()) {
+        m_shown = 0;
+        m_shownSince.start();
+    } else if (const auto elapsed = m_shownSince.elapsed(); elapsed >= 1000) {
+        if (elapsed < 2000) // otherwise the game was paused
+            m_shownFps = m_shown * 1000. / double(elapsed);
+        m_shown = 0;
+        m_shownSince.start();
+        emit shownFpsChanged();
+    }
+}
+
 void GameView::setFrame(const QImage &image, quint64 sequence)
+{
+    if (m_smoother) {
+        if (m_frameGeneration && sequence && window() && window()->isExposed()) {
+            m_smoother->push(image, sequence, window()->screen()->refreshRate());
+            return;
+        }
+        m_smoother->clear();
+    }
+    showImage(image, sequence);
+}
+
+void GameView::showImage(const QImage &image, quint64 sequence)
 {
     {
         QMutexLocker lock(&m_mutex);
         m_frame = image;
-        m_sequence = sequence;
+        if (sequence || image.isNull()) // a frame's second image leaves the first one's acknowledgement to come
+            m_sequence = sequence;
         ++m_revision;
     }
-    if (!sequence)
+    if (image.isNull())
         m_ready = 0;
     update();
+    if (!sequence)
+        return;
     // No frame limit: acknowledge on receipt (the image is already a private copy) so the
     // window's refresh rate does not pace the core. Each refresh shows the newest frame.
-    if (!m_frameLimit && sequence) {
-        m_ready = 0;
-        QMetaObject::invokeMethod(this, [this, sequence] { emit framePresented(sequence); }, Qt::QueuedConnection);
-        return;
-    }
-    if (window() && !window()->isExposed() && sequence)
-        emit framePresented(sequence);
+    if (!m_frameLimit)
+        QMetaObject::invokeMethod(this, &GameView::acknowledge, Qt::QueuedConnection);
+    else if (window() && !window()->isExposed())
+        acknowledge();
 }
 
 QSGNode *GameView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)

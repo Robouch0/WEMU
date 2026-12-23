@@ -186,18 +186,29 @@ Fusion de `dev` (23 décembre 2026, 24 commits, comparée à 125d463) :
   `PipelineCacheStore` garde un seul fichier ; `WEMU_PIPELINE_CACHE_DIR` l'allume.
 
 Réglages d'affichage en jeu (menu pause, 23 décembre 2026) :
-- FPS, synchro verticale et agrandissement MetalFX, gardés d'une partie à l'autre. Par défaut,
-  l'affichage est le même qu'avant ;
-- synchro coupée : une image part à l'écran 0,5 ms après son arrivée au lieu de 4,4 à 5,1 ms
-  (médiane, écran 120 Hz). `DisplaySync.mm` ne change le `swapInterval` de la fenêtre qu'à
-  l'arrivée d'un `UpdateRequest` : une demande encore en attente de l'écran bloquerait toutes
-  les suivantes, et le jeu avec elles ;
+- FPS, synchro verticale, agrandissement MetalFX et génération d'images, gardés d'une partie à
+  l'autre. Par défaut, l'affichage est le même qu'avant ;
+- synchro coupée : plus de limite de FPS (commande `FrameLimit` envoyée au cœur), comme les autres
+  émulateurs. MK8 conduit passe de 60 à 137 FPS, mais les jeux comptent leur temps en images : MK8
+  va donc deux fois trop vite. BotW reste à 30 FPS, la machine n'en calcule pas plus. Le son est
+  accéléré sans changer de hauteur au lieu d'être coupé ;
+- une image part alors à l'écran dès son arrivée. `DisplaySync.mm` ne change le `swapInterval` de la
+  fenêtre qu'à l'arrivée d'un `UpdateRequest` : une demande encore en attente de l'écran bloquerait
+  toutes les suivantes, et le jeu avec elles ;
 - MetalFX (`MetalFxUpscaler.mm`) agrandit l'image 720p reçue par la fenêtre, le rendu du jeu ne
   change pas : 1,2 ms de GPU en 2560x1440, sans perte de FPS. Contours plus nets, mais le grain
   de l'eau de BotW ressort aussi ;
-- piste pour la génération d'images : `VTLowLatencyFrameInterpolationConfiguration`
-  (VideoToolbox, macOS 26) part de deux images, sans profondeur ni vecteurs de mouvement, que
-  `MTLFXFrameInterpolator` exige. Pas encore essayé.
+- génération d'images (`MotionSmoother`, `MetalFrameGenerator.mm`, macOS 15.4) : une image calculée
+  entre deux images du jeu, éteinte par défaut. À l'écran, BotW (lac, Link qui court) passe de 29,2
+  à 59,6 images par seconde et MK8 conduit de 59,7 à 119,0, sans perte de FPS du jeu. Coût : 10 à
+  12 ms de GPU par image, et l'image réelle s'affiche 20 à 30 ms plus tard. Il faut un écran deux
+  fois plus rapide que le jeu, sinon elle ne s'active pas (MK8 sur un écran 60 Hz) ;
+- le mouvement est estimé par `VTOpticalFlow` en demi-résolution (4,5 ms, aussi bon qu'en pleine
+  résolution), puis `FrameGenerator.metal` déplace les vrais pixels. Écart avec la vraie image du
+  milieu, une image sur deux retirée (PSNR, mélange simple → générateur) : MK8 20,2 → 23,3 dB, BotW à
+  terre 22,7 → 26,9 dB. `VTLowLatencyFrameInterpolation` est plus rapide (4 ms) mais rend Link flou ;
+  `VTFrameRateConversion` est aussi net mais prend 25 à 30 ms. Défauts restants : bords crénelés sur
+  ce qui passe très vite près de la caméra.
 
 Pièges de mesure :
 - le dossier `WEMU_SHADER_CACHE_DIR` doit être en droits 700, sinon le cache est
@@ -218,4 +229,5 @@ Pièges de mesure :
 - lancer une seule mesure à la fois, sans compilation en parallèle ;
 - `QT_WEMU_SESSION_PROBE` mesure l'application entière : donner un dossier `settings`, sinon elle
   lit les vrais réglages du joueur. Une fenêtre recouverte n'affiche rien, donc ses images
-  manquent dans `frames.csv`.
+  manquent dans `frames.csv`. `shown.csv` donne l'heure de chaque image montrée, générées
+  comprises. `captureEvery` arrête le jeu 0,8 s à chaque capture : jamais pendant une mesure.

@@ -38,6 +38,14 @@ void AppPreferences::setUpscaling(bool enabled)
     emit changed();
 }
 
+bool AppPreferences::frameGeneration() const { return QSettings().value("display/frameGeneration", false).toBool(); }
+
+void AppPreferences::setFrameGeneration(bool enabled)
+{
+    QSettings().setValue("display/frameGeneration", enabled);
+    emit changed();
+}
+
 QString AppPreferences::themeMode() const
 {
     const auto mode = QSettings().value("appearance/mode").toString();

@@ -152,6 +152,16 @@
         <translation>Rend les contours plus nets quand la fenêtre est plus grande que l&apos;image du jeu. Le rendu du jeu lui-même ne change pas.</translation>
     </message>
     <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="49"/>
+        <source>Frame generation: %1</source>
+        <translation>Génération d&apos;images : %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="50"/>
+        <source>Adds a computed image between two of the game&apos;s. Motion is smoother, but the game answers slightly later and small flaws may show.</source>
+        <translation>Ajoute une image calculée entre deux images du jeu. Le mouvement est plus fluide, mais le jeu répond un peu plus tard et de petits défauts peuvent se voir.</translation>
+    </message>
+    <message>
         <location filename="../qml/pages/GameSessionView.qml" line="54"/>
         <source>On</source>
         <translation>Oui</translation>

@@ -40,6 +40,12 @@ Item {
                 description: qsTr("Draws sharper edges when the window is larger than the game's image. The game itself renders as before."),
                 apply: () => AppPreferences.upscaling = !AppPreferences.upscaling
             })
+        if (gameImage.frameGenerationAvailable)
+            settings.push({
+                text: qsTr("Frame generation: %1").arg(onOff(AppPreferences.frameGeneration)),
+                description: qsTr("Adds a computed image between two of the game's. Motion is smoother, but the game answers slightly later and small flaws may show."),
+                apply: () => AppPreferences.frameGeneration = !AppPreferences.frameGeneration
+            })
         return settings
     }
     property bool wasPaused: false
@@ -148,6 +154,7 @@ Item {
         id: gameImage
         objectName: "gameView"
         upscaling: AppPreferences.upscaling
+        frameGeneration: AppPreferences.frameGeneration
         anchors.fill: parent
     }
 
@@ -222,6 +229,7 @@ Item {
             font.pixelSize: 15
             font.family: "monospace"
             text: "PRESENT FPS: " + (EmulatorLauncher.presentFps < 0 ? "--" : EmulatorLauncher.presentFps.toFixed(1)) + "\nMOVIE FPS:   " + (EmulatorLauncher.movieFps < 0 ? "--" : EmulatorLauncher.movieFps.toFixed(1))
+                  + (gameImage.frameGeneration ? "\nSCREEN FPS:  " + (gameImage.shownFps < 0 ? "--" : gameImage.shownFps.toFixed(1)) : "")
         }
     }
 
