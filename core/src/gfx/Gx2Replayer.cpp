@@ -3376,7 +3376,8 @@ namespace Core::Gfx {
         }
     }
 
-    std::shared_ptr<const Gx2Replayer::DirectVertices> Gx2Replayer::streamOutInputs(const AttributeFetch &fetch, unsigned first, unsigned count)
+    std::shared_ptr<const Gx2Replayer::DirectVertices> Gx2Replayer::streamOutInputs(const AttributeFetch &fetch, unsigned first, unsigned count,
+                                                                                    unsigned firstInstance)
     {
         std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
         const auto last = std::uint64_t(first) + count - 1;
@@ -3386,6 +3387,9 @@ namespace Core::Gfx {
         mix(first);
         mix(count);
         mix(m_vertexInputCount);
+        const std::array instancing{fetch.firstVertex, fetch.vertexSpan, firstInstance};
+        for (const auto word: instancing)
+            mix(word);
         for (const auto &binding: m_attribs) {
             mix(binding.addr);
             mix(binding.stride);
@@ -3400,7 +3404,8 @@ namespace Core::Gfx {
                 auto &entry = found->second;
                 bool matches = entry.mode == count && entry.sourceIndices.size() == 1 && entry.sourceIndices.front() == first &&
                                entry.attributeStride == m_vertexInputCount && entry.attribs == m_attribs && entry.fetchLayout == m_fetchLayout &&
-                               entry.semantics == m_vertexSemantics && entry.sources.size() == ranges.size();
+                               std::ranges::equal(entry.layout, instancing) && entry.semantics == m_vertexSemantics &&
+                               entry.sources.size() == ranges.size();
                 // Always check bytes, including within a frame: an earlier stream pass can write
                 // inputs of a later one without changing any binding or submitted snapshot.
                 for (std::size_t i = 0; matches && i < ranges.size(); ++i) {
@@ -3437,6 +3442,7 @@ namespace Core::Gfx {
             DirectVertexEntry entry;
             entry.mode = count;
             entry.sourceIndices = {first};
+            entry.layout.assign(instancing.begin(), instancing.end());
             entry.attributeStride = m_vertexInputCount;
             entry.attribs = m_attribs;
             entry.fetchLayout = m_fetchLayout;
@@ -3497,13 +3503,130 @@ namespace Core::Gfx {
         m_pendingStreamOutBytes = 0;
     }
 
+    bool Gx2Replayer::sampleVertexTexture(VertexTextures &textures, unsigned resource, unsigned sampler, const std::array<float, 4> &coords,
+                                          std::array<float, 4> &rgba)
+    {
+        if (resource >= m_vertexTextures.size() || sampler >= m_vertexSamplers.size())
+            return false;
+        const auto &surface = m_vertexTextures[resource];
+        if (surface.dimension != 2) {
+            rgba = sampleTexture(surface, m_vertexSamplers[sampler], coords[0], coords[1], coords[2]);
+            return true;
+        }
+        auto &volume = textures.volumes[resource];
+        if (!textures.volumeChecked[resource]) {
+            textures.volumeChecked[resource] = true;
+            volume = volumeSnapshot(surface);
+        }
+        if (!volume) {
+            rgba = m_vertexSamplers[sampler].border();
+            return true;
+        }
+        rgba = sampleVolume(m_vertexSamplers[sampler], surface.width, surface.height, surface.depth, coords[0], coords[1], coords[2],
+                            [&](unsigned x, unsigned y, unsigned z) {
+                                std::array<float, 4> texel;
+                                const auto offset = ((std::size_t(z) * surface.height + y) * surface.width + x) * 4;
+                                std::copy_n(volume->texels.data() + offset, 4, texel.begin());
+                                return texel;
+                            });
+        return true;
+    }
+
+    void Gx2Replayer::resolveVertexTexture(VertexTextures &textures, unsigned resource)
+    {
+        if (textures.resolved[resource])
+            return;
+        textures.resolved[resource] = true;
+        const auto &surface = m_vertexTextures[resource];
+        // Any sample brings back what the GPU rendered, one layer at a time.
+        for (unsigned layer = 0; layer < (surface.dimension == 5 ? surface.sliceCount : 1u); ++layer) {
+            std::array<float, 4> rgba{};
+            sampleVertexTexture(textures, resource, 0, {0.f, 0.f, float(layer), 0.f}, rgba);
+        }
+        if (surface.mipCount > 1 || surface.firstMip || surface.dimension == 3) {
+            textures.mipChecked[resource] = true;
+            textures.mips[resource] = mipSnapshot(surface, true);
+        }
+    }
+
+    bool Gx2Replayer::fetchVertexTexture(VertexTextures &textures, const LatteVsInterp::TextureRequest &request, std::array<float, 4> &rgba)
+    {
+        if (request.resource >= m_vertexTextures.size() || request.sampler >= m_vertexSamplers.size())
+            return false;
+        const auto &surface = m_vertexTextures[request.resource];
+        if (request.resourceInfo) {
+            if (!surface.width || !surface.height || surface.dimension != 1 || surface.aa)
+                return false;
+            const auto levels = std::max(1u, surface.mipCount);
+            if (surface.firstMip >= levels)
+                return false;
+            const auto count = std::min(surface.viewMipCount ? surface.viewMipCount : levels, levels - surface.firstMip);
+            const auto level = std::bit_cast<unsigned>(request.coords[0]);
+            const auto shift = std::min(31u, surface.firstMip + level);
+            rgba = {asFloat(level < count ? std::max(1u, surface.width >> shift) : 0u),
+                    asFloat(level < count ? std::max(1u, surface.height >> shift) : 0u), asFloat(1u), asFloat(count)};
+            return true;
+        }
+        const auto &sampler = m_vertexSamplers[request.sampler];
+        const auto &coord = request.coords;
+        if (request.gather) {
+            if ((surface.dimension != 1 && surface.dimension != 5) || surface.firstMip)
+                return false;
+            rgba = sampleTexture(surface, sampler, coord[0], coord[1], coord[2], nullptr, true);
+            return true;
+        }
+        if (request.compare) {
+            // Same filtering as the GPU lowering: compare each texel, then blend the results.
+            if ((surface.dimension != 1 && surface.dimension != 5) || surface.firstMip)
+                return false;
+            const auto function = (sampler.regs[0] >> 26) & 7;
+            const auto passes = [&](float texel) { return depthCompare(coord[3], texel, function) ? 1.f : 0.f; };
+            const bool layered = surface.dimension == 5;
+            float value;
+            if (!std::isfinite(coord[0]) || !std::isfinite(coord[1]) || (layered && !std::isfinite(coord[2])))
+                value = passes(sampler.border()[0]);
+            else if (sampler.baseFilter() != 1)
+                value = passes(sampleTexture(surface, sampler, coord[0], coord[1], coord[2])[0]);
+            else {
+                const auto taps = sampleTexture(surface, sampler, coord[0], coord[1], coord[2], nullptr, true);
+                const auto fraction = [](float position, unsigned size) {
+                    const auto texel = position * float(size) - .5f;
+                    return texel - std::floor(texel);
+                };
+                const auto x = fraction(coord[0], surface.width), y = fraction(coord[1], surface.height);
+                value = std::lerp(std::lerp(passes(taps[3]), passes(taps[2]), x), std::lerp(passes(taps[0]), passes(taps[1]), x), y);
+            }
+            rgba = {value, value, value, value};
+            return true;
+        }
+        if (surface.mipCount <= 1 && !surface.firstMip && surface.dimension != 3)
+            return sampleVertexTexture(textures, request.resource, request.sampler, coord, rgba);
+        auto &snapshot = textures.mips[request.resource];
+        // The bound view is fixed for the duration of a draw, including
+        // unsupported chains. Never retry a failed decode for each vertex.
+        if (!textures.mipChecked[request.resource]) {
+            textures.mipChecked[request.resource] = true;
+            snapshot = mipSnapshot(surface, true);
+        }
+        return snapshot && sampleMipSnapshot(*snapshot, sampler, coord, request.cubeIndex, true, rgba);
+    }
+
     bool Gx2Replayer::streamOut(const Gx2Command &cmd, bool indexed)
     {
-        if (!m_mem || !m_writableMem || !m_vsShader || cmd.gpr[0] != 1 || indexed || cmd.gpr[3] != 1)
+        if (!m_mem || !m_writableMem || !m_vsShader || cmd.gpr[0] != 1 || indexed)
             return false;
-        const auto count = cmd.gpr[1];
-        if (!count || count > 0x10000)
+        // The points of every instance follow each other in the output buffers.
+        const auto vertices = cmd.gpr[1], instances = std::max(cmd.gpr[3], 1u);
+        if (!vertices || std::uint64_t(vertices) * instances > 0x10000)
             return false;
+        const auto count = vertices * instances;
+        Instancing instancing{.firstInstance = cmd.gpr[4]};
+        if (instances > 1) {
+            instancing.firstVertex = cmd.gpr[2];
+            instancing.vertexSpan = vertices;
+        }
+        // Number of the first point as AttributeFetch counts them.
+        const auto first = instances > 1 ? 0u : cmd.gpr[2];
         std::array<std::vector<std::uint8_t>, 4> pending;
         std::array<bool, 4> used{};
         for (unsigned i = 0; i < 4; ++i) {
@@ -3520,31 +3643,50 @@ namespace Core::Gfx {
             flushStreamOut(buffer.address + buffer.offset, bytes);
             pending[i].assign(source, source + bytes);
         }
-        const auto fetch = prepareAttributeFetch();
+        const auto fetch = prepareAttributeFetch(instancing);
         const auto program = declaration(m_vsShader);
         const auto constants = [&](unsigned bank, unsigned index, unsigned channel) {
             const auto offset = std::uint64_t(index) * 4 + channel;
             return bank < m_vsBlocks.size() && offset < m_vsBlocks[bank].size() ? asFloat(m_vsBlocks[bank][offset]) : 0.f;
         };
-        const auto sampleVertex = [&](unsigned resource, unsigned sampler, const std::array<float, 4> &coords, std::array<float, 4> &rgba) {
-            if (resource >= m_vertexTextures.size() || sampler >= m_vertexSamplers.size())
-                return false;
-            rgba = sampleTexture(m_vertexTextures[resource], m_vertexSamplers[sampler], coords[0], coords[1], coords[2]);
-            return true;
-        };
+        VertexTextures textures;
         std::atomic<bool> valid{true};
-        std::atomic<unsigned> usedMask{};
-        const auto shade = [&](unsigned first, unsigned end) {
-            unsigned localUsed{};
+        std::atomic<unsigned> usedMask{}, unresolved{};
+        // Workers only read textures already resolved: they leave other vertices to a second round.
+        std::vector<std::uint8_t> postponed;
+        const auto shadeVertices = [&](unsigned begin, unsigned end, bool worker) {
+            unsigned localUsed{}, missing{};
+            const auto ready = [&](unsigned resource) {
+                if (resource >= m_vertexTextures.size())
+                    return false;
+                if (worker && !textures.resolved[resource]) {
+                    missing |= 1u << resource;
+                    return false;
+                }
+                return true;
+            };
+            const auto sampleVertex = [&](unsigned resource, unsigned sampler, const std::array<float, 4> &coords, std::array<float, 4> &rgba) {
+                return ready(resource) && sampleVertexTexture(textures, resource, sampler, coords, rgba);
+            };
+            const LatteVsInterp::TextureFetch fetchVertex = [&](const LatteVsInterp::TextureRequest &request, std::array<float, 4> &rgba) {
+                return ready(request.resource) && fetchVertexTexture(textures, request, rgba);
+            };
             std::array<std::array<float, 4>, 32> attributes{};
-            for (unsigned vertex = first; vertex < end; ++vertex) {
-                const auto index = vertex + cmd.gpr[2];
+            for (unsigned vertex = begin; vertex < end; ++vertex) {
+                if (!postponed.empty() && !postponed[vertex])
+                    continue;
+                const auto index = first + vertex;
                 if (!fetchAttributes(fetch, index, std::span(attributes).first(m_vertexInputCount))) {
                     valid.store(false, std::memory_order_relaxed);
                     return;
                 }
+                missing = 0;
                 const auto result = LatteVsInterp::runVertex(*program, std::span(attributes).first(m_vertexInputCount), m_vsRegs, 64, constants,
-                                                             sampleVertex, index);
+                                                             sampleVertex, fetch.vertexIndex(index), fetchVertex, fetch.instanceIndex(index));
+                if (missing) {
+                    unresolved.fetch_or(missing, std::memory_order_relaxed);
+                    continue;
+                }
                 if (!result.completed) {
                     valid.store(false, std::memory_order_relaxed);
                     return;
@@ -3565,6 +3707,8 @@ namespace Core::Gfx {
                             bytes[offset + b] = bits >> (b * 8);
                     }
                 }
+                if (!postponed.empty())
+                    postponed[vertex] = 0;
             }
             usedMask.fetch_or(localUsed, std::memory_order_relaxed);
         };
@@ -3607,13 +3751,13 @@ namespace Core::Gfx {
             }
             const auto &shader = *found->second;
             if (shader) {
-                if (const auto inputs = streamOutInputs(fetch, cmd.gpr[2], count)) {
+                if (const auto inputs = streamOutInputs(fetch, first, count, instancing.firstInstance)) {
                     std::vector<float> uniforms;
                     uniforms.reserve(shader.uniforms.size() * 4);
                     for (const auto &ref: shader.uniforms)
                         for (unsigned c = 0; c < 4; ++c)
                             uniforms.push_back(constants(ref.bank, ref.index, c));
-                    StreamOutDraw draw{shader, inputs->attributes, count, cmd.gpr[2], m_vertexInputCount, m_vsRegs, uniforms, {}};
+                    StreamOutDraw draw{shader, inputs->attributes, count, cmd.gpr[2], m_vertexInputCount, m_vsRegs, uniforms, {}, fetch.vertexSpan};
                     for (unsigned i = 0; i < 4; ++i)
                         draw.buffers[i] = pending[i];
                     static const unsigned verifyEnvironment = [] {
@@ -3662,7 +3806,7 @@ namespace Core::Gfx {
                             if (result->buffers[i].size() != pending[i].size())
                                 throw std::runtime_error("Incomplete native stream output buffer");
                         if (interval && m_nativeStreamOutPasses % interval == 0) {
-                            shade(0, count);
+                            shadeVertices(0, count, false);
                             if (!valid.load(std::memory_order_relaxed))
                                 throw std::runtime_error("Reference stream output failed verification");
                             if (usedMask.load(std::memory_order_relaxed) != result->usedMask)
@@ -3698,12 +3842,25 @@ namespace Core::Gfx {
         }
         if (!native)
             flushStreamOut();
-        if (!native && uniformOnly && count >= 64) {
+        if (!native && count >= (uniformOnly ? 64u : 32u)) {
             if (!m_vertexWorkers)
                 m_vertexWorkers = std::make_unique<RasterWorkers>(std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u));
-            m_vertexWorkers->run(count, shade);
+            postponed.assign(count, 1);
+            const auto resolveMissing = [&] {
+                const auto missing = unresolved.exchange(0, std::memory_order_relaxed);
+                for (auto bits = missing; bits; bits &= bits - 1)
+                    resolveVertexTexture(textures, unsigned(std::countr_zero(bits)));
+                return missing != 0 && valid.load(std::memory_order_relaxed);
+            };
+            // Textures the first point reads are resolved before the workers start.
+            do
+                shadeVertices(0, 1, true);
+            while (resolveMissing());
+            do
+                m_vertexWorkers->run(count, [&](unsigned begin, unsigned end) { shadeVertices(begin, end, true); });
+            while (resolveMissing());
         } else if (!native)
-            shade(0, count);
+            shadeVertices(0, count, false);
         if (!valid.load(std::memory_order_relaxed))
             return false;
         for (unsigned i = 0; i < 4; ++i)
@@ -4460,40 +4617,12 @@ namespace Core::Gfx {
         std::vector<LatteVsInterp::Output> preshaded;
         std::vector<std::uint8_t> preshadedReady;
         std::uint32_t preshadedBase = 0;
-        std::array<std::shared_ptr<MipSnapshot>, 18> vertexMips{};
-        std::array<bool, 18> vertexMipChecked{};
+        VertexTextures vertexTextures;
+        auto &vertexMips = vertexTextures.mips;
+        auto &vertexMipChecked = vertexTextures.mipChecked;
         std::array<RenderedLayers, 18> vertexChains; // renderedSubresources() of mipmapped views
         const LatteVsInterp::TextureFetch vertexFetch = [&](const LatteVsInterp::TextureRequest &request, std::array<float, 4> &rgba) {
-            if (request.resource >= m_vertexTextures.size() || request.resource >= vertexMips.size() || request.sampler >= m_vertexSamplers.size())
-                return false;
-            const auto &surface = m_vertexTextures[request.resource];
-            if (request.resourceInfo) {
-                if (!surface.width || !surface.height || surface.dimension != 1 || surface.aa)
-                    return false;
-                const auto levels = std::max(1u, surface.mipCount);
-                if (surface.firstMip >= levels)
-                    return false;
-                const auto count = std::min(surface.viewMipCount ? surface.viewMipCount : levels, levels - surface.firstMip);
-                const auto level = std::bit_cast<unsigned>(request.coords[0]);
-                const auto shift = std::min(31u, surface.firstMip + level);
-                rgba = {asFloat(level < count ? std::max(1u, surface.width >> shift) : 0u),
-                        asFloat(level < count ? std::max(1u, surface.height >> shift) : 0u), asFloat(1u), asFloat(count)};
-                return true;
-            }
-            const auto &sampler = m_vertexSamplers[request.sampler];
-            const auto &coord = request.coords;
-            if (surface.mipCount <= 1 && !surface.firstMip && surface.dimension != 3) {
-                rgba = sampleTexture(surface, sampler, coord[0], coord[1], coord[2]);
-                return true;
-            }
-            auto &snapshot = vertexMips[request.resource];
-            // The bound view is fixed for the duration of a draw, including
-            // unsupported chains. Never retry a failed decode for each vertex.
-            if (!vertexMipChecked[request.resource]) {
-                vertexMipChecked[request.resource] = true;
-                snapshot = mipSnapshot(surface, true);
-            }
-            return snapshot && sampleMipSnapshot(*snapshot, sampler, coord, request.cubeIndex, true, rgba);
+            return fetchVertexTexture(vertexTextures, request, rgba);
         };
         // Execute the real vertex shader for one vertex; returns false if unavailable so the
         // caller falls back to the [0,1]/matrix heuristics. PARAM exports are optionally returned
@@ -4597,11 +4726,7 @@ namespace Core::Gfx {
             }
             const auto vertexSample = [&](std::uint32_t resource, std::uint32_t sampler, const std::array<float, 4> &coords,
                                           std::array<float, 4> &rgba) {
-                if (resource >= m_vertexTextures.size() || sampler >= m_vertexSamplers.size())
-                    return false;
-                const auto &surface = m_vertexTextures[resource];
-                rgba = sampleTexture(surface, m_vertexSamplers[sampler], coords[0], coords[1], coords[2]);
-                return true;
+                return sampleVertexTexture(vertexTextures, resource, sampler, coords, rgba);
             };
             if (vertexCacheWanted && vertexCache.empty())
                 vertexCache.resize(128);

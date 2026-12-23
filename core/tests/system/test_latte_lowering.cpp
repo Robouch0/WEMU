@@ -4197,6 +4197,92 @@ TEST(LatteVertexTest, UniformWindowsAndExplicitTextureSamplingCompileWithSharedA
     EXPECT_EQ(cache.get(words), cache.get(words));
 }
 
+TEST(LatteVertexTest, StreamWritesDoNotPreventRasterization)
+{
+    // One program streams R1 out and exports it: games run it both ways.
+    const std::vector<std::uint32_t> plain{60u | (1u << 13) | (1u << 15), (CF_EXP << 23) | 0x688u, (2u << 13) | (2u << 15),
+                                           (CF_EXP_DONE << 23) | (1u << 21) | 0x688u};
+    std::vector<std::uint32_t> streamed{1u << 15, (0x20u << 23) | (15u << 12) | 3u};
+    streamed.insert(streamed.end(), plain.begin(), plain.end());
+    const auto shader = lowerVertexShader(*decodeProgram(streamed)), reference = lowerVertexShader(*decodeProgram(plain));
+    ASSERT_TRUE(shader) << shader.error;
+    ASSERT_TRUE(reference) << reference.error;
+    EXPECT_EQ(shader.streamBufferMask, 0u);
+    EXPECT_EQ(shader.parameterMask, reference.parameterMask);
+    ASSERT_NO_FATAL_FAILURE(validateSpirv(shader, nullptr, "vert"));
+    // Stream writes alone still leave nothing to rasterize.
+    EXPECT_FALSE(lowerVertexShader(*decodeProgram({1u << 15, (0x20u << 23) | (15u << 12) | (1u << 21) | 3u})));
+}
+
+TEST(VulkanPointsTest, VertexShadowCompareAndGatherMatchTheInterpreter)
+{
+    using namespace Core::Gfx;
+    using Texel = std::array<float, 4>;
+    const auto fragment = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    const std::array<float, 4> depths{.25f, .75f, .5f, .125f};
+    const std::array<std::array<float, 2>, 4> coordinates{{{.5f, .5f}, {.375f, .625f}, {.875f, .25f}, {0, 1}}};
+    std::vector<std::uint8_t> bytes(coordinates.size() * 16);
+    VulkanRasterBackend backend;
+    for (const unsigned op: {0x1Bu, 0x0Fu}) {
+        // SAMPLE_C_LZ or FETCH4 with x,y and the reference in R2.xyw.
+        const auto program =
+                decodeProgram({3, CF_TEX << 23, 60u | (1u << 13) | (1u << 15), (CF_EXP << 23) | 0x688u, (2u << 13) | (3u << 15),
+                               (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, op | (2u << 16), 0x30000000u | 3u | (0x688u << 9), 0x688u << 20, 0});
+        const bool compare = op == 0x1B;
+        auto vertex = std::make_shared<const VertexShader>(lowerVertexShader(*program));
+        ASSERT_TRUE(*vertex) << vertex->error;
+        EXPECT_EQ(vertex->textures.at(0).comparison, compare);
+        ASSERT_NO_FATAL_FAILURE(validateSpirv(*vertex, nullptr, "vert"));
+        for (const unsigned filter: {0u, 1u})
+            for (unsigned function = 0; function < (compare ? 8u : 1u); ++function) {
+                SCOPED_TRACE(std::format("op={} filter={} function={}", op, filter, function));
+                auto binding = vertex->textures.at(0);
+                binding.binding += 17;
+                RasterDraw::Texture texture{binding, 2, 2, {}, [](unsigned, unsigned) { return Texel{}; }};
+                texture.r32 = depths;
+                texture.sourceMipCount = 1;
+                texture.sampler.regs[0] = 2u | (2u << 3) | (filter << 9) | (filter << 12) | (function << 26);
+                std::array<RasterDraw::Vertex, coordinates.size()> points{};
+                std::array<Texel, coordinates.size()> expected{};
+                for (unsigned i = 0; i < points.size(); ++i) {
+                    const auto [u, v] = coordinates[i];
+                    points[i].inputs[0] = {(float(i) + .5f) / 2.f - 1.f, 0, 0, 1};
+                    points[i].inputs[1] = {u, v, 0, .5f};
+                    if (compare)
+                        expected[i] = texture.sampler.sample(2, 2, u, v, [&](unsigned x, unsigned y) {
+                            const float passed = depthCompare(.5f, depths[y * 2 + x], function) ? 1.f : 0.f;
+                            return Texel{passed, passed, passed, passed};
+                        });
+                    else
+                        expected[i] = texture.sampler.gather(2, 2, u, v, [&](unsigned x, unsigned y) { return Texel{depths[y * 2 + x], 0, 0, 1}; });
+                    // The interpreter leaves sampling to its caller.
+                    const auto fetch = [&](const LatteVsInterp::TextureRequest &request, Texel &rgba) {
+                        EXPECT_EQ(request.compare, compare);
+                        EXPECT_EQ(request.gather, !compare);
+                        EXPECT_EQ(request.coords, (Texel{coordinates[i][0], coordinates[i][1], 0.f, .5f}));
+                        rgba = expected[i];
+                        return true;
+                    };
+                    const auto output = LatteVsInterp::runVertex(*program, std::span(points[i].inputs).first(2), nullptr, 0, {}, {}, 0, fetch);
+                    ASSERT_TRUE(output.completed);
+                    EXPECT_EQ(output.params[0], expected[i]);
+                }
+                if (!std::getenv("WEMU_TEST_VULKAN"))
+                    continue;
+                RasterDraw draw{fragment, points, {}, std::span{&texture, 1}, bytes, 4, 1, 4, {0, 0, 4, 1}, 15, {}};
+                draw.topology = RasterDraw::Topology::Points;
+                draw.colorFormat = ColorFormat::RGBA32Float;
+                draw.vertexStage = {vertex, {}, {}, {0, -1, -1, -1}, {0, 0, 4, 1, 0, 1}};
+                auto result = backend.renderDeferred(draw);
+                ASSERT_TRUE(result) << backend.lastError();
+                result->resolve();
+                for (unsigned i = 0; i < points.size(); ++i)
+                    for (unsigned c = 0; c < 4; ++c)
+                        EXPECT_NEAR(readFloatColor(result->rgba.data() + i * 16)[c], expected[i][c], 1e-5f) << i << ' ' << c;
+            }
+    }
+}
+
 TEST(VulkanPointsTest, VertexTextureArrayUsesExplicitMipAndLayer)
 {
     using namespace Core::Gfx;

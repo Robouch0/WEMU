@@ -549,7 +549,8 @@ namespace Core::Gfx::Latte {
             std::string body = "void main() {\n";
             if (streamStrides)
                 body += "uint vertex=gl_GlobalInvocationID.x; if(vertex>=dispatch.count) return;\n"
-                        "r[0][0]=uintBitsToFloat(dispatch.first+vertex);\n";
+                        "r[0][0]=uintBitsToFloat(dispatch.first+(dispatch.span!=0u ? vertex%dispatch.span : vertex));\n"
+                        "r[0][3]=uintBitsToFloat(dispatch.span!=0u ? vertex/dispatch.span : 0u);\n";
             std::set<unsigned> cubeIndices, uniformBuffers;
             for (unsigned i = 0; i < 16; ++i)
                 body += streamStrides
@@ -871,7 +872,7 @@ namespace Core::Gfx::Latte {
                             body += "}\n";
                             continue;
                         }
-                        if (vertexStage && texOp != 0x13 && texOp != 0x11 && texOp != 0x10)
+                        if (vertexStage && texOp != 0x13 && texOp != 0x11 && texOp != 0x10 && texOp != 0x1B && texOp != 0x0F)
                             throw std::runtime_error(std::format("unsupported vertex texture opcode {:#x} words={:08X},{:08X},{:08X}", texOp, t0, t1, t2));
                         constexpr auto tex0Mask = 31u | (255u << 8) | (127u << 16);
                         constexpr auto tex1Mask = 127u | (0xFFFu << 9) | (15u << 28);
@@ -1072,6 +1073,8 @@ namespace Core::Gfx::Latte {
                     // component is masked. Preserve that buffer's offset state.
                     result.streamBufferMask |= 1u << buffer;
                     exported = true;
+                } else if (vertexStage && op >= 0x20 && op <= 0x23) {
+                    // MEM_STREAM while rasterizing: stream output is off, or a separate pass did these writes.
                 } else if (op == CF_EXP || op == CF_EXP_DONE) {
                     if (!loops.empty())
                         throw std::runtime_error("export inside a loop");
@@ -1331,7 +1334,7 @@ namespace Core::Gfx::Latte {
                                                   "sampling[16]; vec4 k[{}]; }} u;\n"
                                                   "layout(set=0,binding=1,std430) readonly buffer Attributes {{ vec4 values[]; }} attributes;\n"
                                                   "layout(set=0,binding=2,std430) buffer OutputData {{ uint values[]; }} outputData;\n"
-                                                  "layout(push_constant) uniform Dispatch {{ uint count; uint first; uint inputs; uint unused; uvec4 "
+                                                  "layout(push_constant) uniform Dispatch {{ uint count; uint first; uint inputs; uint span; uvec4 "
                                                   "offsets; }} dispatch;\n",
                                                   kUniformVectors));
             } else if (vertexStage) {

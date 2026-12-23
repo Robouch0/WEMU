@@ -1146,10 +1146,10 @@ void main() {
                         pipeline = m_pipelines.emplace(module.id, value).first;
                     }
                     struct Dispatch {
-                            unsigned count, first, inputs, unused;
+                            unsigned count, first, inputs, span;
                             std::array<unsigned, 4> offsets;
                     };
-                    Dispatch dispatch{draw.count, draw.first, draw.inputCount, 0, {}};
+                    Dispatch dispatch{draw.count, draw.first, draw.inputCount, draw.vertexSpan, {}};
                     VkDeviceSize outputBytes{};
                     for (unsigned i = 0; i < 4; ++i) {
                         dispatch.offsets[i] = unsigned(outputBytes / 4);

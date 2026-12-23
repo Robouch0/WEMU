@@ -358,6 +358,7 @@ namespace Core::Gfx {
             unsigned count{}, first{}, inputCount{};
             std::span<const float> registers, uniforms;
             std::array<std::span<const std::uint8_t>, 4> buffers;
+            unsigned vertexSpan{}; // instanced: vertices of each instance; 0: a single instance
     };
     struct StreamOutResult {
             std::array<std::vector<std::uint8_t>, 4> buffers;

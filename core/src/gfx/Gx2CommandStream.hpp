@@ -19,6 +19,8 @@
 // build and validate the translation incrementally, decoupled from the CPU-side boot.
 
 namespace Core::Gfx {
+    // Attribute buffer slots of GX2SetAttribBuffer.
+    inline constexpr std::size_t kAttribBuffers = 16;
 
     enum class Gx2Cmd : std::uint32_t {
         Init,

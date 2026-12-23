@@ -15,6 +15,7 @@
 
 #include "gfx/Gx2CommandStream.hpp"
 #include "gfx/LatteShaderLowering.hpp"
+#include "gfx/LatteVsInterp.hpp"
 #include "gfx/RasterBackend.hpp"
 #include "gfx/RasterWorkers.hpp"
 #include "gfx/TextureSampler.hpp"
@@ -325,7 +326,7 @@ namespace Core::Gfx {
                     std::vector<std::uint32_t> fetchLayout, sourceIndices;
                     std::vector<std::uint32_t> layout; // direct draws: each read element's binding state, source and offset
                     std::array<std::uint32_t, 32> semantics{};
-                    std::array<Attrib, 8> attribs{};
+                    std::array<Attrib, kAttribBuffers> attribs{};
                     unsigned attributeStride{}, mode{};
                     bool vertexIndices{}; // the last attribute holds the guest vertex and instance index
                     std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> sources; // guest ranges read
@@ -372,7 +373,8 @@ namespace Core::Gfx {
             std::uint64_t m_deferredStreamOutPasses{};
             void flushStreamOut() const;
             void flushStreamOut(std::uint32_t address, std::uint64_t bytes) const;
-            std::shared_ptr<const DirectVertices> streamOutInputs(const AttributeFetch &fetch, unsigned first, unsigned count);
+            std::shared_ptr<const DirectVertices> streamOutInputs(const AttributeFetch &fetch, unsigned first, unsigned count,
+                                                                  unsigned firstInstance);
             // Guest byte ranges [address, address + size) the fetch plan reads for vertices
             // low..high, merged; false when a read is not resident in one host range.
             static bool directVertexSources(const AttributeFetch &fetch, unsigned outputs, std::uint32_t low, std::uint32_t high,
@@ -506,6 +508,20 @@ namespace Core::Gfx {
             };
             std::unordered_multimap<std::uint32_t, std::shared_ptr<const VolumeSnapshot>> m_volumeSnapshots;
             std::shared_ptr<const VolumeSnapshot> volumeSnapshot(const Surface &surface);
+            struct MipSnapshot;
+            // Vertex textures decoded for the software vertices of one draw or stream-out pass, whose
+            // bindings are fixed. A failed decode is not retried for each vertex.
+            struct VertexTextures {
+                    std::array<std::shared_ptr<MipSnapshot>, 18> mips{};
+                    std::array<std::shared_ptr<const VolumeSnapshot>, 18> volumes{};
+                    std::array<bool, 18> mipChecked{}, volumeChecked{};
+                    // resolveVertexTexture() ran: sampling only reads, from any thread.
+                    std::array<bool, 18> resolved{};
+            };
+            void resolveVertexTexture(VertexTextures &textures, unsigned resource);
+            bool sampleVertexTexture(VertexTextures &textures, unsigned resource, unsigned sampler, const std::array<float, 4> &coords,
+                                     std::array<float, 4> &rgba);
+            bool fetchVertexTexture(VertexTextures &textures, const LatteVsInterp::TextureRequest &request, std::array<float, 4> &rgba);
             // Raw canonical bytes of an array whose layers all live in view backings, packed layer
             // after layer without row padding. Rebuilt when any layer is written again.
             struct DecodedTexture;
@@ -741,7 +757,7 @@ namespace Core::Gfx {
             std::map<std::pair<std::vector<std::uint32_t>, bool>, Latte::FragmentShader> m_nativeAuditCache;
             Latte::FragmentShaderCache m_fragmentShaderCache;
             std::array<std::vector<std::uint32_t>, 16> m_psBlocks{};
-            std::array<Attrib, 8> m_attribs{};
+            std::array<Attrib, kAttribBuffers> m_attribs{};
             struct StreamOutBuffer {
                     std::uint32_t address{}, size{}, context{}, offset{};
             };
@@ -801,7 +817,7 @@ namespace Core::Gfx {
                     std::shared_ptr<ShaderProgram> vsShader, psShader;
                     std::vector<std::uint32_t> fetchLayout;
                     std::array<std::vector<std::uint32_t>, 16> vsBlocks{}, psBlocks{};
-                    std::array<Attrib, 8> attribs{};
+                    std::array<Attrib, kAttribBuffers> attribs{};
                     std::array<StreamOutBuffer, 4> streamOutBuffers{};
                     std::array<std::uint32_t, 4> streamOutStrides{};
                     bool streamOutEnabled{};

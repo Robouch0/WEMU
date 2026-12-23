@@ -327,6 +327,221 @@ TEST_F(Gx2CaptureTest, StreamOutWritesMaskedComponentsWithoutRasterizingAndResto
     EXPECT_EQ(word(context0), 512u);
 }
 
+TEST_F(Gx2CaptureTest, StreamOutAppendsThePointsOfEveryInstance)
+{
+    using namespace Core::Gfx;
+    constexpr unsigned shader = 0x2B001000, program = 0x2B002000, perInstance = 0x2B003000, perVertex = 0x2B008000;
+    constexpr unsigned buffer = 0x2B004000, context = 0x2B005000, data = 0x2B010000;
+    const auto record = [&](const char *name, std::initializer_list<unsigned> args) {
+        unsigned reg = 3;
+        for (const auto arg: args)
+            cpu->m_gpr[reg++] = arg;
+        call(name);
+    };
+    for (unsigned off = 0; off < 0x140; off += 4)
+        cpu->m_memory.write<unsigned>(shader + off, 0);
+    // MEM_STREAM0: R1 (per instance) at 0, R2 (per vertex) at 4, R0 (vertex and instance index) at 8.
+    constexpr unsigned write = (0x20u << 23) | (15u << 12) | 3u;
+    const unsigned words[]{1u << 15, write, 4u | (2u << 15), write, 8u, write | (1u << 21)};
+    for (unsigned i = 0; i < 6; ++i)
+        cpu->m_memory.write<unsigned>(program + i * 4, std::byteswap(words[i]));
+    cpu->m_memory.write<unsigned>(shader + 0xD0, sizeof(words));
+    cpu->m_memory.write<unsigned>(shader + 0xD4, program);
+    cpu->m_memory.write<unsigned>(shader + 0x40, 2);
+    cpu->m_memory.write<unsigned>(shader + 0x44, 0);
+    cpu->m_memory.write<unsigned>(shader + 0x48, 1);
+    cpu->m_memory.write<unsigned>(shader + 0x110, 1);
+    cpu->m_memory.write<unsigned>(shader + 0x114, 48);
+    constexpr unsigned points = 3, instances = 40, firstPoint = 2;
+    for (unsigned i = 0; i < instances * 4; ++i)
+        cpu->m_memory.write<unsigned>(perInstance + i * 4, std::bit_cast<unsigned>(float(i + 1)));
+    for (unsigned i = 0; i < (points + firstPoint) * 4; ++i)
+        cpu->m_memory.write<unsigned>(perVertex + i * 4, std::bit_cast<unsigned>(float(1000 + i)));
+    for (unsigned off = 0; off < 32; off += 4)
+        cpu->m_memory.write<unsigned>(buffer + off, 0);
+    cpu->m_memory.write<unsigned>(buffer, points * instances * 48);
+    cpu->m_memory.write<unsigned>(buffer + 4, data);
+    cpu->m_memory.write<unsigned>(buffer + 28, context);
+    // The per-instance stream sits in one of the upper eight attribute buffers.
+    Gx2Command fetch{Gx2Cmd::SetFetchShader};
+    fetch.payload = {0, 10, 0, 0x813, 1, 1, 0x00010203, 3, 1, 1, 0, 0x813, 0, 0, 0x00010203, 3};
+    Gx2Command discard{Gx2Cmd::SetRasterizerClipControl};
+    discard.gpr = {0, 1, 1};
+    Gx2Replayer replay;
+    const auto check = [&] {
+        gx2Stream().clear();
+        for (unsigned off = 0; off < points * instances * 48; off += 4)
+            cpu->m_memory.write<unsigned>(data + off, 0xCDCDCDCD);
+        gx2Stream().push(fetch);
+        record("GX2SetVertexShader", {shader});
+        record("GX2SetAttribBuffer", {10, instances * 16, 16, perInstance});
+        record("GX2SetAttribBuffer", {1, (points + firstPoint) * 16, 16, perVertex});
+        record("GX2SetStreamOutBuffer", {0, buffer});
+        record("GX2SetStreamOutContext", {0, buffer, 1});
+        record("GX2SetStreamOutEnable", {1});
+        gx2Stream().push(discard);
+        record("GX2DrawEx", {1, points, firstPoint, instances});
+        record("GX2SaveStreamOutContext", {0, buffer});
+        Gx2BufferSnapshots submitted;
+        submitted.capture(gx2Stream(), cpu->m_memory);
+        // Replay reads the submitted bytes, not what the CPU writes next.
+        const auto first = cpu->m_memory.read<unsigned>(perInstance);
+        cpu->m_memory.write<unsigned>(perInstance, std::bit_cast<unsigned>(999.f));
+        replay.replay(gx2Stream(), &cpu->m_memory);
+        cpu->m_memory.write<unsigned>(perInstance, first);
+        const auto word = [&](unsigned address) { return std::byteswap(cpu->m_memory.read<unsigned>(address)); };
+        for (unsigned instance = 0; instance < instances; ++instance)
+            for (unsigned point = 0; point < points; ++point) {
+                const auto address = data + (instance * points + point) * 48;
+                for (unsigned c = 0; c < 4; ++c) {
+                    ASSERT_EQ(word(address + c * 4), std::bit_cast<unsigned>(float(instance * 4 + c + 1))) << instance << ' ' << point;
+                    ASSERT_EQ(word(address + 16 + c * 4), std::bit_cast<unsigned>(float(1000 + (firstPoint + point) * 4 + c)))
+                            << instance << ' ' << point;
+                }
+                ASSERT_EQ(word(address + 32), firstPoint + point) << instance;
+                ASSERT_EQ(word(address + 44), instance) << point;
+            }
+        EXPECT_EQ(word(context), points * instances * 12);
+    };
+    check();
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        return;
+    replay.setRasterBackend(std::make_shared<VulkanRasterBackend>());
+    replay.setStreamOutVerificationInterval(1);
+    check();
+    EXPECT_EQ(replay.nativeStreamOutPasses(), 1u);
+    EXPECT_EQ(replay.comparedStreamOutPasses(), 1u);
+}
+
+TEST_F(Gx2CaptureTest, StreamOutPointsSampleAndCompareTextures)
+{
+    using namespace Core::Gfx;
+    constexpr unsigned shader = 0x2B001000, program = 0x2B002000, vertices = 0x2B003000, buffer = 0x2B004000, context = 0x2B005000;
+    constexpr unsigned shadow = 0x2B006000, other = 0x2B006100, samplerWords = 0x2B006200, data = 0x2B010000;
+    constexpr unsigned images[]{0x2B020000, 0x2B021000}, size = 4, pitch = 64, stride = 64;
+    const auto record = [&](const char *name, std::initializer_list<unsigned> args) {
+        unsigned reg = 3;
+        for (const auto arg: args)
+            cpu->m_gpr[reg++] = arg;
+        call(name);
+    };
+    for (unsigned off = 0; off < 0x140; off += 4)
+        cpu->m_memory.write<unsigned>(shader + off, 0);
+    // R3 = SAMPLE_LZ, R4 = SAMPLE_C_LZ against R1.w, R6 = FETCH4; points with R1.w > 0.5 read a second texture into R5.
+    constexpr unsigned write = (0x20u << 23) | (15u << 12) | 3u, coords = (1u << 23) | (2u << 26) | (3u << 29);
+    constexpr unsigned result = 0x30000000u | (0x688u << 9);
+    const std::vector<unsigned> words{8,
+                                      (Latte::CF_TEX << 23) | (2u << 10),
+                                      16,
+                                      9u << 26,
+                                      14,
+                                      Latte::CF_TEX << 23,
+                                      4,
+                                      (0x0Eu << 23) | 1,
+                                      3u << 15,
+                                      write,
+                                      4u | (4u << 15),
+                                      write,
+                                      8u | (5u << 15),
+                                      write,
+                                      12u | (6u << 15),
+                                      write | (1u << 21),
+                                      0x13u | (1u << 16),
+                                      result | 3u,
+                                      coords,
+                                      0,
+                                      0x1Bu | (1u << 16),
+                                      result | 4u,
+                                      coords,
+                                      0,
+                                      0x0Fu | (1u << 16),
+                                      result | 6u,
+                                      coords,
+                                      0,
+                                      0x13u | (1u << 8) | (1u << 16),
+                                      result | 5u,
+                                      coords,
+                                      0,
+                                      0x80000000u | 1u | (3u << 10) | (252u << 13),
+                                      (Latte::OP2_PRED_SETGT << 7) | 12u};
+    for (unsigned i = 0; i < words.size(); ++i)
+        cpu->m_memory.write<unsigned>(program + i * 4, std::byteswap(words[i]));
+    cpu->m_memory.write<unsigned>(shader + 0xD0, words.size() * 4);
+    cpu->m_memory.write<unsigned>(shader + 0xD4, program);
+    cpu->m_memory.write<unsigned>(shader + 0x40, 1);
+    cpu->m_memory.write<unsigned>(shader + 0x44, 0);
+    cpu->m_memory.write<unsigned>(shader + 0x110, 1);
+    cpu->m_memory.write<unsigned>(shader + 0x114, stride);
+    const auto texel = [](unsigned image, unsigned x, unsigned y) { return float((x * 5 + y * 3 + image * 7) % 16) / 16.f; };
+    for (unsigned image = 0; image < 2; ++image) {
+        surface(image ? other : shadow, images[image], pitch * size * 4, size, size, pitch, 1);
+        for (const auto &[offset, value]: {std::pair{0u, 1u}, {0x14u, 0x80Eu}, {0x78u, 1u}, {0x80u, 1u}, {0x84u, 0x00010203u}})
+            cpu->m_memory.write<unsigned>((image ? other : shadow) + offset, value);
+        for (unsigned y = 0; y < size; ++y)
+            for (unsigned x = 0; x < size; ++x)
+                cpu->m_memory.write<unsigned>(images[image] + (y * pitch + x) * 4, std::byteswap(std::bit_cast<unsigned>(texel(image, x, y))));
+    }
+    constexpr unsigned most = 100;
+    const auto input = [](unsigned point) { return std::array{float(point % 11) / 10.f, float(point % 7) / 6.f, 0.f, float(point % 13) / 16.f}; };
+    for (unsigned i = 0; i < most; ++i)
+        for (unsigned c = 0; c < 4; ++c)
+            cpu->m_memory.write<unsigned>(vertices + (i * 4 + c) * 4, std::bit_cast<unsigned>(input(i)[c]));
+    Gx2Command fetch{Gx2Cmd::SetFetchShader};
+    fetch.payload = {0, 1, 0, 0x813, 0, 0, 0x00010203, 3};
+    Gx2Command discard{Gx2Cmd::SetRasterizerClipControl};
+    discard.gpr = {0, 1, 1};
+    // One serial pass, and one shared between threads.
+    for (const unsigned points: {20u, most})
+        for (const unsigned filter: {0u, 1u})
+            for (const unsigned function: {1u, 3u, 4u}) {
+                SCOPED_TRACE(std::format("points={} filter={} function={}", points, filter, function));
+                TextureSampler sampler;
+                sampler.regs[0] = 2u | (2u << 3) | (filter << 9) | (filter << 12) | (function << 26);
+                for (unsigned i = 0; i < 3; ++i)
+                    cpu->m_memory.write<unsigned>(samplerWords + i * 4, sampler.regs[i]);
+                for (unsigned off = 0; off < 32; off += 4)
+                    cpu->m_memory.write<unsigned>(buffer + off, 0);
+                cpu->m_memory.write<unsigned>(buffer, points * stride);
+                cpu->m_memory.write<unsigned>(buffer + 4, data);
+                cpu->m_memory.write<unsigned>(buffer + 28, context);
+                gx2Stream().clear();
+                gx2Stream().push(fetch);
+                record("GX2SetVertexShader", {shader});
+                record("GX2SetAttribBuffer", {1, most * 16, 16, vertices});
+                record("GX2SetVertexTexture", {shadow, 0});
+                record("GX2SetVertexTexture", {other, 1});
+                record("GX2SetVertexSampler", {samplerWords, 0});
+                record("GX2SetStreamOutBuffer", {0, buffer});
+                record("GX2SetStreamOutContext", {0, buffer, 1});
+                record("GX2SetStreamOutEnable", {1});
+                gx2Stream().push(discard);
+                record("GX2DrawEx", {1, points, 0, 1});
+                record("GX2SaveStreamOutContext", {0, buffer});
+                Gx2Replayer replay;
+                replay.replay(gx2Stream(), &cpu->m_memory);
+                const auto word = [&](unsigned address) { return std::byteswap(cpu->m_memory.read<unsigned>(address)); };
+                ASSERT_EQ(word(context), points * stride / 4);
+                for (unsigned point = 0; point < points; ++point) {
+                    const auto in = input(point);
+                    const auto sample = [&](auto &&value) {
+                        return sampler.sample(size, size, in[0], in[1],
+                                              [&](unsigned x, unsigned y) { return std::array{value(x, y), 0.f, 0.f, 1.f}; })[0];
+                    };
+                    const auto compared = sample([&](unsigned x, unsigned y) { return depthCompare(in[3], texel(0, x, y), function) ? 1.f : 0.f; });
+                    const auto second = in[3] > .5f ? sample([&](unsigned x, unsigned y) { return texel(1, x, y); }) : 0.f;
+                    const auto at = [&](unsigned value) { return std::bit_cast<float>(word(data + point * stride + value * 4)); };
+                    ASSERT_NEAR(at(0), sample([&](unsigned x, unsigned y) { return texel(0, x, y); }), 1e-5f) << point;
+                    for (unsigned c = 0; c < 4; ++c)
+                        ASSERT_NEAR(at(4 + c), compared, 1e-5f) << point;
+                    ASSERT_NEAR(at(8), second, 1e-5f) << point;
+                    const auto taps = sampler.gather(size, size, in[0], in[1],
+                                                     [&](unsigned x, unsigned y) { return std::array{texel(0, x, y), 0.f, 0.f, 1.f}; });
+                    for (unsigned c = 0; c < 4; ++c)
+                        ASSERT_EQ(at(12 + c), taps[c]) << point;
+                }
+            }
+}
+
 TEST_F(Gx2CaptureTest, DepthStencilControlCapturesStackArgumentsInDirectAndRegisterForms)
 {
     constexpr unsigned reg = 0x28001000;

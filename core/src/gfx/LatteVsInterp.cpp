@@ -881,10 +881,14 @@ namespace Core::Gfx {
                     // Texel offsets go through the detailed fetch, which knows the sampled level's size.
                     const bool offsets = (t2 & 0x7FFF) != 0;
                     const bool info = !pixelStage && op == 4;
-                    const bool detailed = (pixelStage || op == 0x11 || info) && !gather && textureFetch;
-                    if ((!fetch && !detailed) || (pixelStage ? !supportsPixelTextureOperation(op, t1) : !info && op != 0x13 && op != 0x10 && op != 0x11) ||
-                        ((op == 0x11 || info) && !textureFetch) || (t0 & (1u << 23)) || (t1 & (1u << 7)) || (t1 & 0x30000000) != 0x30000000 ||
-                        (offsets && (gather || !pixelStage || !textureFetch)))
+                    const bool compare = !pixelStage && op == 0x1B; // SAMPLE_C_LZ
+                    const bool vertexGather = !pixelStage && op == 0x0F;
+                    const bool detailed = (pixelStage || op == 0x11 || info || compare || vertexGather) && !gather && textureFetch;
+                    if ((!fetch && !detailed) ||
+                        (pixelStage ? !supportsPixelTextureOperation(op, t1)
+                                    : !info && !compare && !vertexGather && op != 0x13 && op != 0x10 && op != 0x11) ||
+                        ((op == 0x11 || info || compare || vertexGather) && !textureFetch) || (t0 & (1u << 23)) || (t1 & (1u << 7)) ||
+                        (t1 & 0x30000000) != 0x30000000 || (offsets && (gather || !pixelStage || !textureFetch)))
                         return {};
                     // Gather currently accepts only direct, normalized, zero-offset TEX.
                     if (gather && ((t0 & ~(31u | (255u << 8) | (127u << 16))) || (t1 & ~(127u | (0xFFFu << 9) | (15u << 28)))))
@@ -903,8 +907,16 @@ namespace Core::Gfx {
                         const auto bits = (t2 >> shift) & 31u;
                         return float(std::int32_t(bits << 27) >> 27) * .5f;
                     };
-                    if (detailed ? !textureFetch({resource, sampler, coords, cubeIndices[resource], op == 0x11,
-                                                  {texelOffset(0), texelOffset(5), texelOffset(10)}, info}, rgba)
+                    if (detailed ? !textureFetch({resource,
+                                                  sampler,
+                                                  coords,
+                                                  cubeIndices[resource],
+                                                  op == 0x11,
+                                                  {texelOffset(0), texelOffset(5), texelOffset(10)},
+                                                  info,
+                                                  compare,
+                                                  vertexGather},
+                                                 rgba)
                                  : !fetch(resource, sampler, coords, rgba))
                         return {};
                     for (unsigned c = 0; c < 4; c++) {

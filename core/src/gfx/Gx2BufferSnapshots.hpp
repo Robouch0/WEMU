@@ -115,7 +115,7 @@ namespace Core::Gfx {
 
         private:
             struct State {
-                    std::array<std::pair<std::uint64_t, std::uint64_t>, 8> attributes{};
+                    std::array<std::pair<std::uint64_t, std::uint64_t>, kAttribBuffers> attributes{};
                     std::array<std::pair<std::uint64_t, std::uint64_t>, 4> outputs{};
             };
             struct Entry {
