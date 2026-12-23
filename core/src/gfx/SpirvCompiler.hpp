@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,7 +18,18 @@ namespace Core::Gfx {
             std::vector<std::uint32_t> words;
             std::string error;
             std::uint64_t id{}; // unique per successfully compiled module; stable while the module is cached
-            explicit operator bool() const { return !words.empty() && error.empty(); }
+            explicit operator bool() const { return !words.empty() && error.empty() && !rejected.load(std::memory_order_relaxed); }
+
+            // The validator may still be reading a module from compileDeferred(). Waits for it and
+            // returns its verdict: called before a driver sees the words.
+            bool validated() const { return *this && (!validation.valid() || validation.get().empty()); }
+            // Why the module converts to false.
+            std::string failure() const { return error.empty() && rejected ? validation.get() : error; }
+
+        private:
+            friend class SpirvCompiler;
+            std::shared_future<std::string> validation; // the diagnostic, empty for a valid module
+            std::atomic<bool> rejected{};
     };
 
     // Rendering-thread service; compile() may also run on helper threads at once (the caches are
@@ -41,6 +53,9 @@ namespace Core::Gfx {
             // $XDG_CACHE_HOME/wemu/spirv or ~/.cache/wemu/spirv.
             static std::string defaultCacheDirectory();
             std::shared_ptr<const SpirvModule> compile(ShaderStage stage, std::string_view source);
+            // Same, but returns while another thread validates the new module and stores it: see
+            // SpirvModule::validated(). Validation takes longer than the compilation itself.
+            std::shared_ptr<const SpirvModule> compileDeferred(ShaderStage stage, std::string_view source);
             std::size_t cachedModules() const noexcept
             {
                 const std::lock_guard lock(m_mutex);
@@ -66,6 +81,7 @@ namespace Core::Gfx {
             int m_directory{-1};
             std::atomic<std::uint64_t> m_diskHits{};
             mutable std::mutex m_mutex;
+            std::vector<std::shared_ptr<const SpirvModule>> m_validating; // read by a validator, which also uses m_directory
             std::shared_ptr<SpirvModule> loadCached(ShaderStage stage, std::string_view source) const;
             void storeCached(ShaderStage stage, std::string_view source, const SpirvModule &module) const;
     };

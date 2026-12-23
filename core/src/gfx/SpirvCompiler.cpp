@@ -189,6 +189,38 @@ namespace Core::Gfx {
     } // namespace
 #endif
 
+#ifdef WEMU_EMBEDDED_GLSLANG
+    namespace {
+        // The translated shader still passes the validator before any driver sees it. Returns its
+        // diagnostic, empty for a valid module.
+        std::string validate([[maybe_unused]] const std::vector<std::uint32_t> &words)
+        {
+    #if defined(WEMU_RUNTIME_SPIRV_VAL)
+            try {
+                if (access(WEMU_RUNTIME_SPIRV_VAL, X_OK) != 0)
+                    return {};
+        #if defined(__APPLE__) && defined(WEMU_SPIRV_TOOLS_DYLIB)
+                if (const auto inProcess = validateInProcess(words))
+                    return inProcess->empty() ? std::string{} : "Shader tool failed: " + *inProcess;
+        #endif
+                TemporaryDirectory temporary;
+                const auto module = temporary.path / "shader.spv";
+                const auto log = temporary.path / "tool.log";
+                std::ofstream file(module, std::ios::binary);
+                file.write(reinterpret_cast<const char *>(words.data()), std::streamsize(words.size() * 4));
+                file.close();
+                if (!file)
+                    return "Cannot write compiled shader";
+                execute({WEMU_RUNTIME_SPIRV_VAL, "--target-env", "vulkan1.0", module.string()}, log);
+            } catch (const std::exception &error) {
+                return *error.what() ? error.what() : "SPIR-V validation failed";
+            }
+    #endif
+            return {};
+        }
+    } // namespace
+#endif
+
     namespace {
         constexpr char kCacheMagic[8]{'W', 'E', 'M', 'U', 'S', 'P', 'V', '1'};
         constexpr std::uint64_t kMaxCachedWords = std::uint64_t{4} * 1024 * 1024;
@@ -265,6 +297,8 @@ namespace Core::Gfx {
 
     SpirvCompiler::~SpirvCompiler()
     {
+        for (const auto &module: m_validating)
+            module->validation.wait();
         if (m_directory >= 0)
             ::close(m_directory);
     }
@@ -340,6 +374,16 @@ namespace Core::Gfx {
 
     std::shared_ptr<const SpirvModule> SpirvCompiler::compile(ShaderStage stage, std::string_view source)
     {
+        auto module = compileDeferred(stage, source);
+        if (module->validated())
+            return module;
+        auto failed = std::make_shared<SpirvModule>();
+        failed->error = module->failure();
+        return failed;
+    }
+
+    std::shared_ptr<const SpirvModule> SpirvCompiler::compileDeferred(ShaderStage stage, std::string_view source)
+    {
         if (stage != ShaderStage::Vertex && stage != ShaderStage::Fragment && stage != ShaderStage::Compute) {
             auto result = std::make_shared<SpirvModule>();
             result->error = "Unsupported shader stage";
@@ -385,29 +429,22 @@ namespace Core::Gfx {
 #if defined(WEMU_EMBEDDED_GLSLANG)
         try {
             result->words = compileEmbedded(stage, source);
-    #if defined(WEMU_RUNTIME_SPIRV_VAL)
-            // The translated shader still passes the validator before any driver sees it.
-        #if defined(__APPLE__) && defined(WEMU_SPIRV_TOOLS_DYLIB)
-            const auto inProcess = access(WEMU_RUNTIME_SPIRV_VAL, X_OK) == 0 ? validateInProcess(result->words) : std::nullopt;
-            if (inProcess && !inProcess->empty())
-                throw std::runtime_error("Shader tool failed: " + *inProcess);
-            if (!inProcess && access(WEMU_RUNTIME_SPIRV_VAL, X_OK) == 0) {
-        #else
-            if (access(WEMU_RUNTIME_SPIRV_VAL, X_OK) == 0) {
-        #endif
-                TemporaryDirectory temporary;
-                const auto module = temporary.path / "shader.spv";
-                const auto log = temporary.path / "tool.log";
-                std::ofstream file(module, std::ios::binary);
-                file.write(reinterpret_cast<const char *>(result->words.data()), std::streamsize(result->words.size() * 4));
-                file.close();
-                if (!file)
-                    throw std::runtime_error("Cannot write compiled shader");
-                execute({WEMU_RUNTIME_SPIRV_VAL, "--target-env", "vulkan1.0", module.string()}, log);
-            }
-    #endif
             result->id = g_nextModuleId++;
-            storeCached(stage, source, *result);
+            // m_validating keeps the module until the task is done with it.
+            result->validation = std::async(std::launch::async, [this, stage, text = std::string(source), module = result.get()] {
+                                     auto failure = validate(module->words);
+                                     if (failure.empty())
+                                         storeCached(stage, text, *module);
+                                     else
+                                         module->rejected.store(true, std::memory_order_relaxed);
+                                     return failure;
+                                 }).share();
+            {
+                const std::lock_guard lock(m_mutex);
+                std::erase_if(m_validating,
+                              [](const auto &module) { return module->validation.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+                m_validating.push_back(result);
+            }
             return remember(result);
         } catch (const std::exception &error) {
             result->words.clear();

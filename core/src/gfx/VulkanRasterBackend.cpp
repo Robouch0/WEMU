@@ -568,6 +568,17 @@ namespace Core::Gfx {
                 {
                     if (const auto it = pipelines.find(key); it != pipelines.end())
                         return it->second;
+                    const SpirvModule *shaders[]{&vertex, &fragment};
+                    if (!vertex.validated() || !fragment.validated()) {
+                        // Found out after the draw was queued: it draws nothing, and the next ones
+                        // with these modules leave the GPU path.
+                        Utils::Log::error("[NATIVE_VULKAN] {}", !vertex.validated() ? vertex.failure() : fragment.failure());
+                        static SpirvCompiler compiler;
+                        static const auto nowhere = compiler.compile(ShaderStage::Vertex, "#version 450\nvoid main() { gl_Position = vec4(0.0); }\n");
+                        static const auto nothing = compiler.compile(ShaderStage::Fragment, "#version 450\nvoid main() { discard; }\n");
+                        shaders[0] = nowhere.get();
+                        shaders[1] = nothing.get();
+                    }
                     PipelineBundle created;
                     std::vector<VkDescriptorSetLayoutBinding> bindings{
                             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
@@ -589,7 +600,7 @@ namespace Core::Gfx {
                     check(vkCreatePipelineLayout(device, &li, nullptr, &created.layout), "create pipeline layout");
                     VkPipelineShaderStageCreateInfo stages[2]{};
                     for (unsigned i = 0; i < 2; ++i) {
-                        const auto &code = (i ? fragment : vertex).words;
+                        const auto &code = shaders[i]->words;
                         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
                         mi.codeSize = code.size() * sizeof(std::uint32_t);
                         mi.pCode = code.data();
@@ -5708,9 +5719,9 @@ void main() {
         const auto vertexKey = vertexShader ? vertexShader->sourceHash ? mixKey(0x5653, vertexShader->sourceHash) : 0 : 0x5650;
         const auto buildVertex = [&]() -> std::shared_ptr<const SpirvModule> {
             if (!vertexShader)
-                return m_impl->compiler.compile(ShaderStage::Vertex, vertexSource);
+                return m_impl->compiler.compileDeferred(ShaderStage::Vertex, vertexSource);
             if (vertexShader->textures.empty())
-                return m_impl->compiler.compile(ShaderStage::Vertex, vertexShader->source);
+                return m_impl->compiler.compileDeferred(ShaderStage::Vertex, vertexShader->source);
             // Vertex samplers follow the 16 pixel bindings.
             auto patched = vertexShader->source;
             for (const auto &binding: vertexShader->textures) {
@@ -5720,7 +5731,7 @@ void main() {
                     return nullptr;
                 patched.replace(pos, old.size(), "binding=" + std::to_string(binding.binding + 17) + ")");
             }
-            return m_impl->compiler.compile(ShaderStage::Vertex, patched);
+            return m_impl->compiler.compileDeferred(ShaderStage::Vertex, patched);
         };
         std::shared_ptr<const SpirvModule> vertex;
         if (const auto found = vertexKey ? m_impl->modules.find(vertexKey) : m_impl->modules.end(); found != m_impl->modules.end())
@@ -5808,7 +5819,7 @@ void main() {
                                       std::format("gl_FragDepth=wemuQuantizedDepth({});\n", writesDepth ? "gl_FragDepth" : "gl_FragCoord.z"));
                 fragmentView = fragmentSource;
             }
-            return m_impl->compiler.compile(ShaderStage::Fragment, fragmentView);
+            return m_impl->compiler.compileDeferred(ShaderStage::Fragment, fragmentView);
         };
         const auto fragmentModule = [&](const Latte::FragmentShader &shader) {
             return cachedModule(shader.sourceHash ? mixKey(mixKey(mixKey(0x4653, shader.sourceHash), fragmentVariant), alphaKey) : 0,
@@ -5833,8 +5844,9 @@ void main() {
         }
         if (!vertex)
             return reject("Invalid vertex sampler interface");
-        if (!*vertex || !*fragment) {
-            m_impl->error = !*vertex ? vertex->error : fragment->error;
+        // A bundle draws right away, while the caller can still render on the CPU.
+        if (direct ? !*vertex || !*fragment : !vertex->validated() || !fragment->validated()) {
+            m_impl->error = !*vertex ? vertex->failure() : fragment->failure();
             return std::nullopt;
         }
         const auto t1 = std::chrono::steady_clock::now();

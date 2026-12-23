@@ -2,6 +2,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <format>
 #include <gtest/gtest.h>
 #include <limits>
@@ -876,6 +877,37 @@ TEST(SpirvCompilerTest, CachesValidatedModulesBySourceAndStageAndRecoversAfterFa
     ASSERT_TRUE(*changed) << changed->error;
     EXPECT_NE(changed, fragment);
     EXPECT_EQ(compiler.cachedModules(), 3u);
+}
+
+// The validator takes most of the time of a new shader: the draws that follow do not wait for it.
+TEST(SpirvCompilerTest, DeferredModulesAreValidatedAndStoredByAnotherThread)
+{
+    using namespace Core::Gfx;
+    if (!SpirvCompiler::available())
+        GTEST_SKIP() << "Shader tools unavailable";
+    auto pattern = (std::filesystem::temp_directory_path() / "wemu-spirv-test-XXXXXX").string();
+    ASSERT_TRUE(mkdtemp(pattern.data()));
+    const auto source = [](unsigned index) { return "#version 450\nvoid main() {}\n// " + std::to_string(index) + "\n"; };
+    std::vector<std::uint32_t> words;
+    {
+        SpirvCompiler compiler(pattern);
+        for (unsigned index = 0; index < 32; ++index) {
+            const auto module = compiler.compileDeferred(ShaderStage::Vertex, source(index));
+            ASSERT_TRUE(*module) << module->failure();
+            EXPECT_EQ(compiler.compileDeferred(ShaderStage::Vertex, source(index)), module);
+            if (index % 2)
+                EXPECT_TRUE(module->validated());
+            words = module->words;
+        }
+        EXPECT_FALSE(*compiler.compileDeferred(ShaderStage::Vertex, "#version 450\nthis is not GLSL;"));
+        EXPECT_EQ(compiler.diskHits(), 0u);
+    }
+    // The compiler waited for the validators, which stored every module.
+    SpirvCompiler compiler(pattern);
+    for (unsigned index = 0; index < 32; ++index)
+        EXPECT_EQ(compiler.compile(ShaderStage::Vertex, source(index))->words, words);
+    EXPECT_EQ(compiler.diskHits(), 32u);
+    std::filesystem::remove_all(pattern);
 }
 
 TEST(VulkanRasterBackendTest, ProgrammableBorderFiltersEachTapOnSingleLevelTextures)
