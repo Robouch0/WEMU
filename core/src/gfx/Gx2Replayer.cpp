@@ -943,14 +943,15 @@ namespace Core::Gfx {
         const auto fmt = original.format & 0x3F;
         const bool compressed = fmt >= 0x31 && fmt <= 0x35;
         if (!compressed && fmt != 1 && fmt != 5 && fmt != 7 && fmt != 8 && fmt != 0xE && fmt != 0xF && fmt != 0x11 && fmt != 0x16 && fmt != 0x1A &&
-            fmt != 0x22 && original.format != 0x1F && original.format != 0x820 && original.format != 0x823)
+            fmt != 0x22 && original.format != 0x1F && original.format != 0x806 && original.format != 0x810 && original.format != 0x81E &&
+            original.format != 0x820 && original.format != 0x823)
             return {};
         const unsigned bytes = compressed                                ? (fmt == 0x31 || fmt == 0x34 ? 8 : 16)
                                : original.format == 0x823 || fmt == 0x22 ? 16
-                               : original.format == 0x820 || original.format == 0x1F ? 8
-                               : fmt == 1                                ? 1
-                               : fmt == 5 || fmt == 7 || fmt == 8        ? 2
-                                                                         : 4;
+                               : original.format == 0x820 || original.format == 0x81E || original.format == 0x1F ? 8
+                               : fmt == 1                                                                        ? 1
+                               : fmt == 5 || fmt == 6 || fmt == 7 || fmt == 8                                    ? 2
+                                                                                                                 : 4;
         const unsigned width = compressed ? (original.width + 3) / 4 : original.width;
         unsigned height = compressed ? (original.height + 3) / 4 : original.height;
         unsigned pitchAlign = 1, heightAlign = 1;
@@ -5479,12 +5480,17 @@ namespace Core::Gfx {
         };
 
         // Array slices can alias a target without matching its base-view key.
-        // Keep those draws and raw guest-memory targets serial until all aliases
-        // participate in the same pre-draw snapshot scheme.
-        const bool parallelSafe = useViewBacking() && !m_trace && !drawDepth && !drawStencil && m_color.pitch >= m_color.width &&
-                                  m_texture.dimension != 5 && std::none_of(m_pixelTextures.begin(), m_pixelTextures.end(), [](const auto &surface) {
-                                      return surface.imagePtr && surface.dimension == 5;
-                                  });
+        // Keep those draws and the ones sampling the raw guest memory they write
+        // serial until all aliases participate in the same pre-draw snapshot scheme.
+        const bool parallelSafe =
+                useViewBacking() && !m_trace && !drawDepth && !drawStencil && m_color.pitch >= m_color.width && m_texture.dimension != 5 &&
+                std::none_of(m_pixelTextures.begin(), m_pixelTextures.end(), [&](const auto &surface) {
+                    const auto overlaps = [&](std::uint64_t base, std::uint64_t size) {
+                        return base < std::uint64_t(rawSurface.imagePtr) + rawSurface.imageSize && rawSurface.imagePtr < base + size;
+                    };
+                    return surface.imagePtr && (surface.dimension == 5 || (rawTarget && (overlaps(surface.imagePtr, surface.imageSize) ||
+                                                                                         overlaps(surface.mipImagePtr, surface.mipImageSize))));
+                });
         const auto workerCount = [&] {
             if (m_rasterWorkerCount)
                 return m_rasterWorkerCount;
@@ -5908,7 +5914,9 @@ namespace Core::Gfx {
                 }
             };
             const auto areaPixels = std::uint64_t(maxX - minX + 1) * rows.size();
-            if (parallelSafe && workerCount > 1 && rows.size() > 1 && areaPixels >= m_parallelMinPixels) {
+            // A long shader is worth sharing over far fewer pixels.
+            if (parallelSafe && workerCount > 1 && rows.size() > 1 &&
+                (areaPixels >= m_parallelMinPixels || areaPixels * psProgram().size() >= m_parallelMinPixels * 8)) {
                 if (!m_rasterWorkers)
                     m_rasterWorkers = std::make_unique<RasterWorkers>(workerCount);
                 const bool verify = verifyEvery && (m_parallelTriangles % verifyEvery == 0);

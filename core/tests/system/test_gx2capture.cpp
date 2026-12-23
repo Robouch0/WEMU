@@ -5401,7 +5401,7 @@ TEST_F(Gx2CaptureTest, LinearTargetsReachTheMemoryTheCpuReads)
     }
 }
 
-TEST_F(Gx2CaptureTest, LinearVolumeAttachmentsKeepDistinctRenderedSlices)
+TEST_F(Gx2CaptureTest, LinearVolumeAndArrayAttachmentsKeepDistinctRenderedSlices)
 {
     using namespace Core::Gfx;
     constexpr unsigned VS = 0x28005000, PS = 0x28006000, VSP = 0x28007000, PSP = 0x28008000;
@@ -5444,53 +5444,58 @@ TEST_F(Gx2CaptureTest, LinearVolumeAttachmentsKeepDistinctRenderedSlices)
     };
     shader(VS, 0xD0, VSP, vertex);
     shader(PS, 0xA4, PSP, pixel);
-    surface(COLOR, 0x28040000, 256, 8, 8, 8, 1);
-    surface(SECOND, 0x28040000, 512, 8, 8, 8, 1);
-    cpu->m_memory.write<unsigned>(COLOR + 0x20, 512);
-    for (const auto header: {COLOR, SECOND}) {
-        cpu->m_memory.write<unsigned>(header, 2);
-        cpu->m_memory.write<unsigned>(header + 0xC, 2);
-    }
-    for (const auto header: {COLOR, SECOND}) {
-        cpu->m_memory.write<unsigned>(header + 0x74, 0);
-        cpu->m_memory.write<unsigned>(header + 0x78, 0);
-        cpu->m_memory.write<unsigned>(header + 0x7C, 1);
-    }
-    cpu->m_memory.write<unsigned>(SECOND + 0x78, 1);
-    record("GX2SetColorBuffer", {COLOR, 0});
-    record("GX2SetColorBuffer", {SECOND, 1});
-    record("GX2SetColorControl", {0xCC, 0, 0, 1});
-    record("GX2SetTargetChannelMasks", {15, 15, 0, 0, 0, 0, 0, 0});
-    cpu->m_fpr[1] = cpu->m_fpr[2] = 0;
-    cpu->m_fpr[3] = cpu->m_fpr[4] = 8;
-    record("GX2SetViewport", {});
-    record("GX2SetFetchShader", {FETCH});
-    record("GX2SetVertexShader", {VS});
-    record("GX2SetPixelShader", {PS});
-    record("GX2SetAttribBuffer", {0, 48, 16, VERTS});
-    record("GX2DrawEx", {4, 3, 0, 1});
-    record("GX2CopyColorBufferToScanBuffer", {COLOR, 1});
-    const auto captured = gx2Stream();
-    for (bool native: {false, true}) {
-        if (native && !std::getenv("WEMU_TEST_VULKAN"))
-            continue;
-        Gx2Replayer replay;
-        auto backend = std::make_shared<VulkanRasterBackend>(true, true);
-        if (native)
-            replay.setRasterBackend(backend);
-        replay.setNativeVerificationInterval(1);
-        replay.replay(captured, &cpu->m_memory);
-        EXPECT_EQ((std::array{replay.framebuffer()[0], replay.framebuffer()[1], replay.framebuffer()[2], replay.framebuffer()[3]}),
-                  (std::array<std::uint8_t, 4>{255, 0, 0, 255}));
-        if (native) {
-            EXPECT_EQ(backend->completedDraws(), 2u) << backend->lastError();
-            EXPECT_EQ(replay.differingNativeDraws(), 0u);
-        }
+    for (const auto [dimension, format, bytes]:
+         {std::array{2u, 0x1Au, 4u}, std::array{5u, 0x1Au, 4u}, std::array{5u, 0x806u, 2u}, std::array{5u, 0x810u, 4u}, std::array{5u, 0x81Eu, 8u}}) {
+        SCOPED_TRACE(std::format("dimension={} format={:X}", dimension, format));
         gx2Stream().clear();
-        record("GX2CopyColorBufferToScanBuffer", {SECOND, 1});
-        replay.replay(gx2Stream(), &cpu->m_memory);
-        EXPECT_EQ((std::array{replay.framebuffer()[0], replay.framebuffer()[1], replay.framebuffer()[2], replay.framebuffer()[3]}),
-                  (std::array<std::uint8_t, 4>{0, 255, 0, 255}));
+        surface(COLOR, 0x28040000, 128 * bytes, 8, 8, 8, 1);
+        surface(SECOND, 0x28040000, 128 * bytes, 8, 8, 8, 1);
+        for (const auto header: {COLOR, SECOND}) {
+            cpu->m_memory.write<unsigned>(header, dimension);
+            cpu->m_memory.write<unsigned>(header + 0xC, 2);
+            cpu->m_memory.write<unsigned>(header + 0x14, format);
+        }
+        for (const auto header: {COLOR, SECOND}) {
+            cpu->m_memory.write<unsigned>(header + 0x74, 0);
+            cpu->m_memory.write<unsigned>(header + 0x78, 0);
+            cpu->m_memory.write<unsigned>(header + 0x7C, 1);
+        }
+        cpu->m_memory.write<unsigned>(SECOND + 0x78, 1);
+        record("GX2SetColorBuffer", {COLOR, 0});
+        record("GX2SetColorBuffer", {SECOND, 1});
+        record("GX2SetColorControl", {0xCC, 0, 0, 1});
+        record("GX2SetTargetChannelMasks", {15, 15, 0, 0, 0, 0, 0, 0});
+        cpu->m_fpr[1] = cpu->m_fpr[2] = 0;
+        cpu->m_fpr[3] = cpu->m_fpr[4] = 8;
+        record("GX2SetViewport", {});
+        record("GX2SetFetchShader", {FETCH});
+        record("GX2SetVertexShader", {VS});
+        record("GX2SetPixelShader", {PS});
+        record("GX2SetAttribBuffer", {0, 48, 16, VERTS});
+        record("GX2DrawEx", {4, 3, 0, 1});
+        record("GX2CopyColorBufferToScanBuffer", {COLOR, 1});
+        const auto captured = gx2Stream();
+        for (bool native: {false, true}) {
+            if (native && !std::getenv("WEMU_TEST_VULKAN"))
+                continue;
+            Gx2Replayer replay;
+            auto backend = std::make_shared<VulkanRasterBackend>(true, true);
+            if (native)
+                replay.setRasterBackend(backend);
+            replay.setNativeVerificationInterval(1);
+            replay.replay(captured, &cpu->m_memory);
+            EXPECT_EQ((std::array{replay.framebuffer()[0], replay.framebuffer()[1], replay.framebuffer()[2], replay.framebuffer()[3]}),
+                      (std::array<std::uint8_t, 4>{255, 0, 0, 255}));
+            if (native) {
+                EXPECT_EQ(backend->completedDraws(), 2u) << backend->lastError();
+                EXPECT_EQ(replay.differingNativeDraws(), 0u);
+            }
+            gx2Stream().clear();
+            record("GX2CopyColorBufferToScanBuffer", {SECOND, 1});
+            replay.replay(gx2Stream(), &cpu->m_memory);
+            EXPECT_EQ((std::array{replay.framebuffer()[0], replay.framebuffer()[1], replay.framebuffer()[2], replay.framebuffer()[3]}),
+                      (std::array<std::uint8_t, 4>{0, std::uint8_t(format == 0x806 ? 0 : 255), 0, 255}));
+        }
     }
 }
 
