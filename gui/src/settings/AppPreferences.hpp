@@ -8,6 +8,7 @@ class AppPreferences : public QObject {
     Q_PROPERTY(bool fullscreen READ fullscreen WRITE setFullscreen NOTIFY changed)
     Q_PROPERTY(bool showFps READ showFps WRITE setShowFps NOTIFY changed)
     Q_PROPERTY(bool verticalSync READ verticalSync WRITE setVerticalSync NOTIFY changed)
+    Q_PROPERTY(bool upscaling READ upscaling WRITE setUpscaling NOTIFY changed)
     Q_PROPERTY(QString themeMode READ themeMode WRITE setThemeMode NOTIFY changed)
     Q_PROPERTY(QString accentColor READ accentColor WRITE setAccentColor NOTIFY changed)
     Q_PROPERTY(bool rememberLastGame READ rememberLastGame WRITE setRememberLastGame NOTIFY changed)
@@ -23,6 +24,9 @@ public:
     void setShowFps(bool show);
     [[nodiscard]] bool verticalSync() const;
     void setVerticalSync(bool enabled);
+    // Enlarge the game image with the platform's upscaler (see FrameUpscaler).
+    [[nodiscard]] bool upscaling() const;
+    void setUpscaling(bool enabled);
     [[nodiscard]] QString themeMode() const;
     void setThemeMode(const QString &mode);
     [[nodiscard]] QString accentColor() const;

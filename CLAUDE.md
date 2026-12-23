@@ -185,6 +185,20 @@ Fusion de `dev` (23 décembre 2026, 24 commits, comparée à 125d463) :
 - le cache de binaires de pipelines (`PipelineBlobStore`) reste éteint sur macOS, où
   `PipelineCacheStore` garde un seul fichier ; `WEMU_PIPELINE_CACHE_DIR` l'allume.
 
+Réglages d'affichage en jeu (menu pause, 23 décembre 2026) :
+- FPS, synchro verticale et agrandissement MetalFX, gardés d'une partie à l'autre. Par défaut,
+  l'affichage est le même qu'avant ;
+- synchro coupée : une image part à l'écran 0,5 ms après son arrivée au lieu de 4,4 à 5,1 ms
+  (médiane, écran 120 Hz). `DisplaySync.mm` ne change le `swapInterval` de la fenêtre qu'à
+  l'arrivée d'un `UpdateRequest` : une demande encore en attente de l'écran bloquerait toutes
+  les suivantes, et le jeu avec elles ;
+- MetalFX (`MetalFxUpscaler.mm`) agrandit l'image 720p reçue par la fenêtre, le rendu du jeu ne
+  change pas : 1,2 ms de GPU en 2560x1440, sans perte de FPS. Contours plus nets, mais le grain
+  de l'eau de BotW ressort aussi ;
+- piste pour la génération d'images : `VTLowLatencyFrameInterpolationConfiguration`
+  (VideoToolbox, macOS 26) part de deux images, sans profondeur ni vecteurs de mouvement, que
+  `MTLFXFrameInterpolator` exige. Pas encore essayé.
+
 Pièges de mesure :
 - le dossier `WEMU_SHADER_CACHE_DIR` doit être en droits 700, sinon le cache est
   ignoré sans message. Vérifier qu'un `vk-pipeline-*.cache` y est écrit en fin de
@@ -201,4 +215,7 @@ Pièges de mesure :
   suivi la même trajectoire ;
 - les pics des images 1690-1770 n'étaient pas une attente du GPU, mais du temps CPU
   sur le thread de replay, puis des vidages du tampon du recompilateur ;
-- lancer une seule mesure à la fois, sans compilation en parallèle.
+- lancer une seule mesure à la fois, sans compilation en parallèle ;
+- `QT_WEMU_SESSION_PROBE` mesure l'application entière : donner un dossier `settings`, sinon elle
+  lit les vrais réglages du joueur. Une fenêtre recouverte n'affiche rien, donc ses images
+  manquent dans `frames.csv`.

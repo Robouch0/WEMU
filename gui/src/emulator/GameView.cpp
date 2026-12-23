@@ -5,7 +5,14 @@
 #include <QSGSimpleTextureNode>
 #include <utility>
 
+#include "FrameUpscaler.hpp"
+
 namespace {
+struct FrameNode : QSGSimpleTextureNode {
+        std::unique_ptr<FrameUpscaler> upscaler;
+        QSize enlarged; // pixels of the upscaled texture; empty when it shows the frame itself
+};
+
 // WEMU_UNTHROTTLED=1 measures the core, not the display.
 bool unthrottled()
 {
@@ -60,6 +67,17 @@ bool GameView::eventFilter(QObject *object, QEvent *event)
     return QQuickItem::eventFilter(object, event);
 }
 
+bool GameView::upscalingAvailable() { return FrameUpscaler::available(); }
+
+void GameView::setUpscaling(bool enabled)
+{
+    if (enabled == m_upscaling)
+        return;
+    m_upscaling = enabled;
+    update();
+    emit upscalingChanged();
+}
+
 void GameView::setFrame(const QImage &image, quint64 sequence)
 {
     {
@@ -84,7 +102,7 @@ void GameView::setFrame(const QImage &image, quint64 sequence)
 
 QSGNode *GameView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
 {
-    auto *node = static_cast<QSGSimpleTextureNode *>(oldNode);
+    auto *node = static_cast<FrameNode *>(oldNode);
     QImage image;
     quint64 sequence{}, revision{};
     {
@@ -99,21 +117,38 @@ QSGNode *GameView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         return nullptr;
     }
     if (!node) {
-        node = new QSGSimpleTextureNode;
+        node = new FrameNode;
         node->setOwnsTexture(true);
         node->setFiltering(QSGTexture::Linear);
     }
-    if (revision != m_uploaded || !node->texture()) {
-        auto *texture = window()->createTextureFromImage(image, QQuickWindow::TextureIsOpaque);
+    const auto fit = QSizeF(image.size()).scaled(size(), Qt::KeepAspectRatio);
+    const auto pixelRatio = window()->effectiveDevicePixelRatio();
+    const auto pixels = (fit * pixelRatio).toSize();
+    const bool enlarge = m_upscaling && pixels.width() > image.width() && pixels.height() > image.height();
+    if (revision != m_uploaded || !node->texture() || node->enlarged != (enlarge ? pixels : QSize{})) {
+        QSGTexture *texture{};
+        if (enlarge) {
+            if (!node->upscaler)
+                node->upscaler = FrameUpscaler::create(*window());
+            if (node->upscaler)
+                texture = node->upscaler->upscale(image, pixels);
+        }
+        if (!texture)
+            texture = window()->createTextureFromImage(image, QQuickWindow::TextureIsOpaque);
         if (!texture) {
             delete node;
             return nullptr;
         }
         node->setTexture(texture);
+        node->enlarged = enlarge ? pixels : QSize{};
+        if (!enlarge)
+            node->upscaler.reset();
         m_uploaded = revision;
         emit frameUploaded(sequence, revision);
     }
-    const auto fit = QSizeF(image.size()).scaled(size(), Qt::KeepAspectRatio);
-    node->setRect(QRectF((width() - fit.width()) / 2, (height() - fit.height()) / 2, fit.width(), fit.height()));
+    QRectF shown((width() - fit.width()) / 2, (height() - fit.height()) / 2, fit.width(), fit.height());
+    if (enlarge) // one texel per screen pixel
+        shown = {QPointF((shown.topLeft() * pixelRatio).toPoint()) / pixelRatio, QSizeF(pixels) / pixelRatio};
+    node->setRect(shown);
     return node;
 }

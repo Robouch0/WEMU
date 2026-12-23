@@ -147,6 +147,16 @@
         <translation>화면 주기에 맞춰 프레임을 표시합니다. 끄면 조작에 더 빨리 반응하지만 화면이 찢어져 보일 수 있습니다. 다음에 WEMU를 시작할 때 적용됩니다.</translation>
     </message>
     <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="41"/>
+        <source>MetalFX upscaling: %1</source>
+        <translation>MetalFX 업스케일링: %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="42"/>
+        <source>Draws sharper edges when the window is larger than the game&apos;s image. The game itself renders as before.</source>
+        <translation>창이 게임 이미지보다 클 때 윤곽을 더 선명하게 표시합니다. 게임 자체의 렌더링은 그대로입니다.</translation>
+    </message>
+    <message>
         <location filename="../qml/pages/GameSessionView.qml" line="54"/>
         <source>On</source>
         <translation>켜짐</translation>

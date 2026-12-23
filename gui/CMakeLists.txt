@@ -46,6 +46,7 @@ target_sources(appgui PRIVATE
         src/audio/MenuMixer.hpp
         src/audio/SpectrumAnalyzer.hpp
         src/gfx/DisplaySync.hpp
+        src/gfx/FrameUpscaler.hpp
         src/gfx/GlobeDots.hpp
         src/gfx/GlobeLand.hpp
         src/input/IInputDevice.hpp
@@ -67,9 +68,9 @@ target_sources(appgui PRIVATE
 
 if(APPLE)
     enable_language(OBJCXX)
-    target_sources(appgui PRIVATE src/gfx/DisplaySync.mm)
-    set_source_files_properties(src/gfx/DisplaySync.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
-    target_link_libraries(appgui PRIVATE "-framework AppKit" "-framework QuartzCore")
+    target_sources(appgui PRIVATE src/gfx/DisplaySync.mm src/gfx/MetalFxUpscaler.mm)
+    set_source_files_properties(src/gfx/DisplaySync.mm src/gfx/MetalFxUpscaler.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    target_link_libraries(appgui PRIVATE "-framework AppKit" "-framework Metal" "-framework MetalFX" "-framework QuartzCore")
 else()
     target_sources(appgui PRIVATE src/gfx/DisplaySync.cpp)
 endif()

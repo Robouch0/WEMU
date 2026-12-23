@@ -21,20 +21,29 @@ Item {
         { text: qsTr("Display settings"), apply: () => { inDisplaySettings = true; selection = 0 } },
         { text: qsTr("Return to library"), apply: () => { confirmingQuit = true; selection = 0 } }
     ]
-    readonly property var displaySettings: [
-        {
-            text: qsTr("Show FPS: %1").arg(onOff(AppPreferences.showFps)),
-            description: qsTr("Shows the frame rate in a corner of the game."),
-            apply: () => AppPreferences.showFps = !AppPreferences.showFps
-        },
-        {
-            text: qsTr("Vertical sync: %1").arg(onOff(AppPreferences.verticalSync)),
-            description: Qt.platform.os === "osx"
-                         ? qsTr("Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear in full screen.")
-                         : qsTr("Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear. Applies when WEMU next starts."),
-            apply: () => AppPreferences.verticalSync = !AppPreferences.verticalSync
-        }
-    ]
+    readonly property var displaySettings: {
+        const settings = [
+            {
+                text: qsTr("Show FPS: %1").arg(onOff(AppPreferences.showFps)),
+                description: qsTr("Shows the frame rate in a corner of the game."),
+                apply: () => AppPreferences.showFps = !AppPreferences.showFps
+            },
+            {
+                text: qsTr("Vertical sync: %1").arg(onOff(AppPreferences.verticalSync)),
+                description: Qt.platform.os === "osx"
+                             ? qsTr("Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear in full screen.")
+                             : qsTr("Waits for the display before showing a frame. Off, the game answers your inputs sooner, but the image may tear. Applies when WEMU next starts."),
+                apply: () => AppPreferences.verticalSync = !AppPreferences.verticalSync
+            }
+        ]
+        if (gameImage.upscalingAvailable)
+            settings.push({
+                text: qsTr("MetalFX upscaling: %1").arg(onOff(AppPreferences.upscaling)),
+                description: qsTr("Draws sharper edges when the window is larger than the game's image. The game itself renders as before."),
+                apply: () => AppPreferences.upscaling = !AppPreferences.upscaling
+            })
+        return settings
+    }
     property bool wasPaused: false
     property int stickDir: 0
 
@@ -140,6 +149,7 @@ Item {
     GameView {
         id: gameImage
         objectName: "gameView"
+        upscaling: AppPreferences.upscaling
         anchors.fill: parent
     }
 

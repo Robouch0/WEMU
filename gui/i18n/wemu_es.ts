@@ -147,6 +147,16 @@
         <translation>Espera a la pantalla antes de mostrar un fotograma. Sin ella, el juego responde antes a tus controles, pero la imagen puede cortarse. Se aplica la próxima vez que se inicie WEMU.</translation>
     </message>
     <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="41"/>
+        <source>MetalFX upscaling: %1</source>
+        <translation>Escalado MetalFX: %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="42"/>
+        <source>Draws sharper edges when the window is larger than the game&apos;s image. The game itself renders as before.</source>
+        <translation>Dibuja bordes más nítidos cuando la ventana es mayor que la imagen del juego. El juego se dibuja igual que antes.</translation>
+    </message>
+    <message>
         <location filename="../qml/pages/GameSessionView.qml" line="54"/>
         <source>On</source>
         <translation>Activado</translation>

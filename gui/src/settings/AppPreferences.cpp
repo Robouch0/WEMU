@@ -30,6 +30,14 @@ void AppPreferences::setVerticalSync(bool enabled)
     emit changed();
 }
 
+bool AppPreferences::upscaling() const { return QSettings().value("display/upscaling", false).toBool(); }
+
+void AppPreferences::setUpscaling(bool enabled)
+{
+    QSettings().setValue("display/upscaling", enabled);
+    emit changed();
+}
+
 QString AppPreferences::themeMode() const
 {
     const auto mode = QSettings().value("appearance/mode").toString();

@@ -147,6 +147,16 @@
         <translation>Attend l&apos;écran avant d&apos;afficher une image. Sans elle, le jeu répond plus vite à vos commandes, mais l&apos;image peut se déchirer. Appliqué au prochain démarrage de WEMU.</translation>
     </message>
     <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="41"/>
+        <source>MetalFX upscaling: %1</source>
+        <translation>Agrandissement MetalFX : %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/GameSessionView.qml" line="42"/>
+        <source>Draws sharper edges when the window is larger than the game&apos;s image. The game itself renders as before.</source>
+        <translation>Rend les contours plus nets quand la fenêtre est plus grande que l&apos;image du jeu. Le rendu du jeu lui-même ne change pas.</translation>
+    </message>
+    <message>
         <location filename="../qml/pages/GameSessionView.qml" line="54"/>
         <source>On</source>
         <translation>Oui</translation>
