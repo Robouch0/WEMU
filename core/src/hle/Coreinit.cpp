@@ -642,7 +642,7 @@ static void hle_OSBlockSet(Core::Interpreter &cpu)
 // ---- DC (cache) ----
 
 static void hle_DCFlushRange(Core::Interpreter &cpu) { (void) cpu; }
-static void hle_DCInvalidateRange(Core::Interpreter &cpu) { (void) cpu; }
+static void hle_DCInvalidateRange(Core::Interpreter &cpu) { NoteGx2CacheInvalidation(cpu.m_gpr[3], cpu.m_gpr[4]); }
 
 // ---- OS sync ----
 // Spinlocks and fast mutexes share the scheduler's mutex table (distinct guest addresses).

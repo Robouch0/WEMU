@@ -19,3 +19,6 @@ void ReleaseGx2HostResources() noexcept;
 // Preserve captured command state when an HLE memory operation copies an entire
 // recorded list. A write starting at a known buffer invalidates its old recording.
 void CopyGx2DisplayListState(std::uint32_t destination, std::uint32_t source, std::uint32_t bytes);
+
+// The title drops a range from the data cache to read there what the GPU wrote.
+void NoteGx2CacheInvalidation(std::uint32_t address, std::uint32_t bytes);

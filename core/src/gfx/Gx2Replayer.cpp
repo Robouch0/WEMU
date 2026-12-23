@@ -4015,13 +4015,16 @@ namespace Core::Gfx {
     {
         const auto key = makeSurfaceKey(surface);
         const auto found = std::ranges::find_if(m_linearTargets, [&](const auto &target) { return makeSurfaceKey(target.surface) == key; });
-        return found != m_linearTargets.end() ? *found : m_linearTargets.emplace_back(LinearTarget{surface, {}, 0, {}, {}});
+        return found != m_linearTargets.end() ? *found : m_linearTargets.emplace_back(LinearTarget{surface, {}, false, 0, {}, {}});
     }
 
     void Gx2Replayer::noteLinearWrite(const Surface &surface)
     {
-        if (isLinearTileMode(surface.tileMode) && surface.imagePtr && useViewBacking())
-            linearTarget(surface).written = ++m_linearWrites;
+        if (!isLinearTileMode(surface.tileMode) || !surface.imagePtr || !useViewBacking())
+            return;
+        auto &target = linearTarget(surface);
+        target.drawn = true;
+        target.written = ++m_linearWrites;
     }
 
     void Gx2Replayer::stageLinearTargets()
@@ -4038,24 +4041,59 @@ namespace Core::Gfx {
         }
     }
 
-    void Gx2Replayer::syncLinearTargets(const Gx2CommandStream &next, Core::Memory &mem)
+    std::vector<Gx2Replayer::LinearTarget> Gx2Replayer::takeDrawnLinearTargets()
     {
-        struct Rows {
+        std::vector<LinearTarget> drawn;
+        for (auto &target: m_linearTargets) {
+            if (!target.written)
+                continue;
+            auto &taken = drawn.emplace_back(target); // drawn again, the target starts from these guest bytes
+            taken.written = std::exchange(target.written, 0);
+            target.staged.reset();
+            target.pixels.clear();
+        }
+        std::ranges::sort(drawn, {}, &LinearTarget::written);
+        return drawn;
+    }
+
+    namespace {
+        struct LinearRows {
                 std::size_t row, pitch, bytes;
         };
-        const auto rowsOf = [](const Surface &surface) -> Rows {
+        LinearRows linearRows(const auto &surface)
+        {
             const std::size_t element = colorElementBytes(colorFormat(surface.format));
             const auto row = surface.width * element, pitch = surface.pitch * element;
             return {row, pitch, row && surface.height && row <= pitch ? pitch * (surface.height - 1) + row : 0};
-        };
+        }
+    } // namespace
+
+    void Gx2Replayer::deliverLinearTargets(std::vector<LinearTarget> &drawn, Core::Memory &mem)
+    {
         // Compared before any copy: targets may share memory.
-        for (auto &target: m_drawnLinearTargets) {
+        for (auto &target: drawn) {
             const auto *guest = target.guest.empty() ? nullptr : std::as_const(mem).hostPtr(target.surface.imagePtr, target.guest.size());
             if (!guest || std::memcmp(guest, target.guest.data(), target.guest.size()))
                 target.guest.clear();
         }
-        // The copies below are older than what the last frame drew: its targets must not take them
-        // for stores of the CPU.
+        for (auto &target: drawn) {
+            if (target.guest.empty())
+                continue;
+            const auto rows = linearRows(target.surface);
+            const auto pixels = target.staged ? target.staged->pixels() : std::span<const std::uint8_t>(target.pixels);
+            auto *guest = pixels.size() < rows.bytes ? nullptr : mem.hostPtr(target.surface.imagePtr, rows.bytes);
+            if (!guest) {
+                target.guest.clear();
+                continue;
+            }
+            std::memcpy(target.guest.data(), guest, rows.bytes); // what the copy replaces: see expectLinearTargets()
+            for (std::size_t y = 0; y < target.surface.height; ++y)
+                std::memcpy(guest + y * rows.pitch, pixels.data() + y * rows.pitch, rows.row);
+        }
+    }
+
+    void Gx2Replayer::expectLinearTargets(const std::vector<LinearTarget> &delivered)
+    {
         const auto expect = [&](std::uint64_t address, std::span<const std::uint8_t> before, const std::uint8_t *after) {
             for (auto &target: m_linearTargets) {
                 const std::uint64_t base = target.surface.imagePtr;
@@ -4064,31 +4102,42 @@ namespace Core::Gfx {
                     std::memcpy(target.guest.data() + (begin - base), after + (begin - address), end - begin);
             }
         };
-        for (const auto &target: m_drawnLinearTargets) {
+        for (const auto &target: delivered) {
             if (target.guest.empty())
                 continue;
-            const auto rows = rowsOf(target.surface);
+            const auto rows = linearRows(target.surface);
             const auto pixels = target.staged ? target.staged->pixels() : std::span<const std::uint8_t>(target.pixels);
-            auto *guest = pixels.size() < rows.bytes ? nullptr : mem.hostPtr(target.surface.imagePtr, rows.bytes);
-            for (std::size_t y = 0; guest && y < target.surface.height; ++y) {
+            for (std::size_t y = 0; y < target.surface.height; ++y) {
                 const auto at = y * rows.pitch;
-                expect(target.surface.imagePtr + at, {guest + at, rows.row}, pixels.data() + at);
-                std::memcpy(guest + at, pixels.data() + at, rows.row);
+                expect(target.surface.imagePtr + at, {target.guest.data() + at, rows.row}, pixels.data() + at);
             }
         }
-        std::erase_if(m_linearTargets, [](const LinearTarget &target) { return !target.written; });
-        std::ranges::sort(m_linearTargets, {}, &LinearTarget::written);
-        m_drawnLinearTargets = std::exchange(m_linearTargets, {});
+    }
+
+    void Gx2Replayer::deliverCheckpoint(Core::Memory &mem)
+    {
+        if (!std::exchange(m_checkpointDelivered, true))
+            deliverLinearTargets(m_checkpointTargets, mem);
+    }
+
+    void Gx2Replayer::syncLinearTargets(const Gx2CommandStream &next, Core::Memory &mem)
+    {
+        deliverCheckpoint(mem);
+        expectLinearTargets(std::exchange(m_checkpointTargets, {}));
+        deliverLinearTargets(m_drawnLinearTargets, mem);
+        expectLinearTargets(m_drawnLinearTargets);
+        m_drawnLinearTargets = takeDrawnLinearTargets();
         // Targets drawn in the last frame may stay bound without a new command.
-        for (const auto &target: m_drawnLinearTargets)
-            linearTarget(target.surface);
+        for (const auto &target: std::exchange(m_linearTargets, {}))
+            if (target.drawn)
+                linearTarget(target.surface);
         m_mem = &mem;
         next.forEachLinearTarget([&](const Gx2Command &command) {
             if (const auto surface = attachmentSurface(parseSurface(command)); surface.imagePtr && useViewBacking())
                 linearTarget(surface);
         });
         for (auto &target: m_linearTargets) {
-            const auto bytes = rowsOf(target.surface).bytes;
+            const auto bytes = linearRows(target.surface).bytes;
             if (const auto *guest = bytes ? std::as_const(mem).hostPtr(target.surface.imagePtr, bytes) : nullptr)
                 target.guest.assign(guest, guest + bytes);
         }
@@ -8125,7 +8174,7 @@ namespace Core::Gfx {
         }
     }
 
-    void Gx2Replayer::replay(const Gx2CommandStream &stream, Core::Memory *mem)
+    void Gx2Replayer::replay(const Gx2CommandStream &stream, Core::Memory *mem, std::size_t checkpoint, const std::function<void()> &reached)
     {
         m_streamOutWrites.clear();
         Profile::Scope replay(Profile::Stage::Replay);
@@ -8191,7 +8240,16 @@ namespace Core::Gfx {
                               written.format & 0x3F, written.tileMode, view.width, view.height, view.pitch, view.format & 0x3F, view.tileMode);
         };
         bool presented = false, drcPresented = false;
+        std::size_t done = 0;
         for (const auto &cmd: stream.sequence()) {
+            if (done++ == checkpoint && reached) {
+                // The GPU ends the previous frame before what this one just drew: both can be delivered.
+                stageLinearTargets();
+                m_checkpointTargets = std::exchange(m_drawnLinearTargets, {});
+                std::ranges::move(takeDrawnLinearTargets(), std::back_inserter(m_checkpointTargets));
+                m_checkpointDelivered = false;
+                reached();
+            }
             // Pure register/snapshot bindings can run ahead of skinning. Guest memory reads
             // and writes synchronize overlapping outputs; other commands form conservative
             // barriers, including clears, texture bindings, presentation and graphics draws.

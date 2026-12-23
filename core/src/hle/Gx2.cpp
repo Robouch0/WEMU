@@ -3,12 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cmath>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <exception>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <pthread.h>
@@ -78,8 +79,24 @@ namespace {
                 {
                     std::lock_guard lock(m_mutex);
                     m_job = std::move(job);
+                    m_checkpoint = false;
                 }
                 m_wake.notify_all();
+            }
+            // The submitted frame may announce that a first part of it is done, which
+            // waitCheckpoint() waits for. A failure is left to wait().
+            void passCheckpoint()
+            {
+                {
+                    std::lock_guard lock(m_mutex);
+                    m_checkpoint = true;
+                }
+                m_done.notify_all();
+            }
+            void waitCheckpoint()
+            {
+                std::unique_lock lock(m_mutex);
+                m_done.wait(lock, [&] { return !m_job || m_checkpoint; });
             }
             // Blocks until the submitted frame finished; its failure is rethrown on the guest thread.
             void wait()
@@ -117,7 +134,7 @@ namespace {
             std::condition_variable m_wake, m_done;
             std::function<void()> m_job;
             std::exception_ptr m_error;
-            bool m_stop{};
+            bool m_stop{}, m_checkpoint{};
             std::thread m_thread;
     };
 
@@ -146,11 +163,79 @@ namespace {
             };
             std::deque<ScanImage> scans;
             unsigned timelyScans{};
+            // The linear color targets drawn so far, by address, and what the title does with them.
+            struct LinearTargetUse {
+                    bool sampled{}; // bound as a texture: drawn for the GPU
+                    bool invalidated{}; // dropped from the data cache: read later, on the title's own terms
+            };
+            std::map<std::uint32_t, LinearTargetUse> linearTargets;
+            std::size_t cpuTargetsEnd{}; // see cpuTargetsEnd(), for the frame in flight
     };
     HostReplayState &hostReplayState()
     {
         static HostReplayState state;
         return state;
+    }
+
+    constexpr std::uint32_t kInvalidateTexture = 0x2, kInvalidateColorBuffer = 0x10, kInvalidateDepthBuffer = 0x20;
+
+    // A title may draw a linear target only for the CPU, which reads it as soon as GX2DrawDone
+    // returns: no texture ever samples it, nor was the CPU seen dropping it from its cache before a
+    // later read. Returns how many commands of the frame lead to the last such target, or 0.
+    // Waiting for one drawn late in the frame would stop the guest for most of the replay: those
+    // reach the CPU a frame late, like every other linear target (Gx2Replayer::syncLinearTargets).
+    std::size_t cpuTargetsEnd(HostReplayState &host, const Core::Gfx::Gx2CommandStream &stream)
+    {
+        constexpr std::size_t imageBytes = 8, imagePointer = 9, mipBytes = 10, mipPointer = 11; // words of a GX2Surface
+        constexpr std::size_t earlyCommands = 1024; // about a millisecond of replay
+        struct Candidate {
+                bool bound{};
+                std::size_t end{}; // commands up to its last flush
+        };
+        std::map<std::uint32_t, Candidate> candidates; // by address
+        stream.forEachLinearTarget([&](const Core::Gfx::Gx2Command &command) {
+            const auto address = command.payload[imagePointer];
+            if (const auto &use = host.linearTargets[address]; !use.sampled && !use.invalidated)
+                candidates.try_emplace(address);
+        });
+        if (candidates.empty())
+            return 0;
+        std::size_t position = 0;
+        for (const auto &command: stream.sequence()) {
+            if (position++ == earlyCommands)
+                std::erase_if(candidates, [](const auto &candidate) { return !candidate.second.end; });
+            if (position > earlyCommands && candidates.empty())
+                return 0;
+            if (command.type == Core::Gfx::Gx2Cmd::SetPixelTexture || command.type == Core::Gfx::Gx2Cmd::SetVertexTexture) {
+                // A target may be one slice or level of the texture.
+                const auto sample = [&](std::uint32_t address, std::uint32_t bytes) {
+                    const auto end = std::uint64_t(address) + std::max(bytes, 1u);
+                    for (auto target = candidates.lower_bound(address); target != candidates.end() && target->first < end;) {
+                        host.linearTargets[target->first].sampled = true;
+                        target = candidates.erase(target);
+                    }
+                };
+                if (command.payload.size() > mipPointer) {
+                    sample(command.payload[imagePointer], command.payload[imageBytes]);
+                    if (command.payload[mipPointer])
+                        sample(command.payload[mipPointer], command.payload[mipBytes]);
+                }
+            } else if (position > earlyCommands) {
+                continue;
+            } else if (Core::Gfx::isLinearTargetCommand(command)) {
+                if (const auto target = candidates.find(command.payload[imagePointer]); target != candidates.end())
+                    target->second.bound = true;
+            } else if (command.type == Core::Gfx::Gx2Cmd::Invalidate && (command.gpr[0] & kInvalidateColorBuffer)) {
+                const std::uint64_t end = std::uint64_t(command.gpr[1]) + command.gpr[2];
+                for (auto target = candidates.lower_bound(command.gpr[1]); target != candidates.end() && target->first < end; ++target)
+                    if (target->second.bound)
+                        target->second.end = position;
+            }
+        }
+        std::size_t last = 0;
+        for (const auto &[address, target]: candidates)
+            last = std::max(last, target.end);
+        return last;
     }
 
     // Cafe exports its default allocators as writable data pointers. Application
@@ -1095,10 +1180,15 @@ namespace {
         if (!sameFrame || (drcWanted && latestDrc.empty())) {
             if (asyncReplay) {
                 host.replayed = true;
+                host.cpuTargetsEnd = cpuTargetsEnd(host, Core::Gfx::gx2Stream());
                 std::swap(host.frame, Core::Gfx::gx2Stream());
-                host.worker->submit([&replayer, &frame = host.frame, memory = &cpu.m_memory, presents = g_swapCount] {
+                host.worker->submit([&replayer, &frame = host.frame, &worker = *host.worker, memory = &cpu.m_memory, presents = g_swapCount,
+                                     checkpoint = host.cpuTargetsEnd] {
                     Core::Profile::timeline().reset();
-                    replayer.replay(frame, memory);
+                    if (checkpoint)
+                        replayer.replay(frame, memory, checkpoint, [&worker] { worker.passCheckpoint(); });
+                    else
+                        replayer.replay(frame, memory);
                     Core::Profile::reportReplay(presents);
                 });
             } else {
@@ -1193,7 +1283,6 @@ namespace {
 
     // Only the flushes that let textures observe rendering matter to the replay, which otherwise
     // reads guest memory coherently.
-    constexpr std::uint32_t kInvalidateTexture = 0x2, kInvalidateColorBuffer = 0x10, kInvalidateDepthBuffer = 0x20;
     constexpr std::uint32_t kInvalidateRendering = kInvalidateTexture | kInvalidateColorBuffer | kInvalidateDepthBuffer;
     void gx2_Invalidate(Core::Interpreter &cpu)
     {
@@ -1201,10 +1290,18 @@ namespace {
             recordCmd(cpu, Core::Gfx::Gx2Cmd::Invalidate);
         cpu.m_gpr[3] = 0;
     }
-    // Waits for the GPU, whose end-of-pipe event flushes every cache.
+    // Waits for the GPU, whose end-of-pipe event flushes every cache. The replay of the last frame
+    // keeps overlapping the guest, past what the title is about to read.
     void gx2_DrawDone(Core::Interpreter &cpu)
     {
+        if (auto &host = hostReplayState(); std::exchange(host.cpuTargetsEnd, 0)) {
+            Core::Profile::Scope waiting(Core::Profile::Stage::GpuWait);
+            host.worker->waitCheckpoint();
+            host.replayer->deliverCheckpoint(cpu.m_memory);
+        }
         cpu.m_gpr[3] = kInvalidateRendering;
+        cpu.m_gpr[4] = 0;
+        cpu.m_gpr[5] = 0xFFFFFFFF;
         recordCmd(cpu, Core::Gfx::Gx2Cmd::Invalidate);
         cpu.m_gpr[3] = 0;
     }
@@ -1873,6 +1970,8 @@ void ReleaseGx2HostResources() noexcept
     host.bufferSnapshots.reset();
     host.scans.clear();
     host.timelyScans = 0;
+    host.linearTargets.clear();
+    host.cpuTargetsEnd = 0;
     host.replayer.reset();
     host.frame.clear();
     host.nativeInitialized = false;
@@ -1898,6 +1997,14 @@ void CopyGx2DisplayListState(std::uint32_t destination, std::uint32_t source, st
     if (trace && reports++ < 64)
         Utils::Log::error("[GX2DL_COPY] frame={} source={:08X} destination={:08X} bytes={} commands={}", g_swapCount, source, destination, bytes,
                           commands->size);
+}
+
+void NoteGx2CacheInvalidation(std::uint32_t address, std::uint32_t bytes)
+{
+    auto &targets = hostReplayState().linearTargets;
+    const std::uint64_t end = std::uint64_t(address) + bytes;
+    for (auto target = targets.lower_bound(address); target != targets.end() && target->first < end; ++target)
+        target->second.invalidated = true;
 }
 
 void Core::Gx2::onBufferAllocatorReturn(Interpreter &cpu)

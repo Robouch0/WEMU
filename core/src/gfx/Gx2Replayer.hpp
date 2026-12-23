@@ -65,12 +65,18 @@ namespace Core::Gfx {
 
             // Processes all commands in the stream; rebuilds the framebuffer on each present
             // command. mem grants access to guest surfaces — without it only clears are replayed.
-            void replay(const Gx2CommandStream &stream, Core::Memory *mem = nullptr);
+            // Once the first `checkpoint` commands are done, calls `reached` and goes on: from then
+            // on, deliverCheckpoint() may run alongside.
+            void replay(const Gx2CommandStream &stream, Core::Memory *mem = nullptr, std::size_t checkpoint = 0,
+                        const std::function<void()> &reached = {});
             // The CPU may read linear color targets once the GPU has drawn them. Copies those of
             // the frame before the last replayed one to guest memory, then prepares the ones `next`
             // binds. The GPU is still drawing the last frame, so waiting for that one would stop
             // the guest at every present. Called between two replays, while the guest is stopped.
             void syncLinearTargets(const Gx2CommandStream &next, Core::Memory &mem);
+            // Waits for the GPU to draw the linear targets of the commands before the checkpoint, and
+            // copies them to guest memory without waiting for the rest of the frame.
+            void deliverCheckpoint(Core::Memory &mem);
 
             [[nodiscard]] const std::vector<std::uint8_t> &framebuffer() const noexcept { return m_fb; }
             // A TV image whose pixels are still on their way from the GPU.
@@ -730,7 +736,8 @@ namespace Core::Gfx {
                     // Guest bytes when the frame was submitted. The CPU owns the memory again after
                     // that: if it stored something else since, its bytes are newer than the drawing.
                     std::vector<std::uint8_t> guest;
-                    std::uint64_t written{}; // order of the last write by the replay, or 0
+                    bool drawn{}; // in this frame
+                    std::uint64_t written{}; // order of the last write not delivered yet, or 0
                     std::shared_ptr<StagedReadback> staged; // the drawn pixels, on their way from the GPU
                     std::vector<std::uint8_t> pixels; // or already here
             };
@@ -740,6 +747,16 @@ namespace Core::Gfx {
             LinearTarget &linearTarget(const Surface &surface);
             void noteLinearWrite(const Surface &surface);
             void stageLinearTargets();
+            // The targets with undelivered writes, in drawing order.
+            std::vector<LinearTarget> takeDrawnLinearTargets();
+            // Writes their pixels to guest memory, unless the CPU stored something else there.
+            // Their `guest` then holds the bytes it replaced, or nothing.
+            static void deliverLinearTargets(std::vector<LinearTarget> &drawn, Core::Memory &mem);
+            // The frame being replayed must not take these copies for stores of the CPU.
+            void expectLinearTargets(const std::vector<LinearTarget> &delivered);
+            // Drawn before the checkpoint of the frame being replayed: deliverCheckpoint() owns them.
+            std::vector<LinearTarget> m_checkpointTargets;
+            bool m_checkpointDelivered{true};
             [[nodiscard]] bool colorOnlyEffects();
             [[nodiscard]] bool decodesSrgb(const Surface &s) const;
             [[nodiscard]] bool rejectsEveryPixel();

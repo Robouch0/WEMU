@@ -5492,6 +5492,60 @@ TEST_F(Gx2CaptureTest, LinearTargetsReachTheMemoryTheCpuReads)
     }
 }
 
+// BotW draws its water parameters one texel per frame and reads each of them right after the
+// GX2DrawDone that follows. Received a frame late, they shifted by one: every lake was foam white.
+TEST_F(Gx2CaptureTest, DrawDoneDeliversTheTargetsOnlyTheCpuReads)
+{
+    constexpr unsigned HEADER = 0x28009000, IMAGE = 0x28040000, BYTES = 64 * 4 * 4, OLD = 0x5A5A5A5A;
+    ReleaseGx2HostResources();
+    call("GX2SwapScanBuffers");
+    const auto target = [](unsigned index) { return IMAGE + index * 0x1000; };
+    // Clears a target, flushes it and ends the frame; `red` tells the frames apart.
+    const auto frame = [&](unsigned index, double red, auto &&before) {
+        const unsigned header = HEADER + index * 0x100;
+        surface(header, target(index), BYTES, 8, 4, 64, 1);
+        cpu->m_memory.write<unsigned>(target(index), OLD);
+        before(header);
+        cpu->m_gpr[3] = header;
+        cpu->m_fpr[1] = red;
+        cpu->m_fpr[2] = cpu->m_fpr[4] = 1;
+        cpu->m_fpr[3] = 0;
+        call("GX2ClearColor");
+        cpu->m_gpr[3] = 0x12;
+        cpu->m_gpr[4] = target(index);
+        cpu->m_gpr[5] = BYTES;
+        call("GX2Invalidate");
+        call("GX2SwapScanBuffers");
+        call("GX2DrawDone");
+        return cpu->m_memory.read<unsigned>(target(index));
+    };
+    const auto alone = [](unsigned) {};
+    EXPECT_EQ(frame(0, 0, alone), 0x00FF00FFu);
+    EXPECT_EQ(frame(0, 1, alone), 0xFFFF00FFu);
+    // The others arrive without stopping the guest, two swaps later: targets that textures sample,
+    const auto sample = [](unsigned header) {
+        cpu->m_gpr[3] = header;
+        cpu->m_gpr[4] = 0;
+        call("GX2SetPixelTexture");
+    };
+    EXPECT_EQ(frame(1, 0, sample), OLD);
+    EXPECT_EQ(frame(1, 1, alone), OLD);
+    call("GX2SwapScanBuffers");
+    call("GX2SwapScanBuffers");
+    EXPECT_EQ(cpu->m_memory.read<unsigned>(target(1)), 0xFFFF00FFu);
+    // those the CPU drops from its cache before reading them,
+    EXPECT_EQ(frame(2, 0, alone), 0x00FF00FFu);
+    NoteGx2CacheInvalidation(target(2), BYTES);
+    EXPECT_EQ(frame(2, 1, alone), OLD);
+    // and those drawn late in the frame.
+    const auto late = [](unsigned) {
+        for (unsigned i = 0; i < 1024; ++i)
+            call("GX2SetColorControl");
+    };
+    EXPECT_EQ(frame(3, 0, late), OLD);
+    ReleaseGx2HostResources();
+}
+
 // MK8's particles declare a vertex texture they never bind: shading their vertices on the CPU made
 // the whole draw fall back whenever one crossed the near plane.
 TEST_F(Gx2CaptureTest, UnboundVertexTexturesKeepTheVertexStageOnTheGpu)
