@@ -248,11 +248,22 @@ TEST(VulkanRasterTest, InactiveBurstExportsRequireCurrentTargetProofAndSeparateC
     const auto submissions = backend.queueSubmissions();
     draw.enabledColorTargets = 3;
     EXPECT_FALSE(backend.render(draw));
+    draw.enabledColorTargets = 0;
+    EXPECT_FALSE(backend.render(draw));
     EXPECT_EQ(backend.queueSubmissions(), submissions);
     draw.enabledColorTargets = 1;
     const auto restored = backend.render(draw);
     ASSERT_TRUE(restored) << backend.lastError();
     EXPECT_EQ(restored->rgba, result->rgba);
+    // Depth-only passes keep the shader for its coverage.
+    std::vector<float> depth{1.f};
+    points[0].z = .25f;
+    draw.enabledColorTargets = draw.channelMask = 0;
+    draw.depth = {true, true, 1, DepthFormat::Float32, depth, 1, 1, 1, {}};
+    const auto depthOnly = backend.render(draw);
+    ASSERT_TRUE(depthOnly) << backend.lastError();
+    EXPECT_EQ(depthOnly->rgba, target);
+    EXPECT_EQ(depthOnly->depth, (std::vector<float>{.25f}));
 }
 
 TEST(LatteLoweringTest, ColorOnlyEffectAnalysisIgnoresUnusedReadsButRejectsObservableEffects)

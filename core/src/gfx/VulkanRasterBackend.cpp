@@ -5363,7 +5363,8 @@ void main() {
         };
         if (!draw.shader || draw.channelMask > 15)
             return reject("Unsupported shader or blend state");
-        if (draw.shader.requiresOnlyColorZero && draw.enabledColorTargets != 1)
+        // Without any color target, every export is ignored: only coverage and depth remain.
+        if (draw.shader.requiresOnlyColorZero && draw.enabledColorTargets != 1 && (draw.enabledColorTargets || draw.channelMask))
             return reject("Specialized color exports require only writable target zero");
         if (!draw.shader.exportsColor)
             draw.channelMask = 0;
