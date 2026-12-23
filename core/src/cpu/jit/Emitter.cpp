@@ -96,8 +96,8 @@ namespace Core::Jit {
         }
     } // namespace
 
-    Emitter::Emitter(std::uint8_t *at, const std::size_t capacity, const GuestLayout &layout, const Stubs &stubs) :
-        Xbyak::CodeGenerator(capacity, at), m_layout(layout), m_stubs(stubs)
+    Emitter::Emitter(std::uint8_t *at, const std::size_t capacity, const GuestLayout &layout, const Stubs &stubs, const std::size_t coldAt) :
+        Xbyak::CodeGenerator(capacity, at), m_layout(layout), m_stubs(stubs), m_coldAt(coldAt)
     {
     }
 
@@ -246,13 +246,20 @@ namespace Core::Jit {
         if (!terminated)
             exitTo(pc + m_count * kInstructionBytes);
 
+        // Out-of-line code away from the bodies keeps the code that runs dense in the caches.
+        m_hotSize = getSize();
+        if (m_coldAt)
+            setSize(m_coldAt);
         m_coldOffset = getSize();
         L(budget);
         mov(dword[r15 + CTX(exitPc)], pc);
         mov(dword[r15 + CTX(reason)], code(ExitReason::Budget));
         jmp(m_stubs.exit, T_NEAR);
-        for (std::size_t i = 0; i < m_cold.size(); ++i)
+        for (std::size_t i = 0; i < m_cold.size(); ++i) {
+            m_index = m_coldIndex[i];
+            m_coldOffsets.emplace_back(m_index, getSize());
             m_cold[i]();
+        }
     }
 
     void Emitter::emitCallout(const GuestInstruction &instr)

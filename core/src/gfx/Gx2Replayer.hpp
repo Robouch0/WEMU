@@ -584,6 +584,9 @@ namespace Core::Gfx {
                     // Image range of every (level, slice) view: lets a later lookup in the same frame
                     // recheck writes and feedback without recomputing the views.
                     std::vector<std::pair<std::uint32_t, std::uint32_t>> sliceRanges;
+                    // Per (level, slice): 1 + the rendered slice's write count when decoded, 0 if not
+                    // rendered. A later snapshot of the view copies the texels of unchanged slices.
+                    std::vector<std::uint64_t> sliceVersions;
             };
             std::vector<std::shared_ptr<MipSnapshot>> m_mipSnapshots;
             std::unordered_multimap<unsigned, std::weak_ptr<MipSnapshot>> m_retainedMipSnapshots;
@@ -693,11 +696,16 @@ namespace Core::Gfx {
                     std::map<std::pair<std::shared_ptr<const Latte::VertexShader>, unsigned>, std::shared_ptr<const Latte::VertexShader>>
                             indexedVertexShaders;
                     std::optional<bool> colorOnlyEffects, rejectsEveryPixel;
-                    // Resource types (two bits each), onlyColorZero, colorExport.
-                    std::map<std::tuple<std::uint64_t, bool, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>> fragmentShaders;
-                    std::map<std::tuple<std::uint64_t, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>> scalarShaders;
-                    // Resource types, color slots, position register, scalar reference: all targets in one pass.
-                    std::map<std::tuple<std::uint64_t, std::vector<unsigned>, unsigned, bool>, std::shared_ptr<const Latte::FragmentShader>> splitShaders;
+                    // Resource types (three bits each), onlyColorZero, colorExport, position register, front face, linear inputs.
+                    std::map<std::tuple<std::uint64_t, bool, unsigned, unsigned, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>>
+                            fragmentShaders;
+                    // The same without onlyColorZero.
+                    std::map<std::tuple<std::uint64_t, unsigned, unsigned, unsigned, unsigned>, std::shared_ptr<const Latte::FragmentShader>>
+                            scalarShaders;
+                    // Resource types, color slots, position register, scalar reference, front face, linear inputs: all targets in one pass.
+                    std::map<std::tuple<std::uint64_t, std::vector<unsigned>, unsigned, bool, unsigned, unsigned>,
+                             std::shared_ptr<const Latte::FragmentShader>>
+                            splitShaders;
             };
             using ShaderCache = std::unordered_map<std::uint32_t, std::shared_ptr<ShaderProgram>>;
             // The program of the shader structure at `shader`, captured again when its bytecode changed.
@@ -792,6 +800,10 @@ namespace Core::Gfx {
             std::uint32_t m_vertexInputCount{4};
             std::uint32_t m_pixelInputCount{4};
             unsigned m_pixelPositionRegister{32};
+            // SPI_PS_IN_CONTROL_1 front-face fields, zero when the facing GPR is not written.
+            unsigned m_pixelFrontFace{};
+            // Bit i: pixel input i is interpolated linearly in screen space (SPI_PS_INPUT_CNTL SEL_LINEAR).
+            unsigned m_pixelLinearInputs{};
             // CB_SHADER_MASK: the channels written per color target. Exports are packed over the enabled
             // targets, so with mask F0FF the third export goes to target 3.
             std::uint32_t m_shaderColorMask{0xFFFFFFFFu};
@@ -845,7 +857,7 @@ namespace Core::Gfx {
                     bool streamOutEnabled{};
                     std::array<std::uint32_t, 32> vertexSemantics{};
                     std::uint32_t vertexInputCount{4}, pixelInputCount{4};
-                    unsigned pixelPositionRegister{32};
+                    unsigned pixelPositionRegister{32}, pixelFrontFace{}, pixelLinearInputs{};
                     std::uint32_t shaderColorMask{0xFFFFFFFFu};
                     std::array<std::uint32_t, 32> vertexOutputSemantics{}, pixelInputSemantics{};
                     std::array<float, 4> viewport{};

@@ -292,6 +292,13 @@ namespace Core::Gfx {
             // backend cannot or the bytes are already here. `encodeSrgb` asks for encoded colors: see
             // StagedReadback::encoded().
             std::shared_ptr<StagedReadback> stage(bool encodeSrgb = false) const { return m_stage && m_read ? m_stage(encodeSrgb) : nullptr; }
+            // Scan-out of an RGBA8 target: its width x height pixels without padding, the RGB bytes
+            // mapped through `rgbTable` when given, read directly from the backend image (the
+            // version stays unresolved).
+            using ScanOut = std::function<std::vector<std::uint8_t>(const std::array<std::uint8_t, 256> *rgbTable)>;
+            void setScanOut(ScanOut scan) { m_scan = std::move(scan); }
+            bool canScanOut() const { return m_scan && !m_error && m_read; }
+            std::vector<std::uint8_t> scanOut(const std::array<std::uint8_t, 256> *rgbTable) const { return m_scan(rgbTable); }
             const std::vector<std::uint8_t> &resolve()
             {
                 if (m_error)
@@ -316,6 +323,7 @@ namespace Core::Gfx {
             std::size_t m_size;
             std::function<std::vector<std::uint8_t>()> m_read;
             std::function<std::shared_ptr<StagedReadback>(bool)> m_stage;
+            ScanOut m_scan;
             std::vector<std::uint8_t> m_pixels;
             std::exception_ptr m_error;
             std::shared_ptr<const RasterImage> m_image;

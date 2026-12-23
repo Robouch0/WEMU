@@ -155,22 +155,42 @@ Reste à faire :
 - BotW est limité à la fois par le CPU invité (~22 à 28 ms par image) et par le
   replay (~26 à 30 ms) : passer nettement au-dessus de 30 FPS demande de traiter
   les deux ;
-- à-coups au premier passage d'un effet (jusqu'à ~200 ms en course, 1,4 s au
-  chargement) : les pipelines d'une même image se créent l'un après l'autre sur le
-  thread d'enregistrement. `dev` les crée en parallèle (09b0c3a), à reprendre au
-  prochain `git merge dev` : 24 commits d'avance, conflits dans une douzaine de
-  fichiers. Vérifier alors que MoltenVK ne verrouille pas son cache pendant la
-  compilation ;
+- à-coups au premier passage d'un effet (voir « Fusion de `dev` » ci-dessous) : sous
+  MoltenVK, un seul verrou de cache couvre la traduction et la première moitié de la
+  compilation de chaque shader (`MVKPipelineCache::getShaderLibrary`), donc les threads de
+  compilation s'y attendent. Piste : chercher dans le cache commun sans compiler
+  (`VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT`), compiler dans un cache par
+  thread, puis fusionner ;
 - textures sRGB lues par un vertex shader : pas décodées ;
 - 3 tests échouent toujours avec `WEMU_TEST_VULKAN=1` sous MoltenVK (deux sur les
   NaN, un sur les coins de cube) ;
 - compilation Linux non vérifiée (ni Docker ni Podman sur la machine) : `#else`
   relus seulement.
 
+Fusion de `dev` (23 décembre 2026, 24 commits, comparée à 125d463) :
+- cache chaud, FPS médians des runs : MK8 conduit 130 → 131, officiel 110 → 114, conduit à
+  60 Hz 59,8 → 60,0 (la cadence fixe rattrape une image en retard), BotW lac 31,5 → 31,8,
+  pluie 32,6 → 32,8, sanctuaire 32,7 → 32,7 ;
+- images : BotW identique au pixel près au sanctuaire et au plateau (Link qui court), à
+  moins de 0,01 % des pixels près sous la pluie. Au lac (0,4 % des pixels) et sur le
+  deltaplane de MK8, l'écart vient du registre de face avant (00b3ada), qui éclaire enfin
+  les faces arrière : sans lui, le lac redevient identique ;
+- tout premier lancement (macOS n'a jamais vu les shaders), MK8 conduit : gel au chargement
+  du circuit 34,6 → 24,5 s, temps perdu en course 19,9 → 14,6 s, grâce aux pipelines
+  compilés en parallèle (33,6 et 17,3 s avec `WEMU_PIPELINE_THREADS=0`) ;
+- les captures des buffers se font pendant le rendu de l'image précédente, sauf quand le
+  jeu dessine dans des cibles linéaires : elles doivent d'abord arriver en mémoire ;
+- le cache de binaires de pipelines (`PipelineBlobStore`) reste éteint sur macOS, où
+  `PipelineCacheStore` garde un seul fichier ; `WEMU_PIPELINE_CACHE_DIR` l'allume.
+
 Pièges de mesure :
 - le dossier `WEMU_SHADER_CACHE_DIR` doit être en droits 700, sinon le cache est
   ignoré sans message. Vérifier qu'un `vk-pipeline-*.cache` y est écrit en fin de
   session. Un cache par version comparée, chauffé par deux passages ;
+- vider `WEMU_SHADER_CACHE_DIR` ne suffit pas pour un vrai départ à froid : macOS garde les
+  shaders compilés dans son propre cache, commun à tous les programmes. Une version dont les
+  shaders ont changé y paraît bien plus lente que l'ancienne au premier passage. Pour
+  comparer, marquer les sources des deux versions (un nom de bloc `uniform` unique) ;
 - mesurer avec un joueur qui bouge : `mk8-stadium-gp.json` laisse le kart arrêté.
   `mk8-drive.json` (images 2400-4200) conduit, `botw-run.json` (images 1520-1820)
   fait courir Link depuis une sauvegarde en plein air ;

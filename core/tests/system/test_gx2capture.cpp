@@ -1102,6 +1102,80 @@ TEST_F(Gx2CaptureTest, SubmittedBufferVersionsDetectChangesInEveryByteAndPartial
     }
 }
 
+TEST_F(Gx2CaptureTest, SubmittedMultiPageBuffersFollowEveryWrittenPage)
+{
+    // A capture copies only the pages written since the version it refreshes, which is several
+    // captures old once replay has released it: every capture must match memory, and versions
+    // replay still holds keep their bytes.
+    constexpr std::uint32_t address = 0x28010800, bytes = 4 * 4096; // partial first and last pages
+    const auto fill = [&](std::uint32_t from, std::uint32_t to, std::uint32_t seed) {
+        for (auto at = from; at < to; at += 4)
+            cpu->m_memory.write<std::uint32_t>(address + at, seed + at);
+    };
+    fill(0, bytes + 16, 0);
+    Core::Gfx::Gx2Command bind{Core::Gfx::Gx2Cmd::SetAttribBuffer};
+    bind.gpr = {0, bytes, 4, address};
+    Core::Gfx::Gx2CommandStream stream;
+    stream.push(bind);
+    Core::Gfx::Gx2BufferSnapshots cache;
+    struct Held {
+            Core::Gfx::Gx2BufferSnapshot snapshot;
+            std::vector<std::uint8_t> expected;
+    };
+    std::vector<Held> held;
+    const auto capture = [&] {
+        cache.capture(stream, cpu->m_memory);
+        ASSERT_EQ(stream.bufferSnapshots().size(), 1u);
+        const auto &snapshot = std::as_const(stream).bufferSnapshots()[0];
+        ASSERT_EQ(snapshot.bytes, bytes + 16);
+        const auto *memory = cpu->m_memory.hostPtr(address, snapshot.bytes);
+        held.push_back({snapshot, {memory, memory + snapshot.bytes}});
+        for (const auto &[version, expected]: held)
+            EXPECT_EQ(std::memcmp(std::as_const(version.data).data(), expected.data(), expected.size()), 0);
+    };
+    ASSERT_NO_FATAL_FAILURE(capture());
+    fill(2 * 4096, 3 * 4096, 1000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    fill(0, 16, 2000);
+    fill(bytes - 8, bytes + 16, 3000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    held.erase(held.begin(), held.begin() + 2); // replay releases the two oldest versions
+    fill(3 * 4096 + 100, 3 * 4096 + 200, 4000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    held.clear();
+    fill(4096, 4096 + 4, 5000);
+    ASSERT_NO_FATAL_FAILURE(capture());
+    const auto version = held.back().snapshot.hash;
+    ASSERT_NO_FATAL_FAILURE(capture());
+    EXPECT_EQ(held.back().snapshot.hash, version); // unchanged memory keeps its version
+}
+
+TEST_F(Gx2CaptureTest, SubmittedBuffersLeaveThePreviousFramesStreamOutputToReplay)
+{
+    // The capture runs while replay may still write the previous frame's stream output.
+    constexpr std::uint32_t first = 0x28010000, second = 0x28020000, bytes = 64;
+    const auto output = [](std::uint32_t address) {
+        Core::Gfx::Gx2Command command{Core::Gfx::Gx2Cmd::SetStreamOutBuffer};
+        command.gpr[0] = 0;
+        const std::array<std::uint32_t, 8> buffer{bytes, address, 0, 0, 0, 0, 0, 0};
+        command.payload.assign(buffer.begin(), buffer.end());
+        return command;
+    };
+    Core::Gfx::Gx2BufferSnapshots cache;
+    Core::Gfx::Gx2CommandStream drawn, read, later;
+    drawn.push(output(first));
+    drawn.push(output(second)); // the state left behind no longer names the first buffer
+    cache.capture(drawn, cpu->m_memory);
+    Core::Gfx::Gx2Command bind{Core::Gfx::Gx2Cmd::SetAttribBuffer};
+    bind.gpr = {0, bytes, 16, first};
+    read.push(bind);
+    cache.capture(read, cpu->m_memory);
+    EXPECT_TRUE(read.bufferSnapshots().empty());
+    later.push(bind);
+    cache.capture(later, cpu->m_memory);
+    EXPECT_EQ(later.bufferSnapshots().size(), 1u); // replay is done with it: the CPU's bytes count again
+}
+
 TEST_F(Gx2CaptureTest, SubmittedBuffersDetectStoresWithoutWriteTracking)
 {
     constexpr std::uint32_t address = 0x28010000;
@@ -3053,6 +3127,179 @@ TEST_F(Gx2CaptureTest, EarlyDepthRejectsPointsAndTrianglesButPreservesDepthExpor
     }
 }
 
+TEST_F(Gx2CaptureTest, AlphaTestedDepthOnlyPassesWriteDepthOnlyWhereTheTestPasses)
+{
+    // Cut-out depth pre-passes (MK8's baby eye quads) disable color writes and rely on the alpha
+    // test to shape their depth. A color-only shader is dead without color writes, but its
+    // exported alpha still decides which pixels write depth.
+    using namespace Core::Gfx;
+    constexpr unsigned colorHeader = 0x28009000, depthHeader = 0x2800A000, colorImage = 0x28040000, depthImage = 0x28050000;
+    constexpr unsigned vsHeader = 0x28001000, psHeader = 0x28002000, vertices = 0x28010000;
+    const std::vector<std::uint32_t> vs{60u | (1u << 13) | (1u << 15), (0x27u << 23) | 0x688u, (2u << 13) | (2u << 15),
+                                        (0x28u << 23) | (1u << 21) | 0x688u};
+    const std::vector<std::uint32_t> ps{0, (0x28u << 23) | (1u << 21) | 0x688u}; // exports the interpolated color
+    const auto shader = [&](unsigned header, unsigned offset, unsigned ptr, const auto &words) {
+        for (unsigned off = 0; off < 0x200; off += 4)
+            cpu->m_memory.write<std::uint32_t>(header + off, 0);
+        cpu->m_memory.write<std::uint32_t>(header + offset, words.size() * 4);
+        cpu->m_memory.write<std::uint32_t>(header + offset + 4, ptr);
+        for (unsigned i = 0; i < words.size(); ++i)
+            cpu->m_memory.write<std::uint32_t>(ptr + i * 4, std::byteswap(words[i]));
+    };
+    shader(vsHeader, 0xD0, 0x28007000, vs);
+    shader(psHeader, 0xA4, 0x28008000, ps);
+    cpu->m_memory.write<std::uint32_t>(psHeader + 0x10, 1);
+    const auto record = [&](const char *name, std::initializer_list<unsigned> args) {
+        unsigned r = 3;
+        for (auto arg: args)
+            cpu->m_gpr[r++] = arg;
+        call(name);
+    };
+    const auto mesh = [&](unsigned base, float z, const std::array<float, 4> &value) {
+        const float positions[6][2] = {{-1, 1}, {1, 1}, {-1, -1}, {1, 1}, {1, -1}, {-1, -1}};
+        for (unsigned v = 0; v < 6; ++v) {
+            const std::array<float, 8> data{positions[v][0], positions[v][1], z, 1, value[0], value[1], value[2], value[3]};
+            for (unsigned c = 0; c < 8; ++c)
+                cpu->m_memory.write<std::uint32_t>(base + v * 32 + c * 4, std::bit_cast<std::uint32_t>(data[c]));
+        }
+    };
+    for (const bool alphaTest: {true, false}) {
+        SCOPED_TRACE(alphaTest);
+        gx2Stream().clear();
+        surface(colorHeader, colorImage, 256, 8, 8, 8, 1);
+        surface(depthHeader, depthImage, 10 * 8 * 4, 8, 8, 10, 0);
+        cpu->m_memory.write<std::uint32_t>(depthHeader + 0x14, 0x80E);
+        for (auto &f: cpu->m_fpr)
+            f = 0;
+        cpu->m_fpr[4] = 1;
+        cpu->m_fpr[5] = 1;
+        record("GX2ClearBuffersEx", {colorHeader, depthHeader, 0, 1});
+        record("GX2SetColorBuffer", {colorHeader, 0});
+        record("GX2SetDepthBuffer", {depthHeader});
+        cpu->m_fpr[1] = cpu->m_fpr[2] = cpu->m_fpr[5] = 0;
+        cpu->m_fpr[3] = cpu->m_fpr[4] = 8;
+        cpu->m_fpr[6] = 1;
+        record("GX2SetViewport", {});
+        record("GX2SetScissor", {0, 0, 8, 8});
+        Gx2Command fetch{Gx2Cmd::SetFetchShader};
+        fetch.payload = {0, 0, 0, 0x813, 0, 0, 0x00010203, 3, 1, 0, 16, 0x813, 0, 0, 0x00010203, 3};
+        gx2Stream().push(fetch);
+        record("GX2SetVertexShader", {vsHeader});
+        record("GX2SetPixelShader", {psHeader});
+        record("GX2SetDepthOnlyControl", {1, 1, 1}); // LESS, write
+        // Depth-only pre-pass at window depth .5 exporting alpha 0.
+        record("GX2SetColorControl", {0xCC, 0, 0, 0});
+        cpu->m_fpr[1] = .5;
+        record("GX2SetAlphaTest", {alphaTest ? 1u : 0u, 4}); // GREATER .5
+        record("GX2SetAttribBuffer", {0, 6 * 32, 32, vertices});
+        record("GX2DrawEx", {4, 6, 0, 1});
+        // Visible red quad behind it, at window depth .75.
+        record("GX2SetColorControl", {0xCC, 0, 0, 1});
+        record("GX2SetAlphaTest", {0, 7});
+        record("GX2SetAttribBuffer", {0, 6 * 32, 32, vertices + 0x200});
+        record("GX2DrawEx", {4, 6, 0, 1});
+        record("GX2CopyColorBufferToScanBuffer", {colorHeader, 1});
+        gx2Stream().push(Gx2Command{Gx2Cmd::SwapScanBuffers});
+        mesh(vertices, 0, {0, 1, 0, 0});
+        mesh(vertices + 0x200, .5f, {1, 0, 0, 1});
+        Gx2Replayer reference, native;
+        std::shared_ptr<VulkanRasterBackend> backend;
+        if (std::getenv("WEMU_TEST_VULKAN") && SpirvCompiler::available()) {
+            backend = std::make_shared<VulkanRasterBackend>(true, true);
+            native.setRasterBackend(backend);
+        }
+        reference.replay(gx2Stream(), &cpu->m_memory);
+        native.replay(gx2Stream(), &cpu->m_memory);
+        const auto center = scanOffset(4, 4, 8, 8);
+        ASSERT_GT(reference.framebuffer().size(), center + 3);
+        // Failing pixels leave the cleared depth, so the red quad shows; without the test the
+        // pre-pass occludes it.
+        EXPECT_EQ(reference.framebuffer()[center], alphaTest ? 255u : 0u);
+        EXPECT_EQ(native.framebuffer(), reference.framebuffer());
+    }
+}
+
+TEST_F(Gx2CaptureTest, ColorExportsFillTheTargetsEnabledInTheShaderMask)
+{
+    // Latte hands the i-th color export to the i-th render target with a non-zero CB_SHADER_MASK
+    // nibble. MK8's G-buffer shaders export one color with the mask 0xF0: it is the normal written
+    // to target 1, while target 0 stays bound with its channels masked.
+    using namespace Core::Gfx;
+    constexpr unsigned firstHeader = 0x28009000, secondHeader = 0x2800A000, firstImage = 0x28040000, secondImage = 0x28050000;
+    constexpr unsigned vsHeader = 0x28001000, psHeader = 0x28002000, vertices = 0x28010000;
+    const std::vector<std::uint32_t> vs{60u | (1u << 13) | (1u << 15), (0x27u << 23) | 0x688u, (2u << 13) | (2u << 15),
+                                        (0x28u << 23) | (1u << 21) | 0x688u};
+    const std::vector<std::uint32_t> ps{0, (0x28u << 23) | (1u << 21) | 0x688u}; // exports the interpolated color
+    const auto shader = [&](unsigned header, unsigned offset, unsigned ptr, const auto &words) {
+        for (unsigned off = 0; off < 0x200; off += 4)
+            cpu->m_memory.write<std::uint32_t>(header + off, 0);
+        cpu->m_memory.write<std::uint32_t>(header + offset, words.size() * 4);
+        cpu->m_memory.write<std::uint32_t>(header + offset + 4, ptr);
+        for (unsigned i = 0; i < words.size(); ++i)
+            cpu->m_memory.write<std::uint32_t>(ptr + i * 4, std::byteswap(words[i]));
+    };
+    const auto record = [&](const char *name, std::initializer_list<unsigned> args) {
+        unsigned r = 3;
+        for (auto arg: args)
+            cpu->m_gpr[r++] = arg;
+        call(name);
+    };
+    const float positions[6][2] = {{-1, 1}, {1, 1}, {-1, -1}, {1, 1}, {1, -1}, {-1, -1}};
+    for (unsigned v = 0; v < 6; ++v) {
+        const std::array<float, 8> data{positions[v][0], positions[v][1], 0, 1, 0, 1, 0, 1};
+        for (unsigned c = 0; c < 8; ++c)
+            cpu->m_memory.write<std::uint32_t>(vertices + v * 32 + c * 4, std::bit_cast<std::uint32_t>(data[c]));
+    }
+    for (const unsigned shaderMask: {0xF0u, 0x0Fu}) {
+        SCOPED_TRACE(shaderMask);
+        gx2Stream().clear();
+        shader(vsHeader, 0xD0, 0x28007000, vs);
+        shader(psHeader, 0xA4, 0x28008000, ps);
+        cpu->m_memory.write<std::uint32_t>(psHeader + 0x10, 1);
+        cpu->m_memory.write<std::uint32_t>(psHeader + 0x94, shaderMask); // CB_SHADER_MASK
+        surface(firstHeader, firstImage, 256, 8, 8, 8, 1);
+        surface(secondHeader, secondImage, 256, 8, 8, 8, 1);
+        for (auto &f: cpu->m_fpr)
+            f = 0;
+        cpu->m_fpr[4] = 1;
+        record("GX2ClearColor", {firstHeader});
+        record("GX2ClearColor", {secondHeader});
+        record("GX2SetColorBuffer", {firstHeader, 0});
+        record("GX2SetColorBuffer", {secondHeader, 1});
+        cpu->m_fpr[1] = cpu->m_fpr[2] = cpu->m_fpr[5] = 0;
+        cpu->m_fpr[3] = cpu->m_fpr[4] = 8;
+        cpu->m_fpr[6] = 1;
+        record("GX2SetViewport", {});
+        record("GX2SetScissor", {0, 0, 8, 8});
+        Gx2Command fetch{Gx2Cmd::SetFetchShader};
+        fetch.payload = {0, 0, 0, 0x813, 0, 0, 0x00010203, 3, 1, 0, 16, 0x813, 0, 0, 0x00010203, 3};
+        gx2Stream().push(fetch);
+        record("GX2SetVertexShader", {vsHeader});
+        record("GX2SetPixelShader", {psHeader});
+        record("GX2SetDepthOnlyControl", {0, 0, 7});
+        record("GX2SetColorControl", {0xCC, 0, 0, 1});
+        // Target 0 is masked: only the shader mask decides whether the export reaches target 1.
+        record("GX2SetTargetChannelMasks", {0, 0xF, 0, 0, 0, 0, 0, 0});
+        record("GX2SetAttribBuffer", {0, 6 * 32, 32, vertices});
+        record("GX2DrawEx", {4, 6, 0, 1});
+        record("GX2CopyColorBufferToScanBuffer", {secondHeader, 1});
+        gx2Stream().push(Gx2Command{Gx2Cmd::SwapScanBuffers});
+        Gx2Replayer reference, native;
+        std::shared_ptr<VulkanRasterBackend> backend;
+        if (std::getenv("WEMU_TEST_VULKAN") && SpirvCompiler::available()) {
+            backend = std::make_shared<VulkanRasterBackend>(true, true);
+            native.setRasterBackend(backend);
+        }
+        reference.replay(gx2Stream(), &cpu->m_memory);
+        native.replay(gx2Stream(), &cpu->m_memory);
+        const auto center = scanOffset(4, 4, 8, 8);
+        ASSERT_GT(reference.framebuffer().size(), center + 3);
+        // Green in target 1 only when the mask routes the single export there.
+        EXPECT_EQ(reference.framebuffer()[center + 1], shaderMask == 0xF0 ? 255u : 0u);
+        EXPECT_EQ(native.framebuffer(), reference.framebuffer());
+    }
+}
+
 TEST_F(Gx2CaptureTest, DepthClearDescriptorsAndControlRegistersAreCapturedAtCallTime)
 {
     using namespace Core::Gfx;
@@ -3266,6 +3513,8 @@ TEST_F(Gx2CaptureTest, IndexedPointsPreserveHdrFloatTargetsThroughVertexTextureS
             // the later contents of the reused guest buffer.
             auto blockPs = scaledPs;
             blockPs[0] |= (3u << 22) | (1u << 30);
+            for (unsigned off = 0; off < 0x200; off += 4) // earlier tests fill this memory
+                cpu->m_memory.write<unsigned>(0x28013000 + off, 0);
             cpu->m_memory.write<unsigned>(0x28013010, 1);
             cpu->m_memory.write<unsigned>(0x28013014, 7);
             shader(0x28013000, 0xA4, 0x28014000, blockPs);

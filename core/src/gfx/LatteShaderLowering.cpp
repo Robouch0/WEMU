@@ -13,20 +13,21 @@
 namespace Core::Gfx::Latte {
     std::shared_ptr<const FragmentShader> FragmentShaderCache::get(const std::vector<std::uint32_t> &words,
                                                                    std::span<const TextureType> resourceTypes, bool onlyColorZero,
-                                                                   unsigned colorExport, unsigned positionRegister)
+                                                                   unsigned colorExport, unsigned positionRegister, unsigned frontFace,
+                                                                   unsigned linearInputs)
     {
         // Missing resource types default to 2D, so trailing defaults are equivalent.
         while (!resourceTypes.empty() && resourceTypes.back() == TextureType::TwoD)
             resourceTypes = resourceTypes.first(resourceTypes.size() - 1);
-        if (const auto found = m_entries.find(KeyView{words, resourceTypes, onlyColorZero, colorExport, positionRegister});
+        if (const auto found = m_entries.find(KeyView{words, resourceTypes, onlyColorZero, colorExport, positionRegister, frontFace, linearInputs});
             found != m_entries.end()) {
             ++m_hits;
             return found->second;
         }
         ++m_misses;
-        Key key{words, {resourceTypes.begin(), resourceTypes.end()}, onlyColorZero, colorExport, positionRegister};
+        Key key{words, {resourceTypes.begin(), resourceTypes.end()}, onlyColorZero, colorExport, positionRegister, frontFace, linearInputs};
         auto shader = std::make_shared<const FragmentShader>(
-                lowerFragmentShader(*decodeProgram(words), resourceTypes, onlyColorZero, colorExport, positionRegister));
+                lowerFragmentShader(*decodeProgram(words), resourceTypes, onlyColorZero, colorExport, positionRegister, frontFace, linearInputs));
         constexpr std::size_t maxBytes = std::size_t{256} * 1024 * 1024;
         const auto bytes = words.size() * sizeof(std::uint32_t) + resourceTypes.size() * sizeof(TextureType) + shader->source.size() +
                            shader->error.size() + shader->textures.size() * sizeof(TextureBinding);
@@ -195,6 +196,56 @@ namespace Core::Gfx::Latte {
                     return std::format("u.c[{}][{}]", index, src.chan);
                 }
         };
+        // Previous-result registers: PV channels 0-3 and PS (slot 4). Every ALU slot writes one; only
+        // later groups read them, so a write is emitted only while some later read can still see it.
+        using ResultSlots = std::array<bool, 5>;
+        bool predicated(const AluInst &in) { return in.predSel == 2 || in.predSel == 3; }
+        unsigned resultSlot(const AluInst &in) { return in.scalarSlot ? 4u : in.dstChan; }
+        ResultSlots previousResultReads(const std::vector<AluInst> &group)
+        {
+            ResultSlots reads{};
+            for (const auto &in: group)
+                for (unsigned operand = 0; operand < (in.op3 ? 3u : 2u); ++operand)
+                    if (in.src[operand].sel == SRC_PV && in.src[operand].chan < 4)
+                        reads[in.src[operand].chan] = true;
+                    else if (in.src[operand].sel == SRC_PS)
+                        reads[4] = true;
+            return reads;
+        }
+        // Results a clause can leave for another clause (or its own next iteration): reads that come
+        // before any unconditional write in their clause.
+        ResultSlots externalResultReads(const Program &program)
+        {
+            ResultSlots external{};
+            for (const auto &[key, groups]: program.clauses) {
+                ResultSlots written{};
+                for (const auto &group: groups) {
+                    const auto reads = previousResultReads(group);
+                    for (unsigned slot = 0; slot < 5; ++slot)
+                        external[slot] |= reads[slot] && !written[slot];
+                    for (const auto &in: group)
+                        written[resultSlot(in)] |= !predicated(in);
+                }
+            }
+            return external;
+        }
+        // Per group of a clause: which previous-result writes some later read can observe.
+        std::vector<ResultSlots> liveResultWrites(const std::vector<std::vector<AluInst>> &groups, const ResultSlots &external)
+        {
+            std::vector<ResultSlots> live(groups.size());
+            auto after = external;
+            for (std::size_t g = groups.size(); g-- > 0;) {
+                live[g] = after;
+                for (const auto &in: groups[g])
+                    if (!predicated(in))
+                        after[resultSlot(in)] = false;
+                const auto reads = previousResultReads(groups[g]);
+                for (unsigned slot = 0; slot < 5; ++slot)
+                    after[slot] |= reads[slot];
+            }
+            return live;
+        }
+
         std::string source(const Src &s, const AluInst &instruction, LoweringConstants &constants)
         {
             if (s.chan > 3)
@@ -525,12 +576,158 @@ namespace Core::Gfx::Latte {
                 return "1.0";
             throw std::runtime_error("unsupported component selector");
         }
+
+        // The 16 interpolated values travel as separate variables at locations 0..15, not as one array,
+        // so each fragment input can carry its own interpolation qualifier.
+        std::string interfaceVariables(std::string_view direction, unsigned linearInputs = 0)
+        {
+            std::string declarations;
+            for (unsigned i = 0; i < 16; ++i)
+                declarations += std::format("layout(location={}) {}{} vec4 fragmentInput{};\n", i, linearInputs >> i & 1 ? "noperspective " : "",
+                                            direction, i);
+            return declarations;
+        }
+
+        std::string interfaceCopies()
+        {
+            std::string copies;
+            for (unsigned i = 0; i < 16; ++i)
+                copies += std::format("    fragmentInput{}=inputs[{}];\n", i, i);
+            return copies;
+        }
+
+        // A forward JUMP or ELSE skips clauses only for lanes whose execute mask is off. The GPU
+        // jumps only when the whole wavefront is off and otherwise runs the clauses masked, so
+        // for compiler-generated code falling through is equivalent. This proves it per jump on
+        // a lane's symbolic mask and stack: falling through, the lane stays inactive at every
+        // clause before the target, and the jumping and falling lanes reach the same mask and
+        // stack before anything reads them. Programs that pass are emitted without skip guards,
+        // which drivers compile several times faster in long vertex programs.
+        bool jumpsFallThrough(const std::vector<std::uint32_t> &words)
+        {
+            struct Op {
+                    enum Kind : std::uint8_t { Guarded, Opaque, Alu, Jump, Else, Push, Pop } kind;
+                    unsigned aluKind{}, target{}, count{};
+            };
+            std::vector<Op> ops;
+            bool jumps = false;
+            for (std::size_t cf = 0; cf + 1 < words.size(); cf += 2) {
+                const auto w0 = words[cf], w1 = words[cf + 1];
+                if (isAluClause(w1)) {
+                    ops.push_back({Op::Alu, cfAluInst(w1)});
+                    continue;
+                }
+                const auto op = cfInst(w1);
+                if (op == 0x0A || op == 0x0D) {
+                    ops.push_back({op == 0x0A ? Op::Jump : Op::Else, 0, w0, w1 & 7u});
+                    jumps = true;
+                } else if (op == 0x0B)
+                    ops.push_back({Op::Push});
+                else if (op == 0x0E)
+                    ops.push_back({Op::Pop, 0, 0, w1 & 7u});
+                else if (op == CF_TEX || op == CF_VTX || op == CF_VTX_TC || op == CF_EXP || op == CF_EXP_DONE)
+                    ops.push_back({Op::Guarded}); // emitted under if(laneActive)
+                else
+                    ops.push_back({Op::Opaque});
+                if (cfEop(w1) || op == CF_RETURN)
+                    break;
+            }
+            if (!jumps)
+                return true;
+            // Mask values: kTrue, kFalse, or the unknown stack entry k >= 0 of the state at the jump.
+            constexpr int kTrue = -1, kFalse = -2;
+            struct Lane {
+                    int active{};
+                    std::vector<int> stack;
+                    bool operator==(const Lane &) const = default;
+            };
+            const auto invert = [](Lane &lane) {
+                // laneActive=activeStack[depth-1]&&!laneActive
+                if (lane.stack.empty() || (lane.active != kTrue && lane.active != kFalse))
+                    return false;
+                lane.active = lane.active == kTrue ? kFalse : lane.stack.back();
+                return true;
+            };
+            const auto pop = [](Lane &lane, unsigned count) {
+                if (count > lane.stack.size())
+                    return false;
+                if (count) {
+                    lane.active = lane.stack[lane.stack.size() - count];
+                    lane.stack.resize(lane.stack.size() - count);
+                }
+                return true;
+            };
+            // Applies a clause's stack effects as emitted without jumps. Guarded and ALU clauses
+            // read the mask on entry (a push before the ALU body leaves it unchanged).
+            const auto step = [&](Lane &lane, const Op &op) {
+                switch (op.kind) {
+                    case Op::Alu:
+                        if (op.aluKind == 9)
+                            lane.stack.push_back(lane.active);
+                        if (op.aluKind == 10 || op.aluKind == 11)
+                            return pop(lane, op.aluKind - 9);
+                        return op.aluKind != 15 || invert(lane);
+                    case Op::Push:
+                        lane.stack.push_back(lane.active);
+                        return true;
+                    case Op::Pop:
+                        return pop(lane, op.count);
+                    case Op::Else:
+                        return invert(lane);
+                    default:
+                        return true;
+                }
+            };
+            std::vector<unsigned> depths; // stack depth entering each clause
+            unsigned depth = 0;
+            for (const auto &op: ops) {
+                depths.push_back(depth);
+                const unsigned pushes = op.kind == Op::Push || (op.kind == Op::Alu && op.aluKind == 9);
+                const unsigned pops = op.kind == Op::Pop                                             ? op.count
+                                      : op.kind == Op::Alu && (op.aluKind == 10 || op.aluKind == 11) ? op.aluKind - 9
+                                                                                                     : 0;
+                if (depth + pushes < pops || ((op.kind == Op::Else || (op.kind == Op::Alu && op.aluKind == 15)) && !depth))
+                    return false;
+                depth = depth + pushes - pops;
+            }
+            for (std::size_t at = 0; at < ops.size(); ++at) {
+                const auto &op = ops[at];
+                if (op.kind != Op::Jump && op.kind != Op::Else)
+                    continue;
+                depth = depths[at];
+                if (op.target <= at || op.target >= ops.size() || op.count > depth || depths[op.target] != depth - op.count)
+                    return false;
+                Lane falling;
+                for (unsigned k = 0; k < depth; ++k)
+                    falling.stack.push_back(int(k));
+                // JUMP is taken by inactive lanes, ELSE by active ones; both may pop on the way.
+                Lane jumping = falling;
+                jumping.active = op.count ? jumping.stack[depth - op.count] : op.kind == Op::Jump ? kFalse : kTrue;
+                jumping.stack.resize(depth - op.count);
+                // Falling through, the JUMP's lane stays inactive and the ELSE turns the active lane off.
+                falling.active = kFalse;
+                for (auto skipped = at + 1; skipped < op.target; ++skipped) {
+                    const auto kind = ops[skipped].kind;
+                    if (kind == Op::Opaque || ((kind == Op::Guarded || kind == Op::Alu) && falling.active != kFalse) || !step(falling, ops[skipped]))
+                        return false;
+                }
+                // From the target on both lanes run the same clauses: only stack moves may come
+                // before they agree. Paths that never agree are never read again.
+                for (auto next = std::size_t(op.target); next < ops.size() && jumping != falling; ++next) {
+                    const auto kind = ops[next].kind;
+                    if ((kind != Op::Push && kind != Op::Pop) || !step(jumping, ops[next]) || !step(falling, ops[next]))
+                        return false;
+                }
+            }
+            return true;
+        }
     } // namespace
 
     static FragmentShader lowerShader(const Program &program, std::span<const TextureType> resourceTypes, bool vertexStage,
                                       bool onlyColorZero = false, unsigned colorExport = 0, unsigned bufferWindow = 0,
                                       const UniformBufferWindows &bufferWindows = {}, const std::array<unsigned, 4> *streamStrides = nullptr,
-                                      unsigned positionRegister = 32, bool scalarReference = false, std::span<const unsigned> colorSlots = {})
+                                      unsigned positionRegister = 32, bool scalarReference = false, std::span<const unsigned> colorSlots = {},
+                                      unsigned frontFace = 0, unsigned linearInputs = 0)
     {
         FragmentShader result;
         result.scalarReference = scalarReference;
@@ -556,12 +753,19 @@ namespace Core::Gfx::Latte {
                 body += streamStrides
                                 ? std::format("r[{}]={}u<dispatch.inputs ? attributes.values[vertex*dispatch.inputs+{}u] : vec4(0.0);\n", i + 1, i, i)
                         : vertexStage ? std::format("r[{}]=attributes[{}];\n", i + 1, i)
-                                      : std::format("r[{}]=inputs[{}];\n", i, i);
+                                      : std::format("r[{}]=fragmentInput{};\n", i, i);
             if (!vertexStage && positionRegister < 32)
                 body += std::format("r[{}]=gl_FragCoord;\n", positionRegister);
+            // FRONT_FACE_ALL_BITS selects 0/1 integer bits; otherwise the sign tells the face (+1 front, -1 back).
+            const bool writesFrontFace = !vertexStage && (frontFace & 0x100);
+            const unsigned frontFaceRegister = (frontFace >> 12) & 31, frontFaceChannel = (frontFace >> 9) & 3;
+            if (writesFrontFace)
+                body += std::format("r[{}][{}]={};\n", frontFaceRegister, frontFaceChannel,
+                                    frontFace & 0x800 ? "uintBitsToFloat(gl_FrontFacing ? 1u : 0u)" : "(gl_FrontFacing ? 1.0 : -1.0)");
             if (vertexStage)
-                body += "vec4 position=vec4(0.0,0.0,0.0,1.0); vec4 parameters[32]; for(int i=0;i<32;++i) parameters[i]=vec4(0.0);\n";
-            body += "vec4 pv=vec4(0.0); float ps=0.0; float exportAlpha=1.0;\nbool pred=true,laneActive=true,wroteOutput=false,killed=false; bool activeStack[32]; uint "
+                body += "vec4 position=vec4(0.0,0.0,0.0,1.0);\n";
+            body += "vec4 pv=vec4(0.0); float ps=0.0; float exportAlpha=1.0;\nbool pred=true,laneActive=true,wroteOutput=false,killed=false; bool "
+                    "activeStack[32]; uint "
                     "pc=0u;\n";
             bool exported = false, terminated = false, ignoredColorExports = false;
             bool terminalUnconditionalColor = false;
@@ -575,6 +779,8 @@ namespace Core::Gfx::Latte {
             UniformValues uniformValues(vertexStage);
             if (!vertexStage && positionRegister < 32)
                 uniformValues.registers[positionRegister].fill(false);
+            if (writesFrontFace)
+                uniformValues.registers[frontFaceRegister][frontFaceChannel] = false;
             std::map<unsigned, UniformValues> incomingUniformValues;
             bool maskUniform = true, allActive = true;
             bool varyingControlSeen = false;
@@ -593,11 +799,14 @@ namespace Core::Gfx::Latte {
             std::vector<OpenLoop> loops;
             std::vector<std::pair<unsigned, unsigned>> loopRanges, jumpEdges;
             bool hasLoops = false;
+            const auto externalResults = externalResultReads(program);
             for (std::size_t cf = 0; cf + 1 < words.size(); cf += 2) {
                 hasLoops |= !isAluClause(words[cf + 1]) && cfInst(words[cf + 1]) >= 4 && cfInst(words[cf + 1]) <= 9;
                 if ((!isAluClause(words[cf + 1]) && cfEop(words[cf + 1])) || (!isAluClause(words[cf + 1]) && cfInst(words[cf + 1]) == CF_RETURN))
                     break;
             }
+            // The jumps of a loop's CONTINUE need the pc dispatch.
+            const bool fallThrough = !hasLoops && jumpsFallThrough(words);
             // R0.x holds the vertex index and R0.w the instance index until their first
             // unconditional overwrite. Look for them as sources in the code emitted since `begin`.
             std::size_t clauseStart = body.size();
@@ -626,7 +835,7 @@ namespace Core::Gfx::Latte {
                 if (const auto incoming = incomingUniformValues.find(cf / 2); incoming != incomingUniformValues.end())
                     uniformValues.merge(incoming->second);
                 entryDepth.push_back(depth);
-                body += std::format("if(pc<={}u) {{\n", cf / 2);
+                body += fallThrough ? std::string("{\n") : std::format("if(pc<={}u) {{\n", cf / 2);
                 const auto push = [&] {
                     maskedControl = true;
                     if (depth == 32)
@@ -672,7 +881,9 @@ namespace Core::Gfx::Latte {
                     if (kind == 13 || kind == 14)
                         body += "bool entered=laneActive;\n";
                     body += "if(laneActive) { ivec4 ar=ivec4(0);\n";
-                    for (const auto &group: it->second) {
+                    const auto liveResults = liveResultWrites(it->second, externalResults);
+                    for (std::size_t groupIndex = 0; groupIndex < it->second.size(); ++groupIndex) {
+                        const auto &group = it->second[groupIndex];
                         const bool noPendingJump =
                                 std::none_of(jumpTargets.begin(), jumpTargets.end(), [&](const auto &target) { return target.first > cf / 2; });
                         const bool unconditional = depth == 0 && noPendingJump && !rootMaskChanged;
@@ -686,7 +897,10 @@ namespace Core::Gfx::Latte {
                             }
                         }
                         const auto groupStart = body.size();
-                        body += "{ bool nextPred=pred, nextActive=laneActive;\n";
+                        // Predicate and mask updates commit after the whole group; groups without any skip that.
+                        const bool updatesControl =
+                                std::any_of(group.begin(), group.end(), [](const auto &in) { return !in.op3 && (in.raw1 & 12u); });
+                        body += updatesControl ? "{ bool nextPred=pred, nextActive=laneActive;\n" : "{\n";
                         const bool dotGroup = !group.empty() && !group[0].op3 && (group[0].op == OP2_DOT4 || group[0].op == OP2_DOT4_IEEE);
                         const bool cubeGroup = std::any_of(group.begin(), group.end(), [](const auto &in) { return !in.op3 && in.op == OP2_CUBE; });
                         if (cubeGroup) {
@@ -731,7 +945,8 @@ namespace Core::Gfx::Latte {
                                 throw std::runtime_error("whole-quad ALU mask updates require quad execution");
                             for (unsigned operand = 0; operand < (in.op3 ? 3u : 2u); ++operand)
                                 wholeQuadWrites.read(in.src[operand], depth);
-                            body += std::format("bool e{}={};\n", i, in.predSel == 2 ? "!pred" : in.predSel == 3 ? "pred" : "true");
+                            if (predicated(in))
+                                body += std::format("bool e{}={};\n", i, in.predSel == 2 ? "!pred" : "pred");
                             const auto condition = predicateCondition(in, constants);
                             if (!condition.empty())
                                 body += std::format("bool p{}={};\n", i, condition);
@@ -761,7 +976,8 @@ namespace Core::Gfx::Latte {
                                 nextMaskUniform = nextMaskUniform && uniformResults[i] && (!in.predSel || groupPredicateUniform);
                                 nextAllActive = false;
                             }
-                            body += std::format("if(e{}) {{\n", i);
+                            if (predicated(in))
+                                body += std::format("if(e{}) {{\n", i);
                             if (!in.op3 && (in.raw1 & 8u))
                                 body += std::format("nextPred=p{};\n", i);
                             if (!in.op3 && (in.raw1 & 4u))
@@ -783,14 +999,16 @@ namespace Core::Gfx::Latte {
                                 body += std::format("ar[{}]=floatBitsToInt(t{});\n", in.dstChan, i);
                                 constants.addressValid[in.dstChan] = true;
                             }
-                            body += in.scalarSlot ? std::format("ps=t{};\n", i) : std::format("pv[{}]=t{};\n", in.dstChan, i);
-                            body += "}\n";
+                            if (liveResults[groupIndex][resultSlot(in)])
+                                body += in.scalarSlot ? std::format("ps=t{};\n", i) : std::format("pv[{}]=t{};\n", in.dstChan, i);
+                            if (predicated(in))
+                                body += "}\n";
                         }
                         uniformValues.predicate = nextPredicateUniform;
                         maskUniform = nextMaskUniform;
                         varyingControlSeen |= !maskUniform;
                         allActive = nextAllActive;
-                        body += "pred=nextPred; laneActive=nextActive; }\n";
+                        body += updatesControl ? "pred=nextPred; laneActive=nextActive; }\n" : "}\n";
                     }
                     body += "}\n";
                     // ALU_CONTINUE/ALU_BREAK stand for PUSH, ALU, ELSE, CONTINUE/BREAK, POP: the
@@ -1091,7 +1309,7 @@ namespace Core::Gfx::Latte {
                         if ((w0 & ~word0Mask) || (w1 & ~word1Mask) || !((type == 1 && target == 60) || (type == 2 && target < 32)))
                             throw std::runtime_error("unsupported vertex export addressing or target");
                         const auto reg = std::format("r[{}]", (w0 >> 15) & 127);
-                        const auto dst = type == 1 ? std::string("position") : std::format("parameters[{}]", target);
+                        const auto dst = type == 1 ? std::string("position") : std::format("param{}", target);
                         bool writesComponent = false;
                         body += "if(laneActive) {\n";
                         for (unsigned channel = 0; channel < 4; ++channel) {
@@ -1192,13 +1410,18 @@ namespace Core::Gfx::Latte {
                             maskUniform = maskUniform && uniformMaskStack[depth - 1];
                             allActive = false;
                         }
-                        body += op == 0x0A ? "if(!laneActive) {\n" : "if(laneActive) {\n";
-                        if (count)
-                            body += std::format("laneActive=activeStack[{}];\n", depth - count);
-                        body += std::format("pc={}u;\n}}", w0);
-                        if (op == 0x0D)
-                            body += std::format(" else {{ laneActive=activeStack[{}]&&!laneActive; }}", depth - 1);
-                        body += "\n";
+                        if (fallThrough) {
+                            if (op == 0x0D)
+                                body += std::format("laneActive=activeStack[{}]&&!laneActive;\n", depth - 1);
+                        } else {
+                            body += op == 0x0A ? "if(!laneActive) {\n" : "if(laneActive) {\n";
+                            if (count)
+                                body += std::format("laneActive=activeStack[{}];\n", depth - count);
+                            body += std::format("pc={}u;\n}}", w0);
+                            if (op == 0x0D)
+                                body += std::format(" else {{ laneActive=activeStack[{}]&&!laneActive; }}", depth - 1);
+                            body += "\n";
+                        }
                     } else {
                         // R700 POP never jumps; its address field is ignored.
                         // Retain strict PUSH handling until its reconvergence fields are modeled.
@@ -1309,7 +1532,8 @@ namespace Core::Gfx::Latte {
                         result.uniforms.push_back({bank, index});
                 }
             }
-            result.source = "#version 450\nlayout(location=0) in vec4 inputs[16];\nlayout(location=0) out vec4 color;\n"
+            result.source = "#version 450\n" + interfaceVariables("in", linearInputs) +
+                            "layout(location=0) out vec4 color;\n"
                             "layout(set=0,binding=0,std140) uniform Constants { vec4 c[256]; vec4 borders[16]; vec4 sampling[16]; } u;\n"
                             "vec4 cubeReference(float x,float y,float z) { vec3 a=abs(vec3(x,y,z)); "
                             "if(a.z>=a.x && a.z>=a.y) return vec4(-y,z<0.0?-x:x,z*2.0,z<0.0?5.0:4.0); "
@@ -1325,10 +1549,12 @@ namespace Core::Gfx::Latte {
                             "vec4 srgbToLinear4(vec4 c) { return mix(c/12.92,pow((c+0.055)/1.055,vec4(2.4)),greaterThan(c,vec4(0.04045))); }\n"
                             "float minReference(float a,float b) { return isnan(a) ? b : isnan(b) ? a : min(a,b); }\n"
                             "float maxReference(float a,float b) { return isnan(a) ? b : isnan(b) ? a : max(a,b); }\n"
-                            "float roundEvenReference(float x) { if(isnan(x)||isinf(x)) return x; float v=roundEven(x); "
-                            "return v==0.0 ? uintBitsToFloat(floatBitsToUint(x)&2147483648u) : v; }\n"
-                            "float truncReference(float x) { if(isnan(x)||isinf(x)) return x; float v=trunc(x); "
-                            "return v==0.0 ? uintBitsToFloat(floatBitsToUint(x)&2147483648u) : v; }\n"
+                            // Selects, not early returns: every call is inlined, and drivers compile
+                            // the branches of a long vertex program noticeably slower.
+                            "float roundEvenReference(float x) { float v=roundEven(x); "
+                            "return isnan(x)||isinf(x) ? x : v==0.0 ? uintBitsToFloat(floatBitsToUint(x)&2147483648u) : v; }\n"
+                            "float truncReference(float x) { float v=trunc(x); "
+                            "return isnan(x)||isinf(x) ? x : v==0.0 ? uintBitsToFloat(floatBitsToUint(x)&2147483648u) : v; }\n"
                             "float sqrtReference(float x) { if(isnan(x)) return x; if(x<0.0) return uintBitsToFloat(2143289344u); "
                             "if(x==0.0||isinf(x)) return x; return sqrt(x); }\n"
                             "float logReference(float x) { if(isnan(x)) return x; if(x==0.0) return uintBitsToFloat(4286578688u); "
@@ -1350,14 +1576,14 @@ namespace Core::Gfx::Latte {
                 result.source.replace(
                         0, end,
                         std::format(
-                                "#version 450\nlayout(location=1) in vec4 attributes[16];\nlayout(location=0) out vec4 inputs[16];\n"
+                                "#version 450\nlayout(location=1) in vec4 attributes[16];\n{}"
                                 "layout(location=16) noperspective out float windowDepth;\n"
                                 "invariant gl_Position; precise gl_Position; precise windowDepth;\n"
                                 "layout(set=0,binding=17,std140) uniform Constants {{ vec4 c[256]; vec4 borders[16]; vec4 sampling[16]; "
                                 "vec4 k[{}]; }} u;\n"
                                 "layout(push_constant) uniform Viewport {{ vec2 scale; float depthEnabled; float unused; vec4 window; vec2 depth; "
                                 "layout(offset=48) ivec4 inputParams[4]; }} viewport;\n",
-                                kUniformVectors));
+                                interfaceVariables("out"), kUniformVectors));
             } else if (!result.uniforms.empty()) {
                 const auto end = result.source.find(" } u;");
                 result.source.insert(end, std::format(" vec4 k[{}];", kUniformVectors));
@@ -1496,6 +1722,19 @@ vec3 cubeDirectionReference(vec3 coord) {
                     for (const auto &instruction: group)
                         for (unsigned operand = 0; operand < (instruction.op3 ? 3u : 2u); ++operand)
                             dynamicGpr |= instruction.src[operand].rel && instruction.src[operand].sel < 128;
+            // One variable per exported parameter, not an array the interface copies index
+            // dynamically: drivers keep such arrays in memory and compile them much slower.
+            std::string parameterChoice;
+            if (vertexStage) {
+                std::string parameters;
+                for (unsigned target = 0; target < 32; ++target)
+                    if (result.parameterMask >> target & 1) {
+                        parameters += std::format("vec4 param{}=vec4(0.0);\n", target);
+                        parameterChoice += std::format("p=={} ? param{} : ", target, target);
+                    }
+                body.insert(body.find('\n') + 1, parameters);
+            }
+            parameterChoice += "vec4(0.0)";
             if (dynamicGpr)
                 body.insert(body.find('\n') + 1, "vec4 r[128]; for(int i=0;i<128;++i) r[i]=vec4(0.0);\n");
             else
@@ -1513,9 +1752,8 @@ vec3 cubeDirectionReference(vec3 coord) {
     vec2 screen=viewport.window.xy+(ndc*vec2(1.0,-1.0)+vec2(1.0))*viewport.window.zw;
     windowDepth=(viewport.depth.x+viewport.depth.y)*0.5+(position.z/divisor)*(viewport.depth.y-viewport.depth.x)*0.5;
     gl_Position=wroteOutput ? vec4((screen*viewport.scale-vec2(1.0))*divisor,viewport.depthEnabled!=0.0 ? windowDepth*divisor : 0.0,divisor) : vec4(2.0,2.0,2.0,1.0);
-    for(int i=0;i<16;++i) { int p=viewport.inputParams[i/4][i%4]; inputs[i]=p>=0 ? parameters[p] : vec4(0.0); }
-}
-)";
+    vec4 inputs[16]; for(int i=0;i<16;++i) { int p=viewport.inputParams[i/4][i%4]; inputs[i]=)" +
+                                 parameterChoice + "; }\n" + interfaceCopies() + "}\n";
             else
                 result.source += "if(!wroteOutput||killed) discard;\n}\n";
         } catch (const EscapedQuadWrite &error) {
@@ -1531,22 +1769,23 @@ vec3 cubeDirectionReference(vec3 coord) {
         return result;
     }
     FragmentShader lowerFragmentShader(const Program &program, std::span<const TextureType> resourceTypes, bool onlyColorZero, unsigned colorExport,
-                                       unsigned positionRegister)
+                                       unsigned positionRegister, unsigned frontFace, unsigned linearInputs)
     {
-        return lowerShader(program, resourceTypes, false, onlyColorZero, colorExport, 0, {}, nullptr, positionRegister);
+        return lowerShader(program, resourceTypes, false, onlyColorZero, colorExport, 0, {}, nullptr, positionRegister, false, {}, frontFace,
+                           linearInputs);
     }
     FragmentShader lowerReferenceColor(const Program &program, std::span<const TextureType> resourceTypes, unsigned colorExport,
-                                       unsigned positionRegister)
+                                       unsigned positionRegister, unsigned frontFace, unsigned linearInputs)
     {
         // The CPU interpreter executes ALU clauses on active lanes and samples
         // implicit textures at base LOD. Retain all other validation, including
         // the prohibition on whole-quad mask updates and divergent LOD queries.
-        return lowerShader(program, resourceTypes, false, true, colorExport, 0, {}, nullptr, positionRegister, true);
+        return lowerShader(program, resourceTypes, false, true, colorExport, 0, {}, nullptr, positionRegister, true, {}, frontFace, linearInputs);
     }
     FragmentShader lowerColorExports(const Program &program, std::span<const TextureType> resourceTypes, std::span<const unsigned> slots,
-                                     unsigned positionRegister, bool scalarReference)
+                                     unsigned positionRegister, bool scalarReference, unsigned frontFace, unsigned linearInputs)
     {
-        return lowerShader(program, resourceTypes, false, true, 0, 0, {}, nullptr, positionRegister, scalarReference, slots);
+        return lowerShader(program, resourceTypes, false, true, 0, 0, {}, nullptr, positionRegister, scalarReference, slots, frontFace, linearInputs);
     }
     VertexShader withVertexIndexAttribute(const VertexShader &shader, unsigned slot)
     {

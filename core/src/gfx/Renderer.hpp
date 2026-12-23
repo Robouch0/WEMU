@@ -305,7 +305,7 @@ class Renderer {
         std::vector<std::uint8_t> m_pauseBackground;
         std::uint32_t m_lastGameSlot{};
         bool m_haveGameFrame{}, m_pacingReady{};
-        Core::UI::FrameRate::Clock::time_point m_lastFlip{};
+        Core::UI::FrameRate::Clock::time_point m_lastFlip{}; // scheduled time of the last present
 
         Core::Gfx::GpuQuadRasterizer *m_gpuQuad = nullptr; // lazily created on first gpuBegin(); freed in cleanup()
         Core::Gfx::GpuRenderGraph *m_gpuGraph = nullptr; // lazily created on first gpuBeginFrame(); freed in cleanup()

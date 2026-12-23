@@ -3101,7 +3101,9 @@ TEST(LatteLoweringTest, GatherFootprintMatchesVulkan)
     // Send identical sample coordinates without raster interpolation. Some
     // hardware replaces NaN/Inf varyings before they reach the fragment stage.
     vertex.source.insert(vertex.source.find("out vec4 inputs"), "flat ");
-    fragment.source.insert(fragment.source.find("in vec4 inputs"), "flat ");
+    constexpr std::string_view input = "in vec4 fragmentInput";
+    for (auto at = fragment.source.find(input); at != std::string::npos; at = fragment.source.find(input, at + input.size() + 5))
+        fragment.source.insert(at, "flat ");
     ASSERT_TRUE(fragment) << fragment.error;
     ASSERT_TRUE(fragment.usesGather);
     ASSERT_TRUE(fragment.requiresBaseLevelOnly);
@@ -3452,6 +3454,35 @@ void main() {
     invalid = words;
     invalid[3] |= 1u << 8;
     EXPECT_FALSE(lowerFragmentShader(*decodeProgram(invalid))); // non-ACTIVE condition
+}
+
+TEST(LatteLoweringTest, JumpsThatOnlySkipInactiveLanesLowerWithoutSkipGuards)
+{
+    // if/else: the JUMP and the ELSE skip clauses only for lanes whose mask is off there, so
+    // falling through computes the same values and the clauses need no skip guards.
+    const auto structured = lowerFragmentShader(
+            *decodeProgram({6, 9u << 26, 3, 0x0Au << 23, 7, 8u << 26, 5, (0x0Du << 23) | 1u, 8, 10u << 26, 3u << 15,
+                            (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x80000000u | (1u << 13), (OP2_PRED_SETGT << 7) | 12u, 0x80000000u | SRC_1,
+                            (OP2_MOV << 7) | 16u | (3u << 21), 0x80000000u | SRC_1, (OP2_MOV << 7) | 16u | (3u << 21) | (1u << 29)}));
+    ASSERT_TRUE(structured) << structured.error;
+    EXPECT_EQ(structured.source.find("if(pc<="), std::string::npos);
+
+    // The JUMP skips a NOP, a clause the proof does not model: the guards stay.
+    const auto program =
+            decodeProgram({6, 9u << 26, 3, 0x0Au << 23, 0, 0, 7, 10u << 26, 3u << 15, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0, 0,
+                           0x80000000u | (1u << 13), (OP2_PRED_SETGT << 7) | 12u, 0x80000000u | SRC_1, (OP2_MOV << 7) | 16u | (3u << 21)});
+    const auto guarded = lowerFragmentShader(*program);
+    ASSERT_TRUE(guarded) << guarded.error;
+    EXPECT_NE(guarded.source.find("if(pc<="), std::string::npos);
+    for (bool condition: {false, true}) {
+        VulkanFragmentProbe::Inputs inputs{};
+        inputs[0][0] = condition ? 2.f : 0.f;
+        inputs[1][0] = 1.f;
+        const auto out = Core::Gfx::LatteVsInterp::runPixel(*program, inputs, nullptr, 0, {});
+        ASSERT_TRUE(out.colorValid);
+        EXPECT_EQ(out.color[0], condition ? 1.f : 0.f);
+        ASSERT_NO_FATAL_FAILURE(compareNativeControlFlow(*program, inputs, out.color));
+    }
 }
 
 TEST(LatteLoweringTest, AluElseAfterPreservesParentAndRunsBothBranchBodies)
@@ -3974,8 +4005,8 @@ TEST(VulkanPointsTest, AlphaTestDiscardsFragmentsBeforeTheyWrite)
     points[0].inputs[0] = {1.f, 0.f, 0.f, .25f};
     points[1].inputs[0] = {0.f, 1.f, 0.f, .75f};
     VulkanRasterBackend backend;
-    for (const auto [function, first, second]: {std::tuple{4u, false, true}, std::tuple{1u, true, false}, std::tuple{7u, true, true},
-                                                std::tuple{0u, false, false}}) {
+    for (const auto [function, first, second]:
+         {std::tuple{4u, false, true}, std::tuple{1u, true, false}, std::tuple{7u, true, true}, std::tuple{0u, false, false}}) {
         SCOPED_TRACE(std::format("function={}", function));
         std::vector<std::uint8_t> target(2 * 4, 9);
         RasterDraw draw{shader, points, {}, {}, target, 2, 1, 2, {0, 0, 2, 1}, 15, {}};
@@ -5316,6 +5347,27 @@ TEST(LatteLoweringTest, TruncConsumesScalarResultWithoutRegisterWrites)
         EXPECT_EQ(reference.color, (std::array{expected, 0.f, 0.f, 0.f}));
         ASSERT_NO_FATAL_FAILURE(compareNativeControlFlow(*program, inputs, reference.color));
     }
+}
+
+TEST(LatteLoweringTest, ForwardingAndPredicateBookkeepingAreOnlyEmittedWhenUsed)
+{
+    // SIN writes PS, TRUNC reads PS and writes PV.x, MOV reads PV.x. Only the next group reads each
+    // forwarding write, so the last PV write is dead, and no group is predicated or updates the
+    // predicate: their save/restore and execute flags would only bloat the driver's input.
+    const auto program = decodeProgram({2, (8u << 26) | (2u << 18), 3u << 15, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x80000000u, OP2_SIN << 7,
+                                        0x80000000u | SRC_PS, OP2_TRUNC << 7, 0x80000000u | SRC_PV, (OP2_MOV << 7) | 16u | (3u << 21)});
+    const auto fragment = lowerFragmentShader(*program);
+    ASSERT_TRUE(fragment) << fragment.error;
+    const auto count = [&](std::string_view text) {
+        std::size_t found = 0;
+        for (auto at = fragment.source.find(text); at != std::string::npos; at = fragment.source.find(text, at + 1))
+            ++found;
+        return found;
+    };
+    EXPECT_EQ(count("ps=t"), 1u);
+    EXPECT_EQ(count("pv[0]=t"), 1u);
+    EXPECT_EQ(count("nextPred"), 0u);
+    EXPECT_EQ(count("bool e"), 0u);
 }
 
 TEST(LatteLoweringTest, AddressFloorAndTruncHaveDistinctHardwareOpcodes)

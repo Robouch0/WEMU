@@ -794,14 +794,22 @@ namespace {
             const char *e = std::getenv("WEMU_ASYNC_REPLAY");
             return !e || e[0] != '0';
         }();
-        if (asyncReplay) {
-            if (!frameHost.worker)
-                frameHost.worker = std::make_unique<ReplayWorker>();
-            Core::Profile::Scope waiting(Core::Profile::Stage::GpuWait);
-            frameHost.worker->wait();
-        }
-        if (frameHost.replayer)
-            frameHost.replayer->syncLinearTargets(Core::Gfx::gx2Stream(), cpu.m_memory);
+        const auto finishReplay = [&] {
+            if (asyncReplay) {
+                if (!frameHost.worker)
+                    frameHost.worker = std::make_unique<ReplayWorker>();
+                Core::Profile::Scope waiting(Core::Profile::Stage::GpuWait);
+                frameHost.worker->wait();
+            }
+            if (frameHost.replayer)
+                frameHost.replayer->syncLinearTargets(Core::Gfx::gx2Stream(), cpu.m_memory);
+        };
+        // The snapshots below only read guest memory and write this frame's stream, so they are
+        // taken while the replay thread is still busy with the previous frame. The linear targets
+        // of earlier frames, for the titles that draw some, reach the memory before.
+        const bool snapshotsFirst = asyncReplay && frameHost.linearTargets.empty();
+        if (!snapshotsFirst)
+            finishReplay();
         static const bool snapshotBuffers = [] {
             const auto *setting = std::getenv("WEMU_FRAME_BUFFER_SNAPSHOTS");
             return !setting || setting[0] != '0';
@@ -866,6 +874,8 @@ namespace {
                     Utils::Log::debug("[GX2PROBE] Cannot inspect guest memory: {}", e.what());
                 }
             }
+        if (snapshotsFirst)
+            finishReplay();
         auto &host = hostReplayState();
         if (!host.replayer)
             host.replayer = std::make_unique<Core::Gfx::Gx2Replayer>();

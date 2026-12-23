@@ -88,6 +88,10 @@ namespace Core::Gfx::Latte {
     // sampler2DArray/samplerCubeArray pairs. Resource types specialize source and shader cache keys.
     // colorExport selects a direct guest color slot for an independent attachment
     // pass when onlyColorZero is true; it maps to native output location zero.
+    // frontFace holds the SPI_PS_IN_CONTROL_1 front-face fields (zero when disabled): the
+    // facing value is written to that GPR channel before the program runs.
+    // linearInputs has bit i set for inputs interpolated linearly in screen space (SPI_PS_INPUT_CNTL
+    // SEL_LINEAR) instead of perspective-correct.
     // Unsupported programs return no source. The renderer must also validate resource
     // dimensions/formats, interpolation, and pipeline state before native dispatch.
     // Whole-quad ALU is accepted when helper writes stay inside their mask or are
@@ -95,15 +99,16 @@ namespace Core::Gfx::Latte {
     // execute masks can retain live values across reconvergence. Varying escaping
     // values retain fallback; implicit consumers require derivative-free textures.
     FragmentShader lowerFragmentShader(const Program &program, std::span<const TextureType> resourceTypes = {}, bool onlyColorZero = false,
-                                       unsigned colorExport = 0, unsigned positionRegister = 32);
+                                       unsigned colorExport = 0, unsigned positionRegister = 32, unsigned frontFace = 0, unsigned linearInputs = 0);
     // Match the scalar interpreter for a single color export when whole-quad
     // execution or implicit derivatives prevent native replay.
     FragmentShader lowerReferenceColor(const Program &program, std::span<const TextureType> resourceTypes, unsigned colorExport,
-                                       unsigned positionRegister);
+                                       unsigned positionRegister, unsigned frontFace = 0, unsigned linearInputs = 0);
     // Every listed color slot at once, the n-th one at output location n: the passes
     // lowerFragmentShader(), or lowerReferenceColor(), would run one by one. Refused unless all exports share one lane mask.
-    [[nodiscard]] FragmentShader lowerColorExports(const Program &program, std::span<const TextureType> resourceTypes, std::span<const unsigned> slots,
-                                                   unsigned positionRegister = 32, bool scalarReference = false);
+    [[nodiscard]] FragmentShader lowerColorExports(const Program &program, std::span<const TextureType> resourceTypes,
+                                                   std::span<const unsigned> slots, unsigned positionRegister = 32, bool scalarReference = false,
+                                                   unsigned frontFace = 0, unsigned linearInputs = 0);
     struct VertexShader : FragmentShader {};
     using UniformBufferWindows = std::array<unsigned, 16>;
     // Compute form of an unmasked, uniform-buffer-only vertex stream-output pass.
@@ -134,7 +139,8 @@ namespace Core::Gfx::Latte {
             // re-lowers (and recompiles) every shader each frame.
             static constexpr std::size_t maxEntries = 4096;
             std::shared_ptr<const FragmentShader> get(const std::vector<std::uint32_t> &words, std::span<const TextureType> resourceTypes = {},
-                                                      bool onlyColorZero = false, unsigned colorExport = 0, unsigned positionRegister = 32);
+                                                      bool onlyColorZero = false, unsigned colorExport = 0, unsigned positionRegister = 32,
+                                                      unsigned frontFace = 0, unsigned linearInputs = 0);
             // Coverage/depth-effect proof, without requiring usable texture results.
             bool hasUnconditionalColorOnlyEffects(const std::vector<std::uint32_t> &words);
             std::size_t size() const { return m_entries.size(); }
@@ -148,6 +154,8 @@ namespace Core::Gfx::Latte {
                     bool onlyColorZero{};
                     unsigned colorExport{};
                     unsigned positionRegister{32};
+                    unsigned frontFace{};
+                    unsigned linearInputs{};
             };
             struct Key {
                     std::vector<std::uint32_t> words;
@@ -155,7 +163,9 @@ namespace Core::Gfx::Latte {
                     bool onlyColorZero{};
                     unsigned colorExport{};
                     unsigned positionRegister{32};
-                    operator KeyView() const { return {words, resourceTypes, onlyColorZero, colorExport, positionRegister}; }
+                    unsigned frontFace{};
+                    unsigned linearInputs{};
+                    operator KeyView() const { return {words, resourceTypes, onlyColorZero, colorExport, positionRegister, frontFace, linearInputs}; }
             };
             struct KeyHash {
                     using is_transparent = void;
@@ -165,7 +175,7 @@ namespace Core::Gfx::Latte {
                         for (const auto type: key.resourceTypes)
                             hash = hash * 31 + std::size_t(type);
                         return hash ^ (std::size_t(key.onlyColorZero) << 8) ^ (std::size_t(key.colorExport) << 16) ^
-                               (std::size_t(key.positionRegister) << 24);
+                               (std::size_t(key.positionRegister) << 24) ^ (std::size_t(key.frontFace) << 32) ^ (std::size_t(key.linearInputs) << 40);
                     }
             };
             struct KeyEqual {
@@ -173,7 +183,8 @@ namespace Core::Gfx::Latte {
                     bool operator()(const KeyView &a, const KeyView &b) const noexcept
                     {
                         return a.onlyColorZero == b.onlyColorZero && a.colorExport == b.colorExport && a.positionRegister == b.positionRegister &&
-                               std::ranges::equal(a.words, b.words) && std::ranges::equal(a.resourceTypes, b.resourceTypes);
+                               a.frontFace == b.frontFace && a.linearInputs == b.linearInputs && std::ranges::equal(a.words, b.words) &&
+                               std::ranges::equal(a.resourceTypes, b.resourceTypes);
                     }
             };
             std::unordered_map<Key, std::shared_ptr<const FragmentShader>, KeyHash, KeyEqual> m_entries;

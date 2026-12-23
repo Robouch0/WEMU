@@ -22,6 +22,11 @@ are requested.
   bookkeeping follow the interpreter block by block, so a compiled run takes
   the same preemption decisions. Spin-yield keeps a deadline (last block with
   stores + threshold) that store-less blocks compare against.
+- **Compiled once warm.** A block runs in the interpreter for its first 15
+  dispatches and is compiled at the 16th (`Interpreter::kCompileAfterVisits`).
+  Compiling a block costs about as much as interpreting it a hundred times, and
+  code that runs only a few times (the setup of a new move or effect) otherwise
+  arrived as bursts of thousands of compiles within one frame.
 - **Guest state stays in the `Interpreter`.** Generated code addresses `m_gpr`,
   `m_fpr`, `m_ps1`, CR, XER, LR, CTR, GQRs and FPSCR through `rbx`; HLE, the
   scheduler's context switches and diagnostics see the usual fields. The

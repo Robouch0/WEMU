@@ -7,6 +7,7 @@
 
 #include "CodeBuffer.hpp"
 
+#include <cstdlib>
 #include <initializer_list>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -48,7 +49,14 @@ namespace Core::Jit {
         auto *base = static_cast<std::uint8_t *>(reserve(code + data, near));
         if (!base)
             return;
-        if (mprotect(base, code, PROT_READ | PROT_EXEC) != 0) {
+        // Read/write/execute code (WEMU_JIT_WX=1 or a host refusing it: W^X, switched per compile)
+        // on huge pages: thousands of hot blocks span tens of megabytes, more than 4 KiB pages
+        // keep in the TLB, and changing protections would split huge pages again.
+        const char *wx = std::getenv("WEMU_JIT_WX");
+        m_writeExecute = !(wx && wx[0] == '1') && mprotect(base, code, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+        if (m_writeExecute) {
+            madvise(base, code, MADV_HUGEPAGE);
+        } else if (mprotect(base, code, PROT_READ | PROT_EXEC) != 0) {
             munmap(base, code + data);
             return;
         }
@@ -67,6 +75,8 @@ namespace Core::Jit {
 
     bool CodeBuffer::writable(const std::uint8_t *begin, const std::size_t bytes) noexcept
     {
+        if (m_writeExecute)
+            return true;
         const std::size_t page = pageSize();
         const auto offset = reinterpret_cast<std::uintptr_t>(begin) & (page - 1);
         const std::size_t length = (offset + bytes + page - 1) & ~(page - 1);
@@ -75,6 +85,8 @@ namespace Core::Jit {
 
     bool CodeBuffer::executable(const std::uint8_t *begin, const std::size_t bytes) noexcept
     {
+        if (m_writeExecute)
+            return true;
         const std::size_t page = pageSize();
         const auto offset = reinterpret_cast<std::uintptr_t>(begin) & (page - 1);
         const std::size_t length = (offset + bytes + page - 1) & ~(page - 1);
