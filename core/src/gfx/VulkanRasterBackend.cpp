@@ -376,12 +376,17 @@ namespace Core::Gfx {
                             thread.join();
                 }
                 // WEMU_PIPELINE_THREADS (0 compiles on the record thread only), else a quarter of
-                // the hardware threads, between 1 and 4.
+                // the hardware threads, between 1 and 4. On macOS the threads only wait for the
+                // system's compiler processes: half of the hardware threads, between 1 and 10.
                 static unsigned defaultThreads()
                 {
                     if (const char *configured = std::getenv("WEMU_PIPELINE_THREADS"))
                         return unsigned(std::min(16ul, std::strtoul(configured, nullptr, 10)));
+#ifdef __APPLE__
+                    return std::clamp(std::thread::hardware_concurrency() / 2, 1u, 10u);
+#else
                     return std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
+#endif
                 }
 
             private:
@@ -544,6 +549,12 @@ namespace Core::Gfx {
                 VkDevice device{};
                 VkQueue queue{};
                 VkPipelineCache pipelineCache{};
+                // MoltenVK translates and compiles a shader (70 ms on average) while it holds the lock
+                // of the pipeline cache the shader goes to: threads sharing one cache compile one
+                // shader at a time. With cacheLookups, pipelineCache only answers for the shaders it
+                // was loaded with. New ones go to one of these caches, which it takes in when stored.
+                bool cacheLookups{};
+                std::array<VkPipelineCache, 64> newShaderCaches{};
                 VkPhysicalDeviceProperties deviceProperties{};
                 std::uint32_t family{};
                 std::string deviceName;
@@ -655,12 +666,29 @@ namespace Core::Gfx {
                                                         unsigned(key.fused.size())};
                     return hashBytes(state.data(), state.size() * sizeof(unsigned), hash);
                 }
+                // Creates the pipeline through the shared cache, or through one of newShaderCaches when
+                // it lacks a shader. Pipelines with the same fragment shader use the same one.
+                VkResult createPipeline(const VkGraphicsPipelineCreateInfo &info, const SpirvModule &fragment, VkPipeline &pipeline)
+                {
+                    if (!cacheLookups)
+                        return vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline);
+                    auto lookup = info;
+                    lookup.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
+                    const auto result = vkCreateGraphicsPipelines(device, pipelineCache, 1, &lookup, nullptr, &pipeline);
+                    if (result != VK_PIPELINE_COMPILE_REQUIRED_EXT) {
+                        storedPipelineHits += result == VK_SUCCESS;
+                        return result;
+                    }
+                    const auto cache = newShaderCaches[(fragment.id * 0x9E3779B97F4A7C15ull) >> 32 & (newShaderCaches.size() - 1)];
+                    return vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, &pipeline);
+                }
                 // Creates the pipeline through a cache seeded with its stored driver binary, and
                 // stores the binary the driver produced when it differs (first run, new driver).
-                VkResult createStoredPipeline(const VkGraphicsPipelineCreateInfo &info, std::uint64_t blobKey, VkPipeline &pipeline)
+                VkResult createStoredPipeline(const VkGraphicsPipelineCreateInfo &info, const SpirvModule &fragment, std::uint64_t blobKey,
+                                              VkPipeline &pipeline)
                 {
                     if (!pipelineBlobs.enabled())
-                        return vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline);
+                        return createPipeline(info, fragment, pipeline);
                     const auto stored = pipelineBlobs.load(blobKey);
                     VkPipelineCacheCreateInfo seeded{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
                     seeded.initialDataSize = stored.size();
@@ -957,7 +985,7 @@ namespace Core::Gfx {
                     gp.pDepthStencilState = &depthState;
                     gp.layout = created.layout;
                     gp.renderPass = pass;
-                    check(createStoredPipeline(gp, pipelineBlobKey(key, *shaders[0], *shaders[1]), created.pipeline), "create pipeline");
+                    check(createStoredPipeline(gp, *shaders[1], pipelineBlobKey(key, *shaders[0], *shaders[1]), created.pipeline), "create pipeline");
                     for (auto module: modules)
                         vkDestroyShaderModule(device, module, nullptr);
                     ++pipelineCreations;
@@ -998,6 +1026,9 @@ namespace Core::Gfx {
                             storePipelineCache();
                         vkDestroyPipelineCache(device, pipelineCache, nullptr);
                     }
+                    for (const auto cache: newShaderCaches)
+                        if (cache)
+                            vkDestroyPipelineCache(device, cache, nullptr);
                     if (device)
                         vkDestroyDevice(device, nullptr);
                     if (instance)
@@ -1081,6 +1112,11 @@ namespace Core::Gfx {
                     di.pEnabledFeatures = &enabled;
                     std::vector<const char *> deviceExtensions;
                     Portability::enableSubset(physical, deviceExtensions);
+                    cacheLookups = Portability::enableCacheLookups(physical, deviceExtensions);
+                    VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT cacheControl{
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT, nullptr, VK_TRUE};
+                    if (cacheLookups)
+                        di.pNext = &cacheControl;
                     di.enabledExtensionCount = static_cast<std::uint32_t>(deviceExtensions.size());
                     di.ppEnabledExtensionNames = deviceExtensions.data();
                     check(vkCreateDevice(physical, &di, nullptr, &device), "create device");
@@ -1096,11 +1132,19 @@ namespace Core::Gfx {
                         cache.pInitialData = nullptr;
                         check(vkCreatePipelineCache(device, &cache, nullptr, &pipelineCache), "create pipeline cache");
                     }
+                    if (cacheLookups) {
+                        const VkPipelineCacheCreateInfo empty{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+                        for (auto &added: newShaderCaches)
+                            check(vkCreatePipelineCache(device, &empty, nullptr, &added), "create pipeline cache");
+                    }
                     if (const auto threads = PipelineCompiler::defaultThreads())
                         compiler = std::make_unique<PipelineCompiler>(threads);
                 }
                 void storePipelineCache() noexcept
                 {
+                    if (cacheLookups &&
+                        vkMergePipelineCaches(device, pipelineCache, std::uint32_t(newShaderCaches.size()), newShaderCaches.data()) != VK_SUCCESS)
+                        return;
                     std::size_t bytes = 0;
                     if (vkGetPipelineCacheData(device, pipelineCache, &bytes, nullptr) != VK_SUCCESS || !bytes)
                         return;

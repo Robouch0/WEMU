@@ -155,12 +155,9 @@ Reste à faire :
 - BotW est limité à la fois par le CPU invité (~22 à 28 ms par image) et par le
   replay (~26 à 30 ms) : passer nettement au-dessus de 30 FPS demande de traiter
   les deux ;
-- à-coups au premier passage d'un effet (voir « Fusion de `dev` » ci-dessous) : sous
-  MoltenVK, un seul verrou de cache couvre la traduction et la première moitié de la
-  compilation de chaque shader (`MVKPipelineCache::getShaderLibrary`), donc les threads de
-  compilation s'y attendent. Piste : chercher dans le cache commun sans compiler
-  (`VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT`), compiler dans un cache par
-  thread, puis fusionner ;
+- à-coups au premier passage d'un effet : un shader jamais vu prend ~70 ms à compiler, puis
+  ~45 ms pour son pipeline, et le thread d'enregistrement l'attend. Au premier lancement,
+  une course de MK8 en a encore une trentaine de plus de 100 ms (440 ms au pire) ;
 - textures sRGB lues par un vertex shader : pas décodées ;
 - 3 tests échouent toujours avec `WEMU_TEST_VULKAN=1` sous MoltenVK (deux sur les
   NaN, un sur les coins de cube) ;
@@ -178,6 +175,11 @@ Fusion de `dev` (23 décembre 2026, 24 commits, comparée à 125d463) :
 - tout premier lancement (macOS n'a jamais vu les shaders), MK8 conduit : gel au chargement
   du circuit 34,6 → 24,5 s, temps perdu en course 19,9 → 14,6 s, grâce aux pipelines
   compilés en parallèle (33,6 et 17,3 s avec `WEMU_PIPELINE_THREADS=0`) ;
+- puis, sous MoltenVK, shaders compilés sans se bloquer entre threads : son cache de
+  pipelines garde un verrou pendant la compilation (`MVKPipelineCache::getShaderLibrary`).
+  Le cache commun ne sert plus qu'aux shaders des sessions passées, les nouveaux vont dans
+  64 caches fusionnés à la sauvegarde. Premier lancement : gel de MK8 25 → 6 s, temps perdu
+  en course 14 → 10 s ; BotW jusqu'au lac, temps perdu 51 → 21 s, pire gel 10,9 → 2,3 s ;
 - les captures des buffers se font pendant le rendu de l'image précédente, sauf quand le
   jeu dessine dans des cibles linéaires : elles doivent d'abord arriver en mémoire ;
 - le cache de binaires de pipelines (`PipelineBlobStore`) reste éteint sur macOS, où

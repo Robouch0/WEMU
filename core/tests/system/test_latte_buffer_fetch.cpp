@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <optional>
 
 #include "gfx/ColorTarget.hpp"
 #include "gfx/LatteShaderLowering.hpp"
@@ -585,6 +586,46 @@ TEST(VulkanRasterTest, LaterBackendsReuseStoredPipelineBinaries)
     setenv("WEMU_PIPELINE_CACHE_DIR", previous.c_str(), 1);
     std::filesystem::remove_all(directory);
 }
+
+#ifdef __APPLE__
+TEST(VulkanRasterTest, LaterBackendsReuseTheShadersOfEarlierOnes)
+{
+    if (!std::getenv("WEMU_TEST_VULKAN"))
+        GTEST_SKIP();
+    auto directory = (std::filesystem::temp_directory_path() / "wemu-shaders-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+    const char *configured = std::getenv("WEMU_SHADER_CACHE_DIR");
+    const std::optional<std::string> previous = configured ? std::optional<std::string>(configured) : std::nullopt;
+    ASSERT_EQ(setenv("WEMU_SHADER_CACHE_DIR", directory.c_str(), 1), 0);
+    const auto shader = Latte::lowerFragmentShader(*Latte::decodeProgram({0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    ASSERT_TRUE(shader);
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {4, 0, {}}, {0, 4, {}}}};
+    for (auto &vertex: vertices)
+        vertex.inputs[0] = {0.25f, 0.5f, 1, 1};
+    const std::vector<std::uint8_t> target(64);
+    RasterDraw draw{shader, vertices, {}, {}, target, 4, 4, 4, {0, 0, 4, 4}, 15, {}};
+    std::vector<std::uint8_t> first;
+    for (unsigned run = 0; run < 2; ++run) {
+        SCOPED_TRACE(run);
+        VulkanRasterBackend backend;
+        draw.channelMask = 15;
+        const auto result = backend.render(draw);
+        ASSERT_TRUE(result) << backend.lastError();
+        if (run == 0)
+            first = result->rgba;
+        EXPECT_EQ(result->rgba, first);
+        draw.channelMask = 7; // another pipeline of the same shaders
+        ASSERT_TRUE(backend.render(draw)) << backend.lastError();
+        EXPECT_EQ(backend.pipelineCreations(), 2u);
+        EXPECT_EQ(backend.storedPipelineHits(), run * 2);
+    }
+    if (previous)
+        setenv("WEMU_SHADER_CACHE_DIR", previous->c_str(), 1);
+    else
+        unsetenv("WEMU_SHADER_CACHE_DIR");
+    std::filesystem::remove_all(directory);
+}
+#endif
 
 TEST(VulkanRasterTest, CulledFullscreenTrianglesPreservePreviousTarget)
 {

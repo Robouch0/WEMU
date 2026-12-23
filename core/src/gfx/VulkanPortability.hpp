@@ -51,15 +51,34 @@ namespace Core::Gfx::Portability {
         info.ppEnabledExtensionNames = extensions.data();
     }
 
-    // Adds VK_KHR_portability_subset when the physical device exposes it.
-    inline void enableSubset(VkPhysicalDevice device, std::vector<const char *> &extensions)
+    [[nodiscard]] inline std::vector<VkExtensionProperties> deviceExtensions(VkPhysicalDevice device)
     {
         std::uint32_t count = 0;
         vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr);
         std::vector<VkExtensionProperties> available(count);
         vkEnumerateDeviceExtensionProperties(device, nullptr, &count, available.data());
-        if (hasExtension(available, kSubset))
+        return available;
+    }
+
+    // Adds VK_KHR_portability_subset when the physical device exposes it.
+    inline void enableSubset(VkPhysicalDevice device, std::vector<const char *> &extensions)
+    {
+        if (hasExtension(deviceExtensions(device), kSubset))
             addOnce(extensions, kSubset);
+    }
+
+    // Lets pipeline creation answer "not in the cache" instead of compiling, where a use for it exists
+    // (see Context::createPipeline). Adds the extension and returns whether to enable the feature.
+    inline bool enableCacheLookups([[maybe_unused]] VkPhysicalDevice device, [[maybe_unused]] std::vector<const char *> &extensions)
+    {
+#ifdef __APPLE__
+        // Every driver with the extension has its feature.
+        if (hasExtension(deviceExtensions(device), VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME)) {
+            addOnce(extensions, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
+            return true;
+        }
+#endif
+        return false;
     }
 
 } // namespace Core::Gfx::Portability
