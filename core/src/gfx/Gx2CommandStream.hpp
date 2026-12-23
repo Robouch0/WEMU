@@ -160,6 +160,14 @@ namespace Core::Gfx {
         return type == Gx2Cmd::SetContextState || type == Gx2Cmd::SetStreamOutBuffer || type == Gx2Cmd::SetAttribBuffer ||
                type == Gx2Cmd::DrawIndexedEx;
     }
+    // Color targets laid out row by row: only those are meant to be read by the CPU.
+    constexpr bool isLinearTileMode(std::uint32_t mode) { return mode <= 1 || mode == 16; }
+    // The commands that select a linear color target to draw into or clear.
+    inline bool isLinearTargetCommand(const Gx2Command &command)
+    {
+        return (command.type == Gx2Cmd::SetColorBuffer || command.type == Gx2Cmd::ClearColor || command.type == Gx2Cmd::ClearBuffersEx) &&
+               command.payload.size() >= 16 && isLinearTileMode(command.payload[12]);
+    }
     // A uniform block's guest range: (address, size in words), the key of its frame-end snapshot.
     constexpr std::uint64_t uniformBlockKey(const Gx2Command &command)
     {
@@ -198,6 +206,8 @@ namespace Core::Gfx {
                         uniformBlocks.push_back(static_cast<std::uint32_t>(i));
                     if (isBufferCommand(commands[i].type))
                         bufferCommands.push_back(static_cast<std::uint32_t>(i));
+                    if (isLinearTargetCommand(commands[i]))
+                        linearTargets.push_back(static_cast<std::uint32_t>(i));
                 }
             }
             Gx2CommandList(const Gx2CommandList &) = delete; // runs point into this list
@@ -211,12 +221,22 @@ namespace Core::Gfx {
                 for (const auto &called: calls)
                     called->forEachUniformBlock(visit);
             }
+            // Every isLinearTargetCommand command it submits, like forEachUniformBlock.
+            template<typename Visit>
+            void forEachLinearTarget(Visit &&visit) const
+            {
+                for (const auto index: linearTargets)
+                    visit(commands[index]);
+                for (const auto &called: calls)
+                    called->forEachLinearTarget(visit);
+            }
 
             std::vector<Gx2Command> commands; // its own commands
             std::vector<Gx2CommandRun> runs;
             std::vector<std::shared_ptr<const Gx2CommandList>> calls;
             std::vector<std::uint32_t> uniformBlocks; // indices of its own uniform-block bindings
             std::vector<std::uint32_t> bufferCommands; // indices of its own isBufferCommand commands, ascending
+            std::vector<std::uint32_t> linearTargets; // indices of its own isLinearTargetCommand commands
             std::size_t size{}; // commands submitted, called lists included
             std::uint32_t draws{};
     };
@@ -367,6 +387,17 @@ namespace Core::Gfx {
                         visit(command);
                 for (const auto &list: m_lists)
                     list->forEachUniformBlock(visit);
+            }
+            // Every isLinearTargetCommand command (possibly repeated), without walking spliced
+            // lists' other commands.
+            template<typename Visit>
+            void forEachLinearTarget(Visit &&visit) const
+            {
+                for (const auto &command: m_commands)
+                    if (isLinearTargetCommand(command))
+                        visit(command);
+                for (const auto &list: m_lists)
+                    list->forEachLinearTarget(visit);
             }
 
             // The isBufferCommand commands in submission order, without walking spliced lists'

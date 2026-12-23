@@ -65,6 +65,11 @@ namespace Core::Gfx {
             // Processes all commands in the stream; rebuilds the framebuffer on each present
             // command. mem grants access to guest surfaces — without it only clears are replayed.
             void replay(const Gx2CommandStream &stream, Core::Memory *mem = nullptr);
+            // The CPU may read linear color targets once the GPU has drawn them. Copies those of
+            // the frame before the last replayed one to guest memory, then prepares the ones `next`
+            // binds. The GPU is still drawing the last frame, so waiting for that one would stop
+            // the guest at every present. Called between two replays, while the guest is stopped.
+            void syncLinearTargets(const Gx2CommandStream &next, Core::Memory &mem);
 
             [[nodiscard]] const std::vector<std::uint8_t> &framebuffer() const noexcept { return m_fb; }
             // A TV image whose pixels are still on their way from the GPU.
@@ -699,6 +704,22 @@ namespace Core::Gfx {
             void trackRenderEpoch(const Gx2Command &cmd);
             // Tracks a color target about to be written by a draw.
             void noteColorWrite(const Surface &color);
+            // Linear color targets of one frame: see syncLinearTargets().
+            struct LinearTarget {
+                    Surface surface;
+                    // Guest bytes when the frame was submitted. The CPU owns the memory again after
+                    // that: if it stored something else since, its bytes are newer than the drawing.
+                    std::vector<std::uint8_t> guest;
+                    std::uint64_t written{}; // order of the last write by the replay, or 0
+                    std::shared_ptr<StagedReadback> staged; // the drawn pixels, on their way from the GPU
+                    std::vector<std::uint8_t> pixels; // or already here
+            };
+            std::vector<LinearTarget> m_linearTargets; // of the frame being replayed
+            std::vector<LinearTarget> m_drawnLinearTargets; // of the frame before it
+            std::uint64_t m_linearWrites{};
+            LinearTarget &linearTarget(const Surface &surface);
+            void noteLinearWrite(const Surface &surface);
+            void stageLinearTargets();
             [[nodiscard]] bool colorOnlyEffects();
             [[nodiscard]] bool rejectsEveryPixel();
             // Current vertex shader + cache keyed by the guest GX2VertexShader struct address.

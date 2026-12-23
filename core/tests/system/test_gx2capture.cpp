@@ -1,5 +1,6 @@
 #include <bit>
 #include <cstring>
+#include <format>
 
 #include "TestFixture.hpp"
 #include "cpu/interpreter/SyscallHandler.hpp"
@@ -5067,6 +5068,121 @@ TEST_F(Gx2CaptureTest, PackedColorExportsFollowTheShaderColorMask)
             replay.replay(gx2Stream(), &cpu->m_memory);
             EXPECT_EQ((std::array{replay.framebuffer()[0], replay.framebuffer()[1], replay.framebuffer()[2], replay.framebuffer()[3]}), expected);
         }
+    }
+}
+
+TEST_F(Gx2CaptureTest, LinearTargetsReachTheMemoryTheCpuReads)
+{
+    using namespace Core::Gfx;
+    constexpr unsigned VS = 0x28005000, PS = 0x28006000, VSP = 0x28007000, PSP = 0x28008000;
+    constexpr unsigned FETCH = 0x28001000, ATTRS = 0x28003000, VERTS = 0x28010000;
+    constexpr unsigned LINEAR = 0x28009000, HEIGHTS = 0x2800A000, TILED = 0x2800B000, CLEARED = 0x2800C000;
+    constexpr unsigned WIDTH = 8, HEIGHT = 4, PITCH = 64, BYTES = PITCH * HEIGHT * 4;
+    const auto image = [](unsigned header) { return 0x28040000 + (header - LINEAR); };
+    const auto record = [&](const char *name, std::initializer_list<unsigned> args) {
+        unsigned reg = 3;
+        for (const auto arg: args)
+            cpu->m_gpr[reg++] = arg;
+        call(name);
+    };
+    const std::array<unsigned, 8> attrs{0, 0, 0, 0x813, 0, 0, 0x00010203, 3};
+    for (unsigned i = 0; i < attrs.size(); ++i)
+        cpu->m_memory.write<unsigned>(ATTRS + i * 4, attrs[i]);
+    record("GX2InitFetchShaderEx", {FETCH, 0x28002000, 1, ATTRS, 0, 0});
+    const std::array<std::array<float, 4>, 3> vertices{{{-1, 1, 0, 1}, {3, 1, 0, 1}, {-1, -3, 0, 1}}};
+    for (unsigned v = 0; v < vertices.size(); ++v)
+        for (unsigned c = 0; c < 4; ++c)
+            cpu->m_memory.write<unsigned>(VERTS + v * 16 + c * 4, std::bit_cast<unsigned>(vertices[v][c]));
+    for (unsigned i = 0; i < 0x200; i += 4) {
+        cpu->m_memory.write<unsigned>(VS + i, 0);
+        cpu->m_memory.write<unsigned>(PS + i, 0);
+    }
+    cpu->m_memory.write<unsigned>(VS + 0xC, 1);
+    for (unsigned i = 0x10; i < 0x1C; i += 4)
+        cpu->m_memory.write<unsigned>(VS + i, i == 0x10 ? 0xFFFFFF00 : 0xFFFFFFFF);
+    const std::array<unsigned, 2> vertex{60u | (1u << 13) | (1u << 15), (0x28u << 23) | (1u << 21) | 0x688u};
+    // Every pixel is (1, 0, 0, 1).
+    std::vector<unsigned> pixel{2, (8u << 26) | (3u << 18), 0, (0x28u << 23) | (1u << 21) | 0x688u};
+    for (unsigned c = 0; c < 4; ++c) {
+        pixel.push_back((c == 0 || c == 3 ? 249u : 248u) | (c == 3 ? 1u << 31 : 0));
+        pixel.push_back(16u | (0x19u << 7) | (c << 29));
+    }
+    const auto shader = [&](unsigned header, unsigned offset, unsigned ptr, const auto &words) {
+        cpu->m_memory.write<unsigned>(header + offset, words.size() * 4);
+        cpu->m_memory.write<unsigned>(header + offset + 4, ptr);
+        for (unsigned i = 0; i < words.size(); ++i)
+            cpu->m_memory.write<unsigned>(ptr + i * 4, std::byteswap(words[i]));
+    };
+    shader(VS, 0xD0, VSP, vertex);
+    shader(PS, 0xA4, PSP, pixel);
+    for (const auto header: {LINEAR, HEIGHTS, TILED, CLEARED})
+        surface(header, image(header), BYTES, WIDTH, HEIGHT, PITCH, header == TILED ? 2 : 1);
+    cpu->m_memory.write<unsigned>(HEIGHTS + 0x14, 5); // R16_UNORM
+    record("GX2SetColorControl", {0xCC, 0, 0, 1});
+    cpu->m_fpr[1] = cpu->m_fpr[2] = 0;
+    cpu->m_fpr[3] = WIDTH;
+    cpu->m_fpr[4] = HEIGHT;
+    record("GX2SetViewport", {});
+    record("GX2SetFetchShader", {FETCH});
+    record("GX2SetVertexShader", {VS});
+    record("GX2SetPixelShader", {PS});
+    record("GX2SetAttribBuffer", {0, 48, 16, VERTS});
+    for (const auto header: {LINEAR, HEIGHTS, TILED}) {
+        record("GX2SetColorBuffer", {header, 0});
+        record("GX2DrawEx", {4, 3, 0, 1});
+    }
+    cpu->m_fpr[1] = cpu->m_fpr[3] = 0;
+    cpu->m_fpr[2] = cpu->m_fpr[4] = 1;
+    record("GX2ClearColor", {CLEARED});
+    const auto captured = gx2Stream();
+    const Gx2CommandStream idle;
+    for (bool native: {false, true}) {
+        if (native && !std::getenv("WEMU_TEST_VULKAN"))
+            continue;
+        SCOPED_TRACE(native);
+        for (const auto header: {LINEAR, HEIGHTS, TILED, CLEARED})
+            for (unsigned i = 0; i < BYTES; i += 4)
+                cpu->m_memory.write<unsigned>(image(header) + i, 0x5A5A5A5A);
+        Gx2Replayer replay;
+        if (native)
+            replay.setRasterBackend(std::make_shared<VulkanRasterBackend>(true, true));
+        replay.syncLinearTargets(captured, cpu->m_memory);
+        replay.replay(captured, &cpu->m_memory);
+        // The CPU stores into the cleared target after submitting the frame: its bytes are newer.
+        cpu->m_memory.write<unsigned>(image(CLEARED) + 4, 0x12345678);
+        replay.syncLinearTargets(idle, cpu->m_memory);
+        EXPECT_EQ(cpu->m_memory.read<unsigned>(image(LINEAR)), 0x5A5A5A5Au) << "The GPU may still be drawing this frame";
+        replay.replay(idle, &cpu->m_memory);
+        replay.syncLinearTargets(idle, cpu->m_memory);
+        for (unsigned y = 0; y < HEIGHT; ++y)
+            for (unsigned x = 0; x < PITCH; ++x) {
+                SCOPED_TRACE(std::format("{},{}", x, y));
+                const auto at = (y * PITCH + x) * 4;
+                EXPECT_EQ(cpu->m_memory.read<unsigned>(image(LINEAR) + at), x < WIDTH ? 0xFF0000FFu : 0x5A5A5A5Au);
+                EXPECT_EQ(cpu->m_memory.read<unsigned>(image(TILED) + at), 0x5A5A5A5Au) << "Tiled targets are not laid out for the CPU";
+                EXPECT_EQ(cpu->m_memory.read<unsigned>(image(CLEARED) + at), at == 4 ? 0x12345678u : 0x5A5A5A5Au);
+                EXPECT_EQ(cpu->m_memory.read<std::uint16_t>(image(HEIGHTS) + (y * PITCH + x) * 2), x < WIDTH ? 0xFFFF : 0x5A5A);
+            }
+        // Nothing drawn since: a later store stays.
+        cpu->m_memory.write<unsigned>(image(LINEAR), 0x12345678);
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            replay.replay(idle, &cpu->m_memory);
+            replay.syncLinearTargets(idle, cpu->m_memory);
+        }
+        EXPECT_EQ(cpu->m_memory.read<unsigned>(image(LINEAR)), 0x12345678u);
+        // Drawn in every frame, a target keeps reaching memory: earlier copies are no CPU stores.
+        cpu->m_memory.write<unsigned>(image(LINEAR), 0x5A5A5A5A);
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            replay.syncLinearTargets(captured, cpu->m_memory);
+            replay.replay(captured, &cpu->m_memory);
+        }
+        EXPECT_EQ(cpu->m_memory.read<unsigned>(image(LINEAR)), 0xFF0000FFu);
+        cpu->m_memory.write<unsigned>(image(LINEAR), 0x5A5A5A5A);
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            replay.syncLinearTargets(captured, cpu->m_memory);
+            replay.replay(captured, &cpu->m_memory);
+        }
+        EXPECT_EQ(cpu->m_memory.read<unsigned>(image(LINEAR)), 0xFF0000FFu);
     }
 }
 

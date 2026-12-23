@@ -2715,6 +2715,7 @@ namespace Core::Gfx {
         w.frame = m_presentCount + 1;
         w.writes++;
         ++m_surfaceWrites;
+        noteLinearWrite(s);
         // Every element receives the same fully written bytes: encode one, then replicate rows.
         const auto format = colorFormat(s.format);
         const auto elementBytes = colorElementBytes(format);
@@ -3798,6 +3799,90 @@ namespace Core::Gfx {
         written.frame = m_presentCount + 1;
         ++written.writes;
         ++m_surfaceWrites;
+        noteLinearWrite(color);
+    }
+
+    Gx2Replayer::LinearTarget &Gx2Replayer::linearTarget(const Surface &surface)
+    {
+        const auto key = makeSurfaceKey(surface);
+        const auto found = std::ranges::find_if(m_linearTargets, [&](const auto &target) { return makeSurfaceKey(target.surface) == key; });
+        return found != m_linearTargets.end() ? *found : m_linearTargets.emplace_back(LinearTarget{surface, {}, 0, {}, {}});
+    }
+
+    void Gx2Replayer::noteLinearWrite(const Surface &surface)
+    {
+        if (isLinearTileMode(surface.tileMode) && surface.imagePtr && useViewBacking())
+            linearTarget(surface).written = ++m_linearWrites;
+    }
+
+    void Gx2Replayer::stageLinearTargets()
+    {
+        for (auto &target: m_linearTargets) {
+            if (!target.written || target.guest.empty())
+                continue;
+            if (const auto *rendered = renderedVersion(target.surface)) {
+                target.staged = (*rendered)->stage();
+                if (!target.staged)
+                    target.pixels = (*rendered)->resolve();
+            } else if (const auto *backing = findViewBacking(target.surface))
+                target.pixels = *backing;
+        }
+    }
+
+    void Gx2Replayer::syncLinearTargets(const Gx2CommandStream &next, Core::Memory &mem)
+    {
+        struct Rows {
+                std::size_t row, pitch, bytes;
+        };
+        const auto rowsOf = [](const Surface &surface) -> Rows {
+            const std::size_t element = colorElementBytes(colorFormat(surface.format));
+            const auto row = surface.width * element, pitch = surface.pitch * element;
+            return {row, pitch, row && surface.height && row <= pitch ? pitch * (surface.height - 1) + row : 0};
+        };
+        // Compared before any copy: targets may share memory.
+        for (auto &target: m_drawnLinearTargets) {
+            const auto *guest = target.guest.empty() ? nullptr : std::as_const(mem).hostPtr(target.surface.imagePtr, target.guest.size());
+            if (!guest || std::memcmp(guest, target.guest.data(), target.guest.size()))
+                target.guest.clear();
+        }
+        // The copies below are older than what the last frame drew: its targets must not take them
+        // for stores of the CPU.
+        const auto expect = [&](std::uint64_t address, std::span<const std::uint8_t> before, const std::uint8_t *after) {
+            for (auto &target: m_linearTargets) {
+                const std::uint64_t base = target.surface.imagePtr;
+                const auto begin = std::max(address, base), end = std::min(address + before.size(), base + target.guest.size());
+                if (begin < end && !std::memcmp(target.guest.data() + (begin - base), before.data() + (begin - address), end - begin))
+                    std::memcpy(target.guest.data() + (begin - base), after + (begin - address), end - begin);
+            }
+        };
+        for (const auto &target: m_drawnLinearTargets) {
+            if (target.guest.empty())
+                continue;
+            const auto rows = rowsOf(target.surface);
+            const auto pixels = target.staged ? target.staged->pixels() : std::span<const std::uint8_t>(target.pixels);
+            auto *guest = pixels.size() < rows.bytes ? nullptr : mem.hostPtr(target.surface.imagePtr, rows.bytes);
+            for (std::size_t y = 0; guest && y < target.surface.height; ++y) {
+                const auto at = y * rows.pitch;
+                expect(target.surface.imagePtr + at, {guest + at, rows.row}, pixels.data() + at);
+                std::memcpy(guest + at, pixels.data() + at, rows.row);
+            }
+        }
+        std::erase_if(m_linearTargets, [](const LinearTarget &target) { return !target.written; });
+        std::ranges::sort(m_linearTargets, {}, &LinearTarget::written);
+        m_drawnLinearTargets = std::exchange(m_linearTargets, {});
+        // Targets drawn in the last frame may stay bound without a new command.
+        for (const auto &target: m_drawnLinearTargets)
+            linearTarget(target.surface);
+        m_mem = &mem;
+        next.forEachLinearTarget([&](const Gx2Command &command) {
+            if (const auto surface = attachmentSurface(parseSurface(command)); surface.imagePtr && useViewBacking())
+                linearTarget(surface);
+        });
+        for (auto &target: m_linearTargets) {
+            const auto bytes = rowsOf(target.surface).bytes;
+            if (const auto *guest = bytes ? std::as_const(mem).hostPtr(target.surface.imagePtr, bytes) : nullptr)
+                target.guest.assign(guest, guest + bytes);
+        }
     }
 
     void Gx2Replayer::drawPrimitives(const Gx2Command &cmd, const bool indexed, int selectedColor, bool preserveColor, bool preserveDepth)
@@ -8495,6 +8580,7 @@ namespace Core::Gfx {
             }
         }
         flushStreamOut();
+        stageLinearTargets();
     }
 
 } // namespace Core::Gfx

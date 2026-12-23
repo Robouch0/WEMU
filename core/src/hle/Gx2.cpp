@@ -715,6 +715,8 @@ namespace {
             Core::Profile::Scope waiting(Core::Profile::Stage::GpuWait);
             frameHost.worker->wait();
         }
+        if (frameHost.replayer)
+            frameHost.replayer->syncLinearTargets(Core::Gfx::gx2Stream(), cpu.m_memory);
         static const bool snapshotBuffers = [] {
             const auto *setting = std::getenv("WEMU_FRAME_BUFFER_SNAPSHOTS");
             return !setting || setting[0] != '0';
