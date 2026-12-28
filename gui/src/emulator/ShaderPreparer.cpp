@@ -37,6 +37,14 @@ ShaderPreparer::ShaderPreparer(TitleScanner &library, EmulatorLauncher &game, QO
     connect(&m_process, &QProcess::readyReadStandardOutput, this, &ShaderPreparer::readProgress);
     connect(&m_process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
         readProgress();
+        // A crash of the graphics driver only loses what was being compiled: go on, as long as each
+        // try gets further than the last one.
+        if (status != QProcess::NormalExit && !m_stopping && m_done > m_crashedAt) {
+            m_crashedAt = m_done;
+            m_done = m_total = 0;
+            touch();
+            return m_process.start();
+        }
         ended(!m_stopping && (code || status != QProcess::NormalExit));
     });
     connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
@@ -125,6 +133,7 @@ void ShaderPreparer::start(const QString &rpxPath)
     m_current = rpxPath;
     m_done = 0;
     m_total = 0;
+    m_crashedAt = 0;
     m_stopping = false;
     touch();
     emit runningChanged(true);

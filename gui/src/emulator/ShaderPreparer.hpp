@@ -71,5 +71,6 @@ class ShaderPreparer : public QObject {
         QHash<QString, State> m_states; // by program path
         QString m_current;
         int m_done = 0, m_total = 0, m_revision = 0;
+        int m_crashedAt = 0; // m_done when the core last crashed during this preparation
         bool m_stopping = false;
 };

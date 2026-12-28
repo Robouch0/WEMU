@@ -115,6 +115,33 @@ TEST(ShaderPreparerTest, StopsWhenAskedAndReportsACrash)
     EXPECT_TRUE(preparer.state(library.rpx)["error"].toBool());
 }
 
+TEST(ShaderPreparerTest, GoesOnAfterACrashThatLeftSomeProgress)
+{
+    writeStates("never 9 0 0 100\n");
+    // Each try gets three further, then the third one ends.
+    writeCore("echo x >> \"$here/fake-tries\"\ndone=$(($(wc -l < \"$here/fake-tries\") * 3))\necho progress $done 9\n"
+              "[ $done = 9 ] || kill -KILL $$\n");
+    QFile tries(QFileInfo(QString::fromUtf8(WEMU_CORE_BINARY)).dir().filePath("fake-tries"));
+    tries.remove();
+    Library library;
+    ShaderPreparer preparer(library.scanner, library.launcher);
+    ASSERT_TRUE(waitUntil(preparer, [&] { return preparer.state(library.rpx)["known"] == 9; }));
+    QSignalSpy ends(&preparer, &ShaderPreparer::runningChanged);
+    preparer.start(library.rpx);
+    ASSERT_TRUE(waitUntil(preparer, [&] { return !preparer.running(); }));
+    EXPECT_EQ(preparer.done(), 9);
+    EXPECT_EQ(ends.count(), 2); // started and ended once
+    EXPECT_FALSE(preparer.state(library.rpx)["error"].toBool());
+
+    writeCore("echo x >> \"$here/fake-tries\"\necho progress 4 9\nkill -KILL $$\n"); // always at the same place
+    tries.remove();
+    preparer.start(library.rpx);
+    ASSERT_TRUE(waitUntil(preparer, [&] { return !preparer.running(); }));
+    EXPECT_TRUE(preparer.state(library.rpx)["error"].toBool());
+    ASSERT_TRUE(tries.open(QIODevice::ReadOnly));
+    EXPECT_EQ(tries.readAll().count('x'), 2);
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication application(argc, argv);
