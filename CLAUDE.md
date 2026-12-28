@@ -231,6 +231,17 @@ Session BotW 3 (28 décembre 2026, commits 013905a..2b5465f, comparée à 210223
   branchements : le raccourcir encore rapporte peu. Atteindre 60 FPS demande de vrais cœurs parallèles, pour
   le CPU invité et pour le replay, plus ~8 ms de moins sur le GPU.
 
+Cœurs de la Wii U en parallèle (`docs/features/parallel-cores.md`), prototype éteint par défaut,
+`WEMU_PARALLEL_CORES=1` : un thread hôte par cœur, un seul verrou autour du HLE et de l'ordonnanceur. Sans
+limite, cache chaud, une partie par mesure :
+- MK8 conduit 119 → 143 FPS (médiane 7,2 → 6,0 ms) ; BotW, village 23,8 → 24,9 FPS (41,3 → 38,2 ms) ; lac
+  inchangé (32,4 → 32,3 ms) ;
+- le CPU invité ne limite plus BotW : au village, le thread principal attend le replay la moitié du temps, et
+  le replay est occupé à 95 %. Aller plus loin demande de paralléliser le replay ;
+- vérifié : village, lac et pluie de BotW jusqu'à l'image ~1400, une course de MK8. Pas de longue partie, ni
+  les vidéos, ni le menu pause dans ce mode ;
+- éteint, les médianes de MK8 sont les mêmes qu'avant (7,1 / 7,5 / 7,2 contre 7,5 / 7,0 / 7,2 ms).
+
 Shaders préparés, niveau « Récents » (`docs/features/shader-preparation.md`) : tout premier lancement,
 shaders inconnus de macOS, un passage par mesure, recettes venues d'une partie du même scénario (meilleur cas) :
 

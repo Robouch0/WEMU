@@ -109,6 +109,8 @@ namespace Core::Instruction {
      *        The reservation is cleared on every scheduler context switch, so an lwarx/stwcx.
      *        CAS that was interleaved with another thread fails and the guest retry loop
      *        re-reads — same guarantee the hardware reservation gives across cores.
+     *        The value is kept too, for stwcx. to compare when another host thread may have
+     *        written the word meanwhile (WEMU_PARALLEL_CORES).
      */
     void LWARX(Interpreter &cpu, const EncodedInstruction &instr)
     {
@@ -117,6 +119,7 @@ namespace Core::Instruction {
         cpu.m_gpr[instr.rt] = cpu.m_memory.read<std::uint32_t>(ea);
         cpu.m_reserveValid = true;
         cpu.m_reserveAddr = ea;
+        cpu.m_reserveValue = cpu.m_gpr[instr.rt];
     }
 
 } // namespace Core::Instruction

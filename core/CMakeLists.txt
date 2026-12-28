@@ -52,6 +52,7 @@ add_library(core STATIC
         src/utils/Diagnostics.hpp
         src/utils/Diagnostics.cpp
         src/hle/MemHeap.hpp
+        src/cpu/interpreter/ParallelCores.cpp
         src/hle/MemHeap.cpp
         src/hle/ApplicationBoot.cpp
         src/hle/CoreinitExtra.hpp

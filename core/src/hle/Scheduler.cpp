@@ -15,6 +15,7 @@
 
 #include "cpu/interpreter/Interpreter.hpp"
 #include "cpu/memory/Memory.hpp"
+#include "hle/GuestLock.hpp"
 #include "utils/Diagnostics.hpp"
 #include "utils/DisplayTiming.hpp"
 #include "utils/Logger.hpp"
@@ -67,14 +68,39 @@ namespace Core {
 
     std::uint32_t Scheduler::currentCoreId() const
     {
+        if (m_parallel)
+            return m_activeCore;
         const auto mask = m_current ? m_current->affinity & 7u : 2u;
         // Deterministic placement for the single-host-thread backend. Keep the
         // main core when allowed, otherwise select the lowest permitted core.
         return !mask || (mask & 2u) ? 1u : std::countr_zero(mask);
     }
 
+    ThreadContext *Scheduler::pickForCore(const ThreadContext *exclude)
+    {
+        ThreadContext *best = nullptr;
+        std::size_t bestIndex = 0;
+        for (std::size_t i = 0, n = m_threads.size(); i < n; ++i) {
+            const auto index = (m_rrIndex + 1 + i) % n;
+            auto *t = m_threads[index].get();
+            if (t != exclude && !t->suspendCount && t->state == ThreadContext::State::Ready && (t->affinity >> m_activeCore & 1) &&
+                (!best || t->priority < best->priority)) {
+                best = t;
+                bestIndex = index;
+            }
+        }
+        if (best)
+            m_rrIndex = bestIndex;
+        return best;
+    }
+
     ThreadContext *Scheduler::pickRunnable(ThreadContext *exclude)
     {
+        if (m_parallel) {
+            // Another core may wake the caller, so it can always wait.
+            auto *next = pickForCore(exclude);
+            return next ? next : m_cores[m_activeCore].idle.get();
+        }
         // Highest priority (lowest Cafe number) wins; round-robin from just past the last pick
         // breaks ties, so repeated yields cycle through the Ready threads of that priority.
         const std::size_t n = m_threads.size();
@@ -177,8 +203,8 @@ namespace Core {
         const auto previous = t->suspendCount;
         if (t->suspendCount)
             --t->suspendCount;
-        if (!t->suspendCount && t->state == ThreadContext::State::Paused)
-            t->state = ThreadContext::State::Ready;
+        if (!t->suspendCount && (t->state == ThreadContext::State::Paused || t->state == ThreadContext::State::Ready))
+            makeReady(*t);
         // A resume does not satisfy an unrelated mutex, event, join or sleep.
         return previous;
     }
@@ -189,8 +215,10 @@ namespace Core {
         if (!t || t->state == ThreadContext::State::Finished)
             return 0;
         const auto previous = t->suspendCount++;
-        if (t != m_current)
+        if (t != m_current) {
+            wakeCores(t->affinity); // the core running it leaves it at its next check
             return previous;
+        }
         auto *next = pickRunnable(t);
         if (!next)
             throw std::runtime_error("No runnable guest thread after OSSuspendThread");
@@ -222,13 +250,15 @@ namespace Core {
         }
         if (next)
             m_rrIndex = nextIndex;
+        else if (m_parallel)
+            return false;
         else
             next = pickRunnable(m_current);
         if (!next || next == m_current)
             return false; // nobody else runnable -> keep running current
 
         save(cpu, m_current, cpu.m_lr);
-        m_current->state = ThreadContext::State::Ready;
+        makeReady(*m_current);
         load(cpu, next);
         cpu.m_hle_redirected = true;
         return true;
@@ -356,19 +386,31 @@ namespace Core {
 
     void Scheduler::advanceTicks(const std::uint64_t ticks)
     {
-        m_now += std::min(ticks, std::numeric_limits<std::uint64_t>::max() - m_now);
+        __atomic_store_n(&m_now, m_now + std::min(ticks, std::numeric_limits<std::uint64_t>::max() - m_now), __ATOMIC_RELAXED);
         for (auto &t: m_threads) {
             if (t->wakeTick > m_now)
                 continue;
             if (t->state == ThreadContext::State::Sleeping)
-                t->state = ThreadContext::State::Ready;
+                makeReady(*t);
             else if (t->state == ThreadContext::State::Waiting && t->timedWait) {
-                t->state = ThreadContext::State::Ready;
+                makeReady(*t);
                 t->timedWait = false;
                 t->waitKey = 0;
                 t->gpr[3] = 0;
             }
         }
+    }
+
+    void Scheduler::chargeTicks(const std::uint64_t ticks)
+    {
+        if (!m_parallel) {
+            advanceTicks(ticks);
+            return;
+        }
+        auto &clock = m_cores[m_activeCore].clock;
+        clock += ticks;
+        if (clock > m_now)
+            advanceTicks(clock - m_now);
     }
 
     bool Scheduler::blockWithTimeout(Interpreter &cpu, const std::uint32_t key, const std::uint64_t ticks)
@@ -492,6 +534,8 @@ namespace Core {
         // equals — titles rely on running unpreempted until they block), but a higher-priority
         // thread becoming Ready preempts immediately. We approximate the "immediately" with this
         // periodic check.
+        if (m_parallel)
+            return rescheduleCore(cpu, resumePc);
         ThreadContext *prev = m_current;
         if (!prev || prev->state != ThreadContext::State::Running || cpu.m_interruptsDisabled)
             return false;
@@ -527,16 +571,144 @@ namespace Core {
         return true;
     }
 
+    bool Scheduler::rescheduleCore(Interpreter &cpu, const std::uint32_t resumePc)
+    {
+        // The other cores run for themselves: only a higher priority takes the core from a thread,
+        // unless another core suspended it or moved it away.
+        ThreadContext *prev = m_current;
+        if (!prev || prev->state != ThreadContext::State::Running || prev == m_cores[m_activeCore].idle.get() || cpu.m_interruptsDisabled)
+            return false;
+        const bool leaves = prev->suspendCount || !(prev->affinity >> m_activeCore & 1);
+        auto *next = pickForCore(prev);
+        if (!leaves && (!next || next->priority >= prev->priority))
+            return false;
+        save(cpu, prev, resumePc);
+        makeReady(*prev);
+        load(cpu, next ? next : m_cores[m_activeCore].idle.get());
+        return true;
+    }
+
+    void Scheduler::makeReady(ThreadContext &thread)
+    {
+        thread.state = ThreadContext::State::Ready;
+        if (!thread.suspendCount)
+            wakeCores(thread.affinity);
+    }
+
+    void Scheduler::wakeCores(const std::uint32_t mask)
+    {
+        if (!m_parallel)
+            return;
+        for (unsigned core = 0; core < coreCount; ++core) {
+            if (!(mask >> core & 1))
+                continue;
+            auto &target = m_cores[core];
+            target.wakes.fetch_add(1, std::memory_order_seq_cst);
+            if (target.sleeping.load(std::memory_order_seq_cst)) {
+                const std::lock_guard lock(target.mutex);
+                target.wake.notify_one();
+            }
+        }
+    }
+
+    void Scheduler::waitForWake(const unsigned core, const std::uint32_t seen, const std::chrono::microseconds timeout)
+    {
+        auto &self = m_cores[core];
+        // Most waits are for work another core is about to hand over: going to sleep and back costs
+        // more than they last.
+        const auto spinEnd = std::chrono::steady_clock::now() + std::min(timeout, std::chrono::microseconds(30));
+        do {
+            for (int i = 0; i < 32; ++i) {
+                if (self.wakes.load(std::memory_order_acquire) != seen)
+                    return;
+                relaxHostCpu();
+            }
+        } while (std::chrono::steady_clock::now() < spinEnd);
+        std::unique_lock lock(self.mutex);
+        self.sleeping.store(true, std::memory_order_seq_cst);
+        self.wake.wait_for(lock, timeout, [&] { return self.wakes.load(std::memory_order_seq_cst) != seen; });
+        self.sleeping.store(false, std::memory_order_relaxed);
+    }
+
+    void Scheduler::enableParallelCores(const Interpreter &cpu, const std::uint32_t idlePc)
+    {
+        m_cores = std::make_unique<HostCore[]>(coreCount);
+        for (unsigned core = 0; core < coreCount; ++core) {
+            auto idle = std::make_unique<ThreadContext>();
+            idle->pc = idle->lr = idlePc;
+            idle->gpr[2] = cpu.m_gpr[2]; // small-data bases: services copy them to the threads they start
+            idle->gpr[13] = cpu.m_gpr[13];
+            idle->state = ThreadContext::State::Running;
+            idle->affinity = 1u << core;
+            idle->priority = std::numeric_limits<std::int32_t>::max();
+            idle->name = "idle";
+            m_cores[core].idle = std::move(idle);
+            m_cores[core].current = m_cores[core].idle.get();
+            m_cores[core].clock = m_now;
+        }
+        m_activeCore = mainCore;
+        m_cores[mainCore].current = m_current;
+        m_parallel = true;
+    }
+
+    bool Scheduler::takeReady(Interpreter &cpu)
+    {
+        auto *next = pickForCore(nullptr);
+        if (!next)
+            return false;
+        auto &clock = m_cores[m_activeCore].clock;
+        clock = std::max(clock, m_now); // the core did not run meanwhile
+        load(cpu, next);
+        return true;
+    }
+
+    bool Scheduler::allIdle() const
+    {
+        for (unsigned core = 0; core < coreCount; ++core)
+            if ((core == m_activeCore ? m_current : m_cores[core].current) != m_cores[core].idle.get())
+                return false;
+        return std::ranges::none_of(m_threads, [](const auto &t) { return t->state == ThreadContext::State::Ready && !t->suspendCount; });
+    }
+
+    bool Scheduler::allFinished() const
+    {
+        return std::ranges::all_of(m_threads, [](const auto &t) { return t->state == ThreadContext::State::Finished; });
+    }
+
+    const ThreadContext *Scheduler::nextSleeper() const
+    {
+        const ThreadContext *earliest = nullptr;
+        for (const auto &t: m_threads)
+            if ((t->state == ThreadContext::State::Sleeping || (t->state == ThreadContext::State::Waiting && t->timedWait)) &&
+                (!earliest || t->wakeTick < earliest->wakeTick))
+                earliest = t.get();
+        return earliest;
+    }
+
+    bool Scheduler::skipToNextWake(const std::uint64_t limit)
+    {
+        const auto *sleeper = nextSleeper();
+        const auto wait = sleeper && sleeper->wakeTick > m_now ? sleeper->wakeTick - m_now : 0;
+        if (!sleeper || wait > limit)
+            return false;
+        advanceTicks(wait);
+        return true;
+    }
+
     void Scheduler::setPriority(const std::uint32_t osThread, const std::int32_t priority)
     {
-        if (ThreadContext *t = find(osThread))
+        if (ThreadContext *t = find(osThread)) {
             t->priority = priority;
+            wakeCores(t->affinity);
+        }
     }
 
     void Scheduler::setAffinity(const std::uint32_t osThread, const std::uint32_t mask)
     {
-        if (ThreadContext *t = find(osThread); t && (mask & 7))
-            t->affinity = mask & 7;
+        if (ThreadContext *t = find(osThread); t && (mask & 7)) {
+            const auto previous = std::exchange(t->affinity, mask & 7);
+            wakeCores(previous | t->affinity);
+        }
     }
 
     bool Scheduler::yieldRetryOnce(Interpreter &cpu)
@@ -554,12 +726,12 @@ namespace Core {
             prev->retryPc = cpu.m_pc;
             prev->retryCount = 0;
         }
-        ThreadContext *next = pickRunnable(prev);
+        ThreadContext *next = m_parallel ? pickForCore(prev) : pickRunnable(prev);
         if (!next || next == prev)
             return false;
 
         save(cpu, prev, cpu.m_pc); // resume re-executes the polling SC instruction
-        prev->state = ThreadContext::State::Ready;
+        makeReady(*prev);
         load(cpu, next);
         cpu.m_hle_redirected = true;
         return true;
@@ -582,7 +754,7 @@ namespace Core {
         std::size_t woken = 0;
         for (auto &up: m_threads)
             if (up->state == ThreadContext::State::Waiting && up->waitKey == key) {
-                up->state = ThreadContext::State::Ready;
+                makeReady(*up);
                 up->waitKey = 0;
                 if (up->timedWait) {
                     up->gpr[3] = 1;
@@ -609,7 +781,7 @@ namespace Core {
                 best = t.get();
         if (!best)
             return 0;
-        best->state = ThreadContext::State::Ready;
+        makeReady(*best);
         best->waitKey = 0;
         if (best->timedWait) {
             best->gpr[3] = 1;
@@ -627,7 +799,7 @@ namespace Core {
             if (up->state == ThreadContext::State::Waiting && up->joinTarget == m_current->osThreadPtr) {
                 if (up->joinResultAddress)
                     cpu.m_memory.write<std::uint32_t>(up->joinResultAddress, m_current->exitValue);
-                up->state = ThreadContext::State::Ready;
+                makeReady(*up);
                 up->gpr[3] = 1;
                 up->joinTarget = 0;
                 up->joinResultAddress = 0;

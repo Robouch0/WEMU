@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <format>
 #include <iostream>
 #include <map>
@@ -22,6 +23,7 @@
 #include "cpu/types/EncodedInstruction.hpp"
 #include "cpu/types/Instruction.hpp"
 #include "gfx/Renderer.hpp"
+#include "hle/GuestLock.hpp"
 #include "hle/H264.hpp"
 #include "hle/LockedCache.hpp"
 #include "hle/MvPlayer.hpp"
@@ -48,6 +50,9 @@ namespace Core {
     // landing here means one queued callback finished; the async pump runs the next or parks.
     static constexpr std::uint32_t ASYNC_CB_SENTINEL = 0x0FFFFFF0u;
 
+    // Where a core with no thread to run waits for one (WEMU_PARALLEL_CORES).
+    static constexpr std::uint32_t IDLE_SENTINEL = 0x0FFFFFF8u;
+
     class InterpreterException final : public Core::Exception {
         public:
             explicit InterpreterException(const std::string &errorMessage) : Core::Exception("InterpreterException", errorMessage) {}
@@ -55,13 +60,87 @@ namespace Core {
             ~InterpreterException() override = default;
     };
 
+    class Interpreter;
+
+    // What the emulated cores share.
+    struct GuestMachine {
+            explicit GuestMachine(Core::Binary loaded) : binary(std::move(loaded)) {}
+
+            Core::Binary binary; // owns guest RAM
+            Core::Scheduler scheduler{};
+            std::unordered_map<std::uint32_t, std::function<void(Interpreter &)>> hooks; // PPC addr → intercept fn
+            std::atomic<bool> running{true};
+            std::shared_ptr<H264::State> h264;
+            std::shared_ptr<MvPlayer::State> mvPlayer;
+            std::atomic<std::uint32_t> controllerMask{0};
+            std::uint32_t vpadPreviousHold{0};
+            std::uint32_t vpadLcdMode{0xFF};
+            std::uint64_t vpadReadCount{0};
+            Core::LockedCacheState lockedCache{};
+            Core::SystemConfig systemConfig{Core::SystemConfig::fromEnvironment()};
+            Core::GuestLock lock; // see SharedScope
+            std::exception_ptr failure; // what stopped a secondary core, under `lock`
+    };
+
+    // One emulated core: its registers and its decoded or compiled code. By default a single object
+    // runs the guest threads of all three cores. With WEMU_PARALLEL_CORES=1, run() makes one more for
+    // each other core, on a host thread of its own.
     class Interpreter {
         public:
             explicit Interpreter(Core::Binary binary);
+            // Another core of `main`'s machine.
+            Interpreter(const Interpreter &main, unsigned core);
 
-            ~Interpreter() = default;
+            ~Interpreter();
 
             void run();
+
+            // Holds the lock around what the cores share, when they run in parallel. HLE calls, hooks
+            // and everything that uses the scheduler run inside one. Nested scopes do nothing.
+            class SharedScope {
+                public:
+                    explicit SharedScope(Interpreter &cpu) : m_cpu(cpu.m_parallel && !cpu.m_holdsLock ? &cpu : nullptr)
+                    {
+                        if (m_cpu)
+                            m_cpu->enterShared();
+                    }
+                    ~SharedScope()
+                    {
+                        if (m_cpu)
+                            m_cpu->leaveShared();
+                    }
+                    SharedScope(const SharedScope &) = delete;
+                    SharedScope &operator=(const SharedScope &) = delete;
+
+                private:
+                    Interpreter *m_cpu;
+            };
+            // Lets the other cores go on while this host thread waits for the host (GPU, display).
+            class WaitScope {
+                public:
+                    WaitScope() : m_cpu(s_lockHolder)
+                    {
+                        if (m_cpu)
+                            m_cpu->leaveShared();
+                    }
+                    ~WaitScope()
+                    {
+                        if (m_cpu)
+                            m_cpu->enterShared();
+                    }
+                    WaitScope(const WaitScope &) = delete;
+                    WaitScope &operator=(const WaitScope &) = delete;
+
+                private:
+                    Interpreter *m_cpu;
+            };
+            // The core this code runs on.
+            [[nodiscard]] unsigned coreId() const { return m_parallel ? m_core : m_scheduler.currentCoreId(); }
+            void memoryBarrier() const noexcept
+            {
+                if (m_parallel)
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
 
             InstructionID findInstructionID(const EncodedInstruction &instr);
 
@@ -159,21 +238,26 @@ namespace Core {
 
             using HookFn = std::function<void(Interpreter &)>;
 
-            std::atomic<bool> m_running{true};
+            std::shared_ptr<GuestMachine> m_machine;
+            bool m_parallel{false}; // this core has a host thread of its own
+            bool m_holdsLock{false};
+            unsigned m_core{Core::Scheduler::mainCore};
+            std::atomic<bool> &m_running;
             bool m_failed{false};
-            std::shared_ptr<H264::State> m_h264;
-            std::shared_ptr<MvPlayer::State> m_mvPlayer;
-            std::atomic<std::uint32_t> m_controllerMask{0};
-            std::uint32_t m_vpadPreviousHold{0};
-            std::uint32_t m_vpadLcdMode{0xFF};
-            std::uint64_t m_vpadReadCount{0};
+            std::shared_ptr<H264::State> &m_h264;
+            std::shared_ptr<MvPlayer::State> &m_mvPlayer;
+            std::atomic<std::uint32_t> &m_controllerMask;
+            std::uint32_t &m_vpadPreviousHold;
+            std::uint32_t &m_vpadLcdMode;
+            std::uint64_t &m_vpadReadCount;
             bool m_hle_redirected{false};
             bool m_interruptsDisabled{false}; // OSDisableInterrupts: defers timeslice preemption
             bool m_reserveValid{false}; // lwarx reservation; cleared on context switch
-            std::uint32_t m_reserveAddr{0};
+            std::uint32_t m_reserveAddr{0}, m_reserveValue{0};
+            std::uint64_t m_syncedEpoch{0}; // Memory::codeEpoch() compiled code was last checked against
 
             Renderer *m_renderer = nullptr; // Window — set after construction
-            std::unordered_map<std::uint32_t, HookFn> m_hooks; // PPC addr → intercept fn
+            std::unordered_map<std::uint32_t, HookFn> &m_hooks; // PPC addr → intercept fn
             std::uint32_t m_hooks_min{0xFFFFFFFFu}; // Opt C: hook address range
             std::uint32_t m_hooks_max{0u};
             // Hooks are spread over the whole code range, so most blocks would otherwise look their PC
@@ -183,6 +267,9 @@ namespace Core {
             {
                 if (ppc < m_hooks_min || ppc > m_hooks_max)
                     return false;
+                if (m_parallel && m_hookFilterCount == m_hooks.size() && !(m_hookFilter[(ppc >> 2 & 0xFFFF) / 64] >> (ppc >> 2 & 63) & 1))
+                    return false;
+                const SharedScope shared(*this);
                 if (m_hookFilterCount != m_hooks.size()) {
                     m_hookFilter.fill(0);
                     for (const auto &[address, hook]: m_hooks)
@@ -194,7 +281,7 @@ namespace Core {
             std::array<std::uint64_t, 1024> m_hookFilter{};
             std::size_t m_hookFilterCount{~std::size_t{0}};
 
-            Core::Binary m_binary;
+            Core::Binary &m_binary;
             // Data accesses, instruction fetch, and diagnostics share the binary's owned RAM.
             Core::Memory &m_memory;
 
@@ -214,9 +301,9 @@ namespace Core {
             std::uint32_t m_gqr[8]{}; // Graphics Quantization Registers (SPR 912-919)
             Core::FloatingPointStatusAndControlRegister m_fpscr{};
 
-            Core::Scheduler m_scheduler{}; // cooperative guest-thread scheduler
-            Core::LockedCacheState m_lockedCache{};
-            Core::SystemConfig m_systemConfig{Core::SystemConfig::fromEnvironment()};
+            Core::Scheduler &m_scheduler; // guest threads
+            Core::LockedCacheState &m_lockedCache;
+            Core::SystemConfig &m_systemConfig;
 
             std::map<std::uint32_t, std::vector<InstructionInfo>> m_instructionMap{};
 
@@ -307,7 +394,8 @@ namespace Core {
                 ++m_blockGeneration;
                 m_blockCache.clear();
                 std::fill(m_blockLookup.begin(), m_blockLookup.end(), BlockLookup{});
-                m_memory.clearCodePages();
+                if (!m_parallel) // the marks also protect the other cores' blocks
+                    m_memory.clearCodePages();
 #ifdef WEMU_HAS_HOST_JIT
                 // Compiled code relies on the code-page marks that were just cleared.
                 if (m_hostJit)
@@ -348,6 +436,26 @@ namespace Core {
             };
             std::vector<SymbolSyscall> m_symbolSyscalls;
             std::uint64_t m_syscallCacheVersion{~std::uint64_t{0}};
+
+        private:
+            Interpreter(std::shared_ptr<GuestMachine> machine, unsigned core);
+            void enterShared();
+            void leaveShared();
+            // Runs the host side of the console: window events, pause, audio frames, alarms. Main core
+            // only. False once the session is over.
+            bool serviceHost();
+            // The current core has no thread: waits for one. False once the session is over.
+            bool waitForThread();
+            // run() ends with this when the cores run in parallel (ParallelCores.cpp).
+            void runParallelCores();
+            void runCore();
+            void dispatch();
+            // The current core reached a return sentinel. False once the session is over.
+            bool onSentinel(std::uint32_t ppc);
+            struct CoreThread;
+            std::vector<std::shared_ptr<CoreThread>> m_otherCores;
+            std::chrono::steady_clock::time_point m_lastHostService{};
+            static inline thread_local Interpreter *s_lockHolder = nullptr;
     };
 
 

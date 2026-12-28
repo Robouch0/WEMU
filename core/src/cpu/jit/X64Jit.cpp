@@ -164,6 +164,7 @@ namespace Core::Jit {
                 layout.table = table;
                 layout.memory = &cpu.m_memory;
                 layout.profile = profile;
+                layout.parallel = cpu.m_parallel;
                 layout.nativeMask = nativeFamilies();
                 if (!buffer.writable(buffer.code(), kStubReserve))
                     return false;
@@ -287,6 +288,7 @@ namespace Core::Jit {
     void X64Jit::sync(const std::uint64_t codeEpoch, const std::size_t hookCount)
     {
         Impl &d = *m_impl;
+        d.cpu.m_syncedEpoch = codeEpoch;
         // A hook added inside a compiled block must split it, as it splits decoded blocks.
         if (hookCount != d.seenHooks) {
             if (d.seenHooks != ~std::size_t{0})

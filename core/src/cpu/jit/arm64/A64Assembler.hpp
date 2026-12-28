@@ -338,6 +338,7 @@ namespace Core::Jit::A64 {
             void ldpPost(const Reg a, const Reg b2, const Reg rn, const std::int32_t offset) { pair(0xA8C00000, a, b2, rn, offset); }
             void stp(const Reg a, const Reg b2, const Reg rn, const std::int32_t offset) { pair(0xA9000000, a, b2, rn, offset); }
             void ldp(const Reg a, const Reg b2, const Reg rn, const std::int32_t offset) { pair(0xA9400000, a, b2, rn, offset); }
+            void dmbIsh() { emit(0xD5033BBF); }
             // Atomic add with acquire-release ordering (ARMv8.1 LSE): [Xn] += Ws, old value in Wt.
             void ldaddal(const Reg rs, const Reg rt, const Reg rn) { emit(0xB8E00000 | rs << 16 | rn << 5 | rt); }
 

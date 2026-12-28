@@ -101,9 +101,12 @@ namespace Core::Instruction {
     void STWCX_(Interpreter &cpu, const EncodedInstruction &instr)
     {
         const std::uint32_t ea = (instr.ra == 0 ? 0 : cpu.m_gpr[instr.ra]) + cpu.m_gpr[instr.rb];
-        const bool reserved = cpu.m_reserveValid && cpu.m_reserveAddr == ea;
+        bool reserved = cpu.m_reserveValid && cpu.m_reserveAddr == ea;
 
-        if (reserved)
+        if (reserved && cpu.m_parallel) {
+            std::uint32_t held = cpu.m_reserveValue;
+            reserved = cpu.m_memory.compareExchange(ea, held, cpu.m_gpr[instr.rs]);
+        } else if (reserved)
             cpu.m_memory.write<std::uint32_t>(ea, cpu.m_gpr[instr.rs]);
         cpu.m_reserveValid = false;
         cpu.m_cr.cr0 = (reserved ? Core::ConditionRegisterFlag::Zero : 0) | (cpu.m_xer.so ? Core::ConditionRegisterFlag::SummaryOverflow : 0);

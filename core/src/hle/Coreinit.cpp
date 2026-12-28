@@ -304,10 +304,10 @@ static void hle_OSGetSystemInfo(Core::Interpreter &cpu)
     }
     cpu.m_gpr[3] = infoAddr;
 }
-static void hle_OSGetCoreId(Core::Interpreter &cpu) { cpu.m_gpr[3] = cpu.m_scheduler.currentCoreId(); }
+static void hle_OSGetCoreId(Core::Interpreter &cpu) { cpu.m_gpr[3] = cpu.coreId(); }
 static void hle_OSGetMainCoreId(Core::Interpreter &cpu) { cpu.m_gpr[3] = 1; }
 static void hle_OSGetCoreCount(Core::Interpreter &cpu) { cpu.m_gpr[3] = 3; }
-static void hle_OSIsMainCore(Core::Interpreter &cpu) { cpu.m_gpr[3] = cpu.m_scheduler.currentCoreId() == 1; }
+static void hle_OSIsMainCore(Core::Interpreter &cpu) { cpu.m_gpr[3] = cpu.coreId() == Core::Scheduler::mainCore; }
 static void hle_OSIsDebuggerPresent(Core::Interpreter &cpu) { cpu.m_gpr[3] = 0; }
 static void hle_OSIsDebuggerInitialized(Core::Interpreter &cpu)
 {
@@ -322,37 +322,26 @@ static void hle_OSCompareAndSwapAtomic(Core::Interpreter &cpu)
     const std::uint32_t addr = cpu.m_gpr[3];
     const std::uint32_t expected = cpu.m_gpr[4];
     const std::uint32_t newval = cpu.m_gpr[5];
-    const std::uint32_t cur = cpu.m_memory.read<std::uint32_t>(addr);
-
-    if (cur == expected) {
-        cpu.m_memory.write<std::uint32_t>(addr, newval);
-        cpu.m_gpr[3] = 1;
-    } else {
-        cpu.m_gpr[3] = 0;
-    }
+    std::uint32_t held = expected;
+    cpu.m_gpr[3] = cpu.m_memory.compareExchange(addr, held, newval) ? 1 : 0;
 }
 
-// Guest threads cannot preempt a host HLE call, so each read/modify/write is
-// atomic with respect to every guest thread. Return the value before the change.
+// Each read/modify/write is atomic with respect to every guest thread, those running on
+// another core's host thread included. Return the value before the change.
 static void hle_OSSwapAtomic(Core::Interpreter &cpu)
 {
-    const auto address = cpu.m_gpr[3];
-    const auto old = cpu.m_memory.read<std::uint32_t>(address);
-    cpu.m_memory.write<std::uint32_t>(address, cpu.m_gpr[4]);
-    cpu.m_gpr[3] = old;
+    const auto value = cpu.m_gpr[4];
+    cpu.m_gpr[3] = cpu.m_memory.atomicUpdate<std::uint32_t>(cpu.m_gpr[3], [value](std::uint32_t) { return value; });
 }
 
 static void hle_OSAddAtomic(Core::Interpreter &cpu)
 {
-    const auto address = cpu.m_gpr[3];
-    const auto old = cpu.m_memory.read<std::uint32_t>(address);
     // Unsigned arithmetic preserves PPC's 32-bit wraparound without host UB.
-    cpu.m_memory.write<std::uint32_t>(address, old + cpu.m_gpr[4]);
-    cpu.m_gpr[3] = old;
+    const auto added = cpu.m_gpr[4];
+    cpu.m_gpr[3] = cpu.m_memory.atomicUpdate<std::uint32_t>(cpu.m_gpr[3], [added](std::uint32_t old) { return old + added; });
 }
 
-// HLE calls execute without guest preemption. PPC EABI passes the aligned 64-bit
-// second argument in r5:r6 and returns a 64-bit result in r3:r4.
+// PPC EABI passes the aligned 64-bit second argument in r5:r6 and returns a 64-bit result in r3:r4.
 static void hle_OSGetAtomic64(Core::Interpreter &cpu)
 {
     const auto value = cpu.m_memory.read<std::uint64_t>(cpu.m_gpr[3]);
@@ -362,10 +351,8 @@ static void hle_OSGetAtomic64(Core::Interpreter &cpu)
 
 static void hle_OSSetAtomic64(Core::Interpreter &cpu)
 {
-    const auto address = cpu.m_gpr[3];
     const auto value = (std::uint64_t{cpu.m_gpr[5]} << 32) | cpu.m_gpr[6];
-    const auto old = cpu.m_memory.read<std::uint64_t>(address);
-    cpu.m_memory.write<std::uint64_t>(address, value);
+    const auto old = cpu.m_memory.atomicUpdate<std::uint64_t>(cpu.m_gpr[3], [value](std::uint64_t) { return value; });
     cpu.m_gpr[3] = static_cast<std::uint32_t>(old >> 32);
     cpu.m_gpr[4] = static_cast<std::uint32_t>(old);
 }
@@ -375,16 +362,12 @@ static void hle_OSCompareAndSwapAtomicEx(Core::Interpreter &cpu)
     const std::uint32_t addr = cpu.m_gpr[3];
     const std::uint32_t expected = cpu.m_gpr[4];
     const std::uint32_t newval = cpu.m_gpr[5];
-    const std::uint32_t cur = cpu.m_memory.read<std::uint32_t>(addr);
+    std::uint32_t held = expected;
+    const bool stored = cpu.m_memory.compareExchange(addr, held, newval);
 
     if (cpu.m_gpr[6])
-        cpu.m_memory.write<std::uint32_t>(cpu.m_gpr[6], cur);
-    if (cur == expected) {
-        cpu.m_memory.write<std::uint32_t>(addr, newval);
-        cpu.m_gpr[3] = 1;
-    } else {
-        cpu.m_gpr[3] = 0;
-    }
+        cpu.m_memory.write<std::uint32_t>(cpu.m_gpr[6], held);
+    cpu.m_gpr[3] = stored ? 1 : 0;
 }
 
 static void hle_OSReport(Core::Interpreter &cpu)
@@ -488,7 +471,7 @@ static void hle_OSYieldThread(Core::Interpreter &cpu)
     // Charge a conservative scheduling cost (1280 core cycles / 20) so polling
     // OSYieldThread cannot perform millions of host switches in one guest ms.
     // This is a timing approximation, not an instruction-accurate kernel model.
-    cpu.m_scheduler.advanceTicks(64);
+    cpu.m_scheduler.chargeTicks(64);
     cpu.m_scheduler.yield(cpu);
 }
 

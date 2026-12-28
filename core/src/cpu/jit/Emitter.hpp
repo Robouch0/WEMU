@@ -62,6 +62,7 @@ namespace Core::Jit {
             const TableEntry *table{};
             const void *memory{}; // Core::Memory, for slow-path helpers
             bool profile{};
+            bool parallel{}; // other cores run on other host threads: barriers matter
             std::uint64_t spinThreshold{~std::uint64_t{0}}; // ~0: spin-yield disabled
             std::uint32_t nativeMask{~0u}; // Family bits allowed to compile natively (WEMU_JIT_CALLOUT)
     };

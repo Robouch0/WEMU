@@ -30,7 +30,13 @@
     #include "cpu/recompiler/Dispatcher.hpp"
 #endif
 
-Core::Interpreter::Interpreter(Core::Binary binary) : m_binary(std::move(binary)), m_memory(m_binary.m_memory)
+Core::Interpreter::Interpreter(Core::Binary binary) : Interpreter(std::make_shared<GuestMachine>(std::move(binary)), Scheduler::mainCore) {}
+
+Core::Interpreter::Interpreter(std::shared_ptr<GuestMachine> machine, const unsigned core) :
+    m_machine(std::move(machine)), m_core(core), m_running(m_machine->running), m_h264(m_machine->h264), m_mvPlayer(m_machine->mvPlayer),
+    m_controllerMask(m_machine->controllerMask), m_vpadPreviousHold(m_machine->vpadPreviousHold), m_vpadLcdMode(m_machine->vpadLcdMode),
+    m_vpadReadCount(m_machine->vpadReadCount), m_hooks(m_machine->hooks), m_binary(m_machine->binary), m_memory(m_binary.m_memory),
+    m_scheduler(m_machine->scheduler), m_lockedCache(m_machine->lockedCache), m_systemConfig(m_machine->systemConfig)
 {
     initInstructionMap();
     // Games decode hundreds of thousands of blocks: growing the cache rehashes every block at
@@ -60,6 +66,7 @@ Core::Interpreter::Interpreter(Core::Binary binary) : m_binary(std::move(binary)
     } catch (Core::Exception &e) {
         Utils::Log::error("[PC=0x{:08X}] {}", ppc_pc, e.what());
         if (e.isFatal()) {
+            const SharedScope shared(*this);
             Diag::dumpCrashContext(*this, ppc_pc, e.what());
             // Bring-up policy: a fatal fault on a secondary thread kills only that thread
             // (joiners are woken) so the title keeps booting and the next blocker surfaces in
@@ -378,6 +385,16 @@ void Core::Interpreter::run()
         previousGeneration = m_blockGeneration;
         return block;
     };
+    // WEMU_PARALLEL_CORES=1, a prototype: each emulated core gets a host thread. The diagnostics of
+    // this loop observe one dispatch at a time, so they keep the single thread.
+    const bool parallelCores = [&] {
+        const char *e = std::getenv("WEMU_PARALLEL_CORES");
+        return e && e[0] == '1' && jitFastPath && !havePcDiagnostics && !hotBlocks;
+    }();
+    if (parallelCores && !applicationBoot.active) {
+        runParallelCores();
+        return;
+    }
     while (m_running) {
         if (m_retired >= nextServiceTickAt) {
             // Desktop events must not depend on the guest calling VPADRead or WHBProc.
@@ -476,6 +493,10 @@ void Core::Interpreter::run()
             }
             if (ppc_pc == Core::Hle::preinitReturn && applicationBoot.active) {
                 applicationBoot.finish(*this);
+                if (parallelCores) {
+                    runParallelCores();
+                    return;
+                }
                 continue;
             }
             if (ppc_pc == Core::H264::callbackSentinel) {
@@ -814,7 +835,12 @@ const Core::Interpreter::Block &Core::Interpreter::getBlock(Utils::BeDecoder &de
 
     Block b;
     std::uint32_t pc = startPc;
+    // Marked before they are read, so that a store of another core during the decoding advances the
+    // epoch this block is validated for.
+    const std::uint64_t decodedEpoch = m_memory.codeEpoch();
     for (int count = 0; count < 64; count++) {
+        if (m_parallel && (!count || pc % (1u << Memory::kCodePageShift) == 0) && pc < ram.size())
+            m_memory.markCodePage(pc);
         decoder.seek(pc);
         const std::uint32_t word = decoder.extractSwap<std::uint32_t>();
         if (word == 0)
@@ -898,7 +924,7 @@ const Core::Interpreter::Block &Core::Interpreter::getBlock(Utils::BeDecoder &de
             m_memory.markCodePage(offset);
         m_memory.markCodePage(startPc + validatedWords * 4 - 1);
     }
-    b.validatedEpoch = m_memory.codeEpoch();
+    b.validatedEpoch = m_parallel ? decodedEpoch : m_memory.codeEpoch();
     Block &stored = m_blockCache.insert_or_assign(startPc, std::move(b)).first->second;
     slot = {startPc, &stored};
     return stored;
@@ -961,6 +987,7 @@ bool Core::Interpreter::handleBlockException(const Core::Exception &e)
     Utils::Log::error("[PC=0x{:08X}] {}", ppc, e.what());
     if (!e.isFatal())
         return false;
+    const SharedScope shared(*this);
     Diag::dumpCrashContext(*this, ppc, e.what());
     // Same bring-up policy as step(): a fatal fault on a secondary thread kills only that thread
     // and the boot continues; on the main thread it stops the interpreter.

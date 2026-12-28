@@ -8,13 +8,21 @@
 ** sleeps, blocks (join) or exits; only then does the scheduler save its CPU context and load
 ** another runnable thread's context into the interpreter's live registers. This gives correct
 ** OSThread semantics with zero locks and fully deterministic behaviour.
+**
+** After enableParallelCores() each emulated core has its own host thread instead (see
+** Interpreter::run): a core only runs the threads allowed on it, one with nothing to run waits for
+** a wake-up, and every member is called with GuestLock held, between enterCore() and leaveCore().
 */
 
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -84,6 +92,9 @@ namespace Core {
             bool blockOn(Interpreter &cpu, std::uint32_t key, bool retryInstruction = false);
             bool blockWithTimeout(Interpreter &cpu, std::uint32_t key, std::uint64_t ticks);
             void advanceTicks(std::uint64_t ticks);
+            // Time the current core spent running. The cores share one clock, which follows the core
+            // that is furthest ahead rather than the sum of their work.
+            void chargeTicks(std::uint64_t ticks);
             void advanceFrame(std::uint64_t period);
             void waitForFrame(Interpreter &cpu, std::uint64_t period);
             void waitForSwap(Interpreter &cpu);
@@ -127,6 +138,7 @@ namespace Core {
             bool yieldRetryOnce(Interpreter &cpu);
             std::size_t wakeAll(std::uint32_t key); // wake every thread blocked on key; returns count woken
             std::size_t wakeOne(std::uint32_t key); // highest-priority waiter
+            void makeReady(ThreadContext &thread); // it may run again: tell the cores it is allowed on
 
             // Park the current (synthetic) thread: it leaves the runnable set until some HLE
             // component re-arms it by hand. Returns false if nobody else is runnable, in which
@@ -139,7 +151,33 @@ namespace Core {
             [[nodiscard]] const std::vector<std::unique_ptr<ThreadContext>> &threads() const { return m_threads; }
             [[nodiscard]] const ThreadContext *current() const { return m_current; }
             [[nodiscard]] ThreadContext *current() { return m_current; }
-            [[nodiscard]] std::uint64_t now() const { return m_now; } // Espresso time-base ticks
+            // Espresso time-base ticks. Guest code reads it (mftb) without GuestLock.
+            [[nodiscard]] std::uint64_t now() const { return __atomic_load_n(&m_now, __ATOMIC_RELAXED); }
+
+            // --- One host thread per emulated core -------------------------------------------------
+            static constexpr unsigned coreCount = 3, mainCore = 1;
+            // Called once, by the main core's thread while it runs the only guest thread. `idlePc` is
+            // where a core with nothing to run is sent.
+            void enableParallelCores(const Interpreter &cpu, std::uint32_t idlePc);
+            void enterCore(unsigned core) // the caller just took GuestLock
+            {
+                m_activeCore = core;
+                m_current = m_cores[core].current;
+            }
+            void leaveCore() { m_cores[m_activeCore].current = m_current; }
+            // Loads the best thread waiting for the current core, if any.
+            bool takeReady(Interpreter &cpu);
+            // Every core waits and no thread is ready.
+            [[nodiscard]] bool allIdle() const;
+            [[nodiscard]] bool allFinished() const;
+            // Jumps to the next timed wake-up, unless it is more than `limit` ticks away.
+            bool skipToNextWake(std::uint64_t limit);
+            [[nodiscard]] bool anySleeper() const { return nextSleeper() != nullptr; }
+            // Changes whenever the current core may have something new to run.
+            [[nodiscard]] std::uint32_t wakeCount() const { return m_cores[m_activeCore].wakes.load(std::memory_order_relaxed); }
+            // Without GuestLock: returns when wakeCount() of `core` left `seen`, or after `timeout`.
+            void waitForWake(unsigned core, std::uint32_t seen, std::chrono::microseconds timeout);
+            void wakeCores(std::uint32_t mask);
             void setCurrentName(const std::string &name)
             {
                 if (m_current)
@@ -153,6 +191,22 @@ namespace Core {
             ThreadContext *pickRunnable(ThreadContext *exclude); // may advance the clock to wake sleepers
             std::uint64_t frameDeadline(std::uint64_t period);
             bool reschedule(Interpreter &cpu, std::uint32_t resumePc, bool timesliceOtherCores);
+            bool rescheduleCore(Interpreter &cpu, std::uint32_t resumePc);
+            ThreadContext *pickForCore(const ThreadContext *exclude);
+            [[nodiscard]] const ThreadContext *nextSleeper() const;
+
+            struct HostCore {
+                    ThreadContext *current{nullptr}; // while the core does not hold GuestLock
+                    std::unique_ptr<ThreadContext> idle; // what it "runs" when it has no thread
+                    std::uint64_t clock{0};
+                    std::atomic<std::uint32_t> wakes{0};
+                    std::atomic<bool> sleeping{false};
+                    std::mutex mutex;
+                    std::condition_variable wake;
+            };
+            std::unique_ptr<HostCore[]> m_cores; // coreCount of them, once parallel
+            unsigned m_activeCore{mainCore};
+            bool m_parallel{false};
 
             struct MutexState {
                     std::uint32_t owner{0}; // OSThread handle of the holder (0 = free)

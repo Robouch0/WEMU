@@ -285,6 +285,11 @@ namespace {
         cpu.m_gpr[3] = 0;
     }
     void hle_cache_noop(Core::Interpreter &cpu) { cpu.m_gpr[3] = 0; }
+    void hle_memory_barrier(Core::Interpreter &cpu)
+    {
+        cpu.memoryBarrier();
+        cpu.m_gpr[3] = 0;
+    }
     void hle_OSIsAddressRangeDCValid(Core::Interpreter &cpu) { cpu.m_gpr[3] = 1; }
 
     // ---- Panic / report visibility -------------------------------------------------
@@ -904,8 +909,8 @@ void RegisterCoreinitExtraFunctions()
     sh.registerSyscall("DCStoreRangeNoSync", hle_cache_noop);
     sh.registerSyscall("DCTouchRange", hle_cache_noop);
     sh.registerSyscall("ICInvalidateRange", hle_cache_noop);
-    sh.registerSyscall("OSMemoryBarrier", hle_cache_noop);
-    sh.registerSyscall("OSCoherencyBarrier", hle_cache_noop);
+    sh.registerSyscall("OSMemoryBarrier", hle_memory_barrier);
+    sh.registerSyscall("OSCoherencyBarrier", hle_memory_barrier);
     sh.registerSyscall("OSIsAddressRangeDCValid", hle_OSIsAddressRangeDCValid);
 
     // Panic / report

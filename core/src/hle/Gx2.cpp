@@ -801,6 +801,7 @@ namespace {
                 if (!frameHost.worker)
                     frameHost.worker = std::make_unique<ReplayWorker>();
                 Core::Profile::Scope waiting(Core::Profile::Stage::GpuWait);
+                const Core::Interpreter::WaitScope othersRun;
                 frameHost.worker->wait();
             }
             if (frameHost.replayer)
@@ -1308,7 +1309,10 @@ namespace {
     {
         if (auto &host = hostReplayState(); std::exchange(host.cpuTargetsEnd, 0)) {
             Core::Profile::Scope waiting(Core::Profile::Stage::GpuWait);
-            host.worker->waitCheckpoint();
+            {
+                const Core::Interpreter::WaitScope othersRun;
+                host.worker->waitCheckpoint();
+            }
             host.replayer->deliverCheckpoint(cpu.m_memory);
         }
         cpu.m_gpr[3] = kInvalidateRendering;

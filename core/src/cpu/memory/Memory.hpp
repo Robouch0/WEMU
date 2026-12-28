@@ -79,8 +79,7 @@ namespace Core {
                 // calloc hands out lazily zeroed pages for a block this large, so the arena costs
                 // nothing until a title touches it.
                 m_overlayArena.reset(static_cast<char *>(std::calloc(OVERLAY_ARENA_SIZE, 1)));
-                m_codePages.resize((size >> kCodePageShift) / 64 + 1, 0);
-                m_tracking = std::make_unique<WriteTracking>(m_codePages.size(), (size >> kCodePageShift) + 1);
+                m_tracking = std::make_unique<WriteTracking>((size >> kCodePageShift) / 64 + 1, (size >> kCodePageShift) + 1);
                 m_slowPages = m_tracking->slowPages.data();
             }
 
@@ -135,13 +134,13 @@ namespace Core {
                 if (ptr && address >= m_virtAddress && offset < m_memory.size()) {
                     bool code = false;
                     for (std::size_t page = offset >> kCodePageShift, last = (offset + bytes - 1) >> kCodePageShift; page <= last; ++page) {
-                        code |= m_codePages[page / 64] >> (page % 64) & 1;
+                        code |= isCode(page);
                         // The caller writes through the view now; count it before the bytes change.
                         if (isWatchedPage(page))
                             m_tracking->pageWrites[page].fetch_add(1, std::memory_order_acq_rel);
                     }
                     if (code)
-                        ++m_codeEpoch;
+                        m_tracking->codeEpoch.fetch_add(1, std::memory_order_acq_rel);
                 }
                 return ptr;
             }
@@ -185,8 +184,8 @@ namespace Core {
             void markCodePage(const std::size_t offset)
             {
                 const std::size_t page = offset >> kCodePageShift;
-                if (page / 64 < m_codePages.size()) {
-                    m_codePages[page / 64] |= std::uint64_t{1} << (page % 64);
+                if (page / 64 < m_tracking->codePages.size()) {
+                    m_tracking->codePages[page / 64].fetch_or(std::uint64_t{1} << (page % 64), std::memory_order_seq_cst);
                     m_slowPages[page / 64].fetch_or(std::uint64_t{1} << (page % 64), std::memory_order_relaxed);
                     refuseDirectStores(page);
                 }
@@ -194,13 +193,12 @@ namespace Core {
             [[nodiscard]] bool isCodePage(const std::size_t offset) const noexcept
             {
                 // Callers pass offsets inside main RAM, which the bitmap covers completely.
-                const std::size_t page = offset >> kCodePageShift;
-                return m_codePages[page / 64] >> (page % 64) & 1;
+                return isCode(offset >> kCodePageShift);
             }
             void clearCodePages() noexcept
             {
-                for (std::size_t i = 0; i < m_codePages.size(); ++i) {
-                    const auto code = std::exchange(m_codePages[i], 0);
+                for (std::size_t i = 0; i < m_tracking->codePages.size(); ++i) {
+                    const auto code = m_tracking->codePages[i].exchange(0, std::memory_order_seq_cst);
                     if (!code)
                         continue;
                     // Another thread may start watching these pages meanwhile: watchWrites() marks
@@ -210,7 +208,7 @@ namespace Core {
                     for (auto bits = m_directPages ? code : 0; bits; bits &= bits - 1)
                         allowDirectStores(i * 64 + static_cast<std::size_t>(std::countr_zero(bits)));
                 }
-                ++m_codeEpoch;
+                m_tracking->codeEpoch.fetch_add(1, std::memory_order_acq_rel);
             }
             // Write tracking for host caches of guest data (decoded textures, converted vertex
             // arrays). watchWrites() arms the main-RAM pages of a range for good; every later store
@@ -268,7 +266,7 @@ namespace Core {
             [[nodiscard]] const std::atomic<std::uint64_t> *slowPages() const noexcept { return m_slowPages; }
             // For generated code that tracks stores itself (as noteStore does): a slow page whose
             // code bit is clear only needs its write counter advanced after the store.
-            [[nodiscard]] const std::uint64_t *codePageBits() const noexcept { return m_codePages.data(); }
+            [[nodiscard]] const std::atomic<std::uint64_t> *codePageBits() const noexcept { return m_tracking->codePages.data(); }
             [[nodiscard]] std::atomic<std::uint32_t> *pageWriteCounters() noexcept { return m_tracking->pageWrites.data(); }
             // For generated code, one entry per 4 KiB page of the guest's address space: what to add to a
             // guest address to get its host address, or 0 when the access must go through Memory. An
@@ -306,9 +304,44 @@ namespace Core {
             [[nodiscard]] std::uint8_t *lockedCacheData() noexcept { return reinterpret_cast<std::uint8_t *>(m_lockedCache.data()); }
             // OVERLAY_ARENA_SIZE bytes no write tracking applies to; null when the host refused them.
             [[nodiscard]] std::uint8_t *overlayArenaData() noexcept { return reinterpret_cast<std::uint8_t *>(m_overlayArena.get()); }
-            [[nodiscard]] bool codeWritten() const noexcept { return m_codeWritten; }
-            [[nodiscard]] std::uint64_t codeEpoch() const noexcept { return m_codeEpoch; }
-            void clearCodeWritten() noexcept { m_codeWritten = false; }
+            // With several host threads, a core may miss this flag when another one clears it: it then
+            // leaves its block later, at the next codeEpoch() check, as PowerPC code expects without icbi.
+            [[nodiscard]] bool codeWritten() const noexcept { return m_tracking->codeWritten.load(std::memory_order_relaxed); }
+            [[nodiscard]] std::uint64_t codeEpoch() const noexcept { return m_tracking->codeEpoch.load(std::memory_order_acquire); }
+            void clearCodeWritten() noexcept { m_tracking->codeWritten.store(false, std::memory_order_relaxed); }
+
+            // Atomic towards every host thread. Stores `desired` when the guest word (or doubleword) at
+            // `address` holds `expected`, which is otherwise updated with what it holds.
+            template<typename T>
+            [[nodiscard]] bool compareExchange(const std::uint32_t address, T &expected, const T desired)
+            {
+                auto *ptr = const_cast<std::uint8_t *>(std::as_const(*this).hostPtr(address, sizeof(T)));
+                if (!ptr)
+                    throw MemoryException(std::format("Unmapped atomic access<{}> @ 0x{:08X}", sizeof(T), address));
+                if (reinterpret_cast<std::uintptr_t>(ptr) % sizeof(T)) { // not atomic on the console either
+                    const T value = read<T>(address);
+                    if (value == expected)
+                        write<T>(address, desired);
+                    return std::exchange(expected, value) == value;
+                }
+                T held = std::byteswap(expected);
+                const bool stored =
+                        __atomic_compare_exchange_n(reinterpret_cast<T *>(ptr), &held, std::byteswap(desired), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                expected = std::byteswap(held);
+                const std::size_t offset = static_cast<std::size_t>(address) - m_virtAddress;
+                if (stored && address >= m_virtAddress && offset < m_memory.size() && isSlowPage(offset))
+                    noteStore(offset, sizeof(T));
+                return stored;
+            }
+            // Applies `change` to the guest value at `address` atomically and returns the previous one.
+            template<typename T, typename Change>
+            T atomicUpdate(const std::uint32_t address, Change change)
+            {
+                T value = read<T>(address);
+                while (!compareExchange<T>(address, value, change(value)))
+                    ;
+                return value;
+            }
 
             [[nodiscard]] std::uint32_t heapAllocate(const std::uint32_t size, std::uint32_t align)
             {
@@ -418,12 +451,22 @@ namespace Core {
             }
 
             struct WriteTracking {
-                    WriteTracking(std::size_t words, std::size_t pages) : slowPages(words), watchedPages(words), pageWrites(pages) {}
+                    WriteTracking(std::size_t words, std::size_t pages) :
+                        slowPages(words), watchedPages(words), codePages(words), pageWrites(pages)
+                    {
+                    }
                     std::vector<std::atomic<std::uint64_t>> slowPages; // code or watched: stores take the slow path
                     std::vector<std::atomic<std::uint64_t>> watchedPages;
+                    std::vector<std::atomic<std::uint64_t>> codePages; // hold decoded guest code
                     std::vector<std::atomic<std::uint32_t>> pageWrites;
                     std::atomic<bool> untracked{false};
+                    std::atomic<bool> codeWritten{false};
+                    std::atomic<std::uint64_t> codeEpoch{1}; // blocks start at epoch 0, i.e. unvalidated
             };
+            [[nodiscard]] bool isCode(const std::size_t page) const noexcept
+            {
+                return m_tracking->codePages[page / 64].load(std::memory_order_relaxed) >> (page % 64) & 1;
+            }
             [[nodiscard]] bool isSlowPage(const std::size_t offset) const noexcept
             {
                 const std::size_t page = offset >> kCodePageShift;
@@ -491,9 +534,9 @@ namespace Core {
             void noteStore(const std::size_t offset, const std::size_t bytes) noexcept
             {
                 for (std::size_t page = offset >> kCodePageShift, last = (offset + bytes - 1) >> kCodePageShift; page <= last; ++page) {
-                    if (m_codePages[page / 64] >> (page % 64) & 1) {
-                        m_codeWritten = true;
-                        ++m_codeEpoch;
+                    if (isCode(page)) {
+                        m_tracking->codeWritten.store(true, std::memory_order_relaxed);
+                        m_tracking->codeEpoch.fetch_add(1, std::memory_order_acq_rel);
                     }
                     if (isWatchedPage(page))
                         m_tracking->pageWrites[page].fetch_add(1, std::memory_order_acq_rel);
@@ -516,12 +559,9 @@ namespace Core {
                     void operator()(void *ptr) const noexcept { std::free(ptr); }
             };
             std::unique_ptr<char, FreeDeleter> m_overlayArena;
-            std::vector<std::uint64_t> m_codePages;
             std::unique_ptr<WriteTracking> m_tracking;
             std::atomic<std::uint64_t> *m_slowPages{};
             std::unique_ptr<std::atomic<std::uintptr_t>[], FreeDeleter> m_directPages;
-            bool m_codeWritten{false};
-            std::uint64_t m_codeEpoch{1}; // blocks start at epoch 0, i.e. unvalidated
             std::size_t m_heapPtr = HEAP_BASE;
             std::unordered_map<std::uint32_t, std::uint32_t> m_heapAllocations;
             std::map<std::uint32_t, std::uint32_t> m_heapFree;

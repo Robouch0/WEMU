@@ -131,6 +131,7 @@ namespace Core::Instruction {
         // Import interception: RPL import stubs live at 0xC0000xxx (outside the flat buffer).
         // Dispatch to the HLE handler and return to LR, just like SC does.
         if (cpu.m_ctr >= 0xC0000000U) {
+            const Core::Interpreter::SharedScope shared(cpu);
             const auto it = cpu.m_importBySentinel.find(cpu.m_ctr);
             const std::string *sym_name = it != cpu.m_importBySentinel.end() ? it->second : nullptr;
             cpu.m_hle_redirected = false;

@@ -442,6 +442,9 @@ namespace Core::Jit::Arm64 {
             case E_SYNC:
             case E_ISYNC:
             case E_EIEIO:
+                if (m_layout.parallel)
+                    dmbIsh();
+                return true;
             case E_DCBST:
             case E_DCBF:
             case E_DCBI:

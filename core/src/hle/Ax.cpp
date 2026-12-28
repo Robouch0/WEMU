@@ -378,7 +378,7 @@ namespace Core::Ax {
         t->gpr[1] = (g_axStackTop & ~0xFu) - 8;
         t->gpr[2] = cpu.m_gpr[2]; // SDA bases (shared address space)
         t->gpr[13] = cpu.m_gpr[13];
-        t->state = Core::ThreadContext::State::Ready;
+        cpu.m_scheduler.makeReady(*t);
         // The scheduler's next preempt/switch point picks it up (priority 0 beats everything).
     }
 

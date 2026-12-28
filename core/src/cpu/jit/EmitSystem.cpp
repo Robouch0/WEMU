@@ -14,6 +14,10 @@ namespace Core::Jit {
         const std::uint32_t spr = ((i.spr >> 5) & 0x1F) | ((i.spr & 0x1F) << 5);
         switch (id) {
             case E_SYNC:
+                // x86 only reorders a load before an earlier store: the other barriers need nothing.
+                if (m_layout.parallel)
+                    mfence();
+                return true;
             case E_ISYNC:
             case E_EIEIO:
             case E_DCBST:

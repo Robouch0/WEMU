@@ -44,7 +44,7 @@ namespace Core::Instruction {
                 cpu.m_gpr[instr.rt] = static_cast<std::uint32_t>(cpu.m_scheduler.now() >> 32);
                 break;
             case 1007: // UPIR: user-mode processor ID, consistent with OSGetCoreId
-                cpu.m_gpr[instr.rt] = cpu.m_scheduler.currentCoreId();
+                cpu.m_gpr[instr.rt] = cpu.coreId();
                 break;
             default:
                 break;

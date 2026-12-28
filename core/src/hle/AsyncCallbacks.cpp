@@ -92,7 +92,7 @@ namespace {
         t->gpr[4] = call.args[1];
         t->gpr[5] = call.args[2];
         t->gpr[6] = call.args[3];
-        t->state = Core::ThreadContext::State::Ready;
+        cpu.m_scheduler.makeReady(*t);
         g_inFlight = true;
     }
 

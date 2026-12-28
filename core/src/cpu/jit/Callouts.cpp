@@ -17,7 +17,7 @@
 
 namespace Core::Jit {
     namespace {
-        std::exception_ptr g_pending; // single emulation thread
+        thread_local std::exception_ptr g_pending; // one per emulated core's host thread
 
         using Handler = void (*)(Interpreter &, const EncodedInstruction &);
 
@@ -30,7 +30,8 @@ namespace Core::Jit {
             // unless the call switched threads, stopped the interpreter, wrote decoded code or
             // changed the hooks: the dispatch loop handles those.
             constexpr bool hle = Id == E_SC || Id == E_BCTR;
-            const std::uint64_t epoch = hle ? cpu.m_memory.codeEpoch() : 0;
+            // Another core may have written code since this one last checked its blocks.
+            const std::uint64_t epoch = cpu.m_syncedEpoch;
             const std::size_t hooks = hle ? cpu.m_hooks.size() : 0;
             cpu.m_pc = pc;
             cpu.m_nextPc = pc + INSTR_SIZE;
@@ -68,7 +69,8 @@ namespace Core::Jit {
     std::uint32_t runHook(Interpreter &cpu, const std::uint32_t pc) noexcept
     {
         // Interpreter::run's hook dispatch: the hook replaces the function, which returns to LR.
-        const std::uint64_t epoch = cpu.m_memory.codeEpoch();
+        const std::uint64_t epoch = cpu.m_syncedEpoch;
+        const Interpreter::SharedScope shared(cpu);
         const std::size_t hooks = cpu.m_hooks.size();
         cpu.m_pc = pc;
         try {

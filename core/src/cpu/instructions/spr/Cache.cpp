@@ -13,22 +13,23 @@ namespace Core::Instruction {
     /**
      * @brief Synchronize.
      *        Ensures all previous memory accesses are complete before subsequent ones begin.
-     *        No-op in a single-threaded interpreter.
+     *        No-op while one host thread runs every core.
      * @param cpu   Interpreter state.
      * @param instr Encoded instruction (no significant fields).
      */
-    void SYNC(Interpreter &cpu, const EncodedInstruction &instr) {} // TODO
+    void SYNC(Interpreter &cpu, const EncodedInstruction &instr) { cpu.memoryBarrier(); }
 
-    void ISYNC(Interpreter &cpu, const EncodedInstruction &instr) {} // TODO
+    // Ends the acquisition of a lock: no later access may move before it.
+    void ISYNC(Interpreter &cpu, const EncodedInstruction &instr) { cpu.memoryBarrier(); }
 
     /**
      * @brief Enforce In-Order Execution of I/O.
      *        Memory barrier for I/O operations.
-     *        No-op in a single-threaded interpreter.
+     *        No-op while one host thread runs every core.
      * @param cpu   Interpreter state.
      * @param instr Encoded instruction (no significant fields).
      */
-    void EIEIO(Interpreter &cpu, const EncodedInstruction &instr) {} // TODO
+    void EIEIO(Interpreter &cpu, const EncodedInstruction &instr) { cpu.memoryBarrier(); }
 
     /**
      * @brief Data Cache Block Store.

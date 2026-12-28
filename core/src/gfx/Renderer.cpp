@@ -11,6 +11,7 @@
 #include "GpuQuadRasterizer.hpp"
 #include "GpuRenderGraph.hpp"
 #include "Renderer.hpp"
+#include "cpu/interpreter/Interpreter.hpp"
 #include "utils/DisplayTiming.hpp"
 #include "utils/FrameProfiler.hpp"
 #include "utils/PreciseSleep.hpp"
@@ -252,8 +253,10 @@ void Renderer::pacePresentation(unsigned swapInterval)
         m_lastFlip = now;
     } else {
         const auto deadline = m_lastFlip + target;
-        if (now < deadline)
+        if (now < deadline) {
+            const Core::Interpreter::WaitScope othersRun;
             Utils::preciseSleepFor(deadline - now);
+        }
         m_lastFlip = std::max(deadline, now - target);
     }
     m_pacingReady = true;

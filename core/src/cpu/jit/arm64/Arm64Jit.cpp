@@ -260,6 +260,7 @@ namespace Core::Jit {
                 layout.ramBytes = static_cast<std::uint32_t>(ram.size());
                 layout.table = table.get();
                 layout.memory = &cpu.m_memory;
+                layout.parallel = cpu.m_parallel;
                 layout.profile = profile;
                 layout.nativeMask = nativeFamilies();
                 if (layout.ramBytes < 4096)
@@ -381,6 +382,7 @@ namespace Core::Jit {
     void Arm64Jit::sync(const std::uint64_t codeEpoch, const std::size_t hookCount)
     {
         Impl &d = *m_impl;
+        d.cpu.m_syncedEpoch = codeEpoch;
         // A hook added inside a compiled block must split it, as it splits decoded blocks.
         if (hookCount != d.seenHooks) {
             if (d.seenHooks != ~std::size_t{0})
