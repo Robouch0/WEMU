@@ -1661,7 +1661,7 @@ namespace Core::Gfx::Latte {
                                 "#version 450\nlayout(location=1) in vec4 attributes[16];\n{}"
                                 "layout(location=16) noperspective out float windowDepth;\n"
                                 "invariant gl_Position; precise gl_Position; precise windowDepth;\n"
-                                "layout(set=0,binding=17,std140) uniform Constants {{ vec4 c[256]; vec4 borders[16]; vec4 sampling[16]; "
+                                "layout(set=1,binding=17,std140) uniform Constants {{ vec4 c[256]; vec4 borders[16]; vec4 sampling[16]; "
                                 "vec4 k[{}]; }} u;\n"
                                 "layout(push_constant) uniform Viewport {{ vec2 scale; float depthEnabled; float unused; vec4 window; vec2 depth; "
                                 "layout(offset=48) ivec4 inputParams[4]; }} viewport;\n",

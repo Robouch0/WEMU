@@ -103,19 +103,26 @@ void main() {
     windowDepth=depthAndW.x;
 }
 )";
-        // The source of a translated vertex shader as the host compiles it: its samplers follow the 16
-        // pixel bindings. Empty when it lacks one. `patched` backs the view when it differs.
+        // Bindings 0 to 16 are the constants and textures of the pixel shader, 17 to 33 those of the
+        // vertex shader. Each stage has its own descriptor set: MoltenVK numbers the resources of a set
+        // in order and writes the numbers in the Metal source, so with a common set the source of a
+        // shader changed with the textures of the other one, and Metal compiled it again for each pair.
+        constexpr unsigned kVertexBindings = 17;
+        constexpr unsigned stageSet(unsigned binding) { return binding >= kVertexBindings; }
+
+        // The source of a translated vertex shader as the host compiles it, its samplers moved to its
+        // bindings. Empty when it lacks one. `patched` backs the view when it differs.
         std::string_view samplerSource(const Latte::FragmentShader &shader, std::string &patched)
         {
             if (shader.textures.empty())
                 return shader.source;
             patched = shader.source;
             for (const auto &binding: shader.textures) {
-                const auto old = "binding=" + std::to_string(binding.binding) + ")";
+                const auto old = "set=0,binding=" + std::to_string(binding.binding) + ")";
                 const auto pos = patched.find(old);
                 if (pos == std::string::npos)
                     return {};
-                patched.replace(pos, old.size(), "binding=" + std::to_string(binding.binding + 17) + ")");
+                patched.replace(pos, old.size(), "set=1,binding=" + std::to_string(binding.binding + kVertexBindings) + ")");
             }
             return patched;
         }
@@ -773,7 +780,7 @@ void main() {
                         RasterDraw::Blend blend;
                 };
                 struct PipelineBundle {
-                        VkDescriptorSetLayout setLayout{};
+                        std::array<VkDescriptorSetLayout, 2> setLayouts{}; // see stageSet()
                         VkPipelineLayout layout{};
                         VkPipeline pipeline{};
                 };
@@ -1031,7 +1038,8 @@ void main() {
                 {
                     vkDestroyPipeline(device, bundle.pipeline, nullptr);
                     vkDestroyPipelineLayout(device, bundle.layout, nullptr);
-                    vkDestroyDescriptorSetLayout(device, bundle.setLayout, nullptr);
+                    for (const auto layout: bundle.setLayouts)
+                        vkDestroyDescriptorSetLayout(device, layout, nullptr);
                 }
                 const PipelineBundle &remember(const PipelineKey &key, const PipelineBundle &created)
                 {
@@ -1115,22 +1123,24 @@ void main() {
                         shaders[1] = nothing.get();
                     }
                     PipelineBundle created;
-                    std::vector<VkDescriptorSetLayoutBinding> bindings{
-                            {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-                    if (draw.vertexStage.shader)
-                        bindings.push_back({17, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr});
-                    for (const auto binding: textureBindings)
-                        bindings.push_back({binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-                                            binding > 17 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
-                    VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-                    si.bindingCount = bindings.size();
-                    si.pBindings = bindings.data();
-                    check(vkCreateDescriptorSetLayout(device, &si, nullptr, &created.setLayout), "create descriptor layout");
+                    for (unsigned set = 0; set < created.setLayouts.size(); ++set) {
+                        const VkShaderStageFlags stage = set ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+                        std::vector<VkDescriptorSetLayoutBinding> bindings{
+                                {set * kVertexBindings, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, stage, nullptr}};
+                        for (const auto binding: textureBindings)
+                            if (stageSet(binding) == set)
+                                bindings.push_back({binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stage, nullptr});
+                        VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                        si.bindingCount = bindings.size();
+                        si.pBindings = bindings.data();
+                        check(vkCreateDescriptorSetLayout(device, &si, nullptr, &created.setLayouts[set]), "create descriptor layout");
+                    }
                     std::vector<VkShaderModule> modules;
                     VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};
                     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-                    li.setLayoutCount = li.pushConstantRangeCount = 1;
-                    li.pSetLayouts = &created.setLayout;
+                    li.setLayoutCount = unsigned(created.setLayouts.size());
+                    li.pSetLayouts = created.setLayouts.data();
+                    li.pushConstantRangeCount = 1;
                     li.pPushConstantRanges = &push;
                     check(vkCreatePipelineLayout(device, &li, nullptr, &created.layout), "create pipeline layout");
                     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -2061,8 +2071,9 @@ void main() {
                         vkDestroyShaderModule(device, module, nullptr);
                     if (descriptorPool)
                         vkDestroyDescriptorPool(device, descriptorPool, nullptr);
-                    if (setLayout && !cachedPipeline)
-                        vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
+                    if (!cachedPipeline)
+                        for (const auto set: setLayouts)
+                            vkDestroyDescriptorSetLayout(device, set, nullptr);
                     if (framebuffer && !colorImage)
                         vkDestroyFramebuffer(device, framebuffer, nullptr);
                     for (const auto &entry: framebuffers)
@@ -2274,32 +2285,33 @@ void main() {
                         textureBindings.push_back(texture.binding);
                     }
                     const auto &cached = context.pipelineFor(key, vertex, fragment, draw, textureBindings, pass);
-                    setLayout = cached.setLayout;
+                    setLayouts = cached.setLayouts;
                     layout = cached.layout;
                     pipeline = cached.pipeline;
                     cachedPipeline = true;
-                    VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, draw.vertexStage.shader ? 2u : 1u},
+                    VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
                                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<std::uint32_t>(textures.size())}};
                     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-                    dpi.maxSets = 1;
+                    dpi.maxSets = 2;
                     dpi.poolSizeCount = textures.empty() ? 1 : 2;
                     dpi.pPoolSizes = sizes;
                     check(vkCreateDescriptorPool(device, &dpi, nullptr, &descriptorPool), "create descriptors");
                     VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
                     dai.descriptorPool = descriptorPool;
-                    dai.descriptorSetCount = 1;
-                    dai.pSetLayouts = &setLayout;
-                    check(vkAllocateDescriptorSets(device, &dai, &descriptor), "allocate descriptor");
+                    dai.descriptorSetCount = unsigned(setLayouts.size());
+                    dai.pSetLayouts = setLayouts.data();
+                    check(vkAllocateDescriptorSets(device, &dai, descriptors.data()), "allocate descriptor");
                     VkDescriptorBufferInfo bi{uniform, 0, sizeof(constants)};
                     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                    write.dstSet = descriptor;
+                    write.dstSet = descriptors[0];
                     write.descriptorCount = 1;
                     write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
                     write.pBufferInfo = &bi;
                     vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
                     if (draw.vertexStage.shader) {
                         VkDescriptorBufferInfo info{vertexUniform, 0, sizeof(vertexConstants)};
-                        write.dstBinding = 17;
+                        write.dstSet = descriptors[1];
+                        write.dstBinding = kVertexBindings;
                         write.pBufferInfo = &info;
                         vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
                     }
@@ -2485,7 +2497,8 @@ void main() {
                     vkCmdSetDepthBias(command, draw.depthBias.enabled && draw.depth.format == DepthFormat::Float32 ? draw.depthBias.constant : 0.f,
                                       draw.depthBias.enabled && draw.depth.format == DepthFormat::Float32 ? draw.depthBias.clamp : 0.f,
                                       draw.depthBias.enabled && draw.depth.format == DepthFormat::Float32 ? draw.depthBias.slope : 0.f);
-                    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptor, 0, nullptr);
+                    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, unsigned(descriptors.size()), descriptors.data(), 0,
+                                            nullptr);
                     const float scale[]{2.0f / float(rasterWidth(draw)), 2.0f / float(rasterHeight(draw)), draw.depth.test ? 1.f : 0.f};
                     struct VertexPush {
                             float scale[3], unused;
@@ -3145,7 +3158,7 @@ void main() {
                 {
                     VkDescriptorImageInfo info{sampler, textureView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                    write.dstSet = descriptor;
+                    write.dstSet = descriptors[stageSet(binding)];
                     write.dstBinding = binding;
                     write.descriptorCount = 1;
                     write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -3374,9 +3387,9 @@ void main() {
                 // Framebuffers for every color image this bundle has rendered into (see adopt()).
                 std::vector<std::pair<std::weak_ptr<ColorImage>, VkFramebuffer>> framebuffers;
                 VkExtent2D framebufferExtent{};
-                VkDescriptorSetLayout setLayout{};
+                std::array<VkDescriptorSetLayout, 2> setLayouts{}; // see stageSet()
                 VkDescriptorPool descriptorPool{};
-                VkDescriptorSet descriptor{};
+                std::array<VkDescriptorSet, 2> descriptors{};
                 VkPipelineLayout layout{};
                 VkPipeline pipeline{};
                 VkBuffer uniform{}, readback{}, vertexBuffer{}, targetBuffer{}, indexBuffer{};
@@ -4657,18 +4670,20 @@ void main() {
                     const auto &pipeline = context.pipelineFor(key, in.vertex, fragment, draw, key.bindings, pass, queued.fused);
 
                     mark(6);
-                    const auto descriptor = allocateDescriptor(segment, pipeline.setLayout);
+                    // Assembled vertices need no set of their own.
+                    const auto descriptors = allocateDescriptors(segment, pipeline.setLayouts, draw.vertexStage.shader ? 2 : 1);
                     std::vector<VkWriteDescriptorSet> writes;
                     const VkDescriptorBufferInfo constantsInfo{segment.buffer, constantsOffset, sizeof(in.constants)};
                     const VkDescriptorBufferInfo vertexConstantsInfo{segment.buffer, vertexConstantsOffset, sizeof(in.vertexConstants)};
                     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                    write.dstSet = descriptor;
+                    write.dstSet = descriptors[0];
                     write.descriptorCount = 1;
                     write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
                     write.pBufferInfo = &constantsInfo;
                     writes.push_back(write);
                     if (draw.vertexStage.shader) {
-                        write.dstBinding = 17;
+                        write.dstSet = descriptors[1];
+                        write.dstBinding = kVertexBindings;
                         write.pBufferInfo = &vertexConstantsInfo;
                         writes.push_back(write);
                     }
@@ -4705,7 +4720,8 @@ void main() {
                     const bool floatBias = draw.depthBias.enabled && draw.depth.format == DepthFormat::Float32;
                     vkCmdSetDepthBias(command, floatBias ? draw.depthBias.constant : 0.f, floatBias ? draw.depthBias.clamp : 0.f,
                                       floatBias ? draw.depthBias.slope : 0.f);
-                    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0, 1, &descriptor, 0, nullptr);
+                    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0, draw.vertexStage.shader ? 2 : 1,
+                                            descriptors.data(), 0, nullptr);
                     struct VertexPush {
                             float scale[3], unused;
                             float window[4], depth[2], alphaReference;
@@ -4722,6 +4738,7 @@ void main() {
                     push.window[2] = draw.vertexStage.viewport[2] * .5f;
                     push.window[3] = draw.vertexStage.viewport[3] * .5f;
                     push.depth[0] = draw.vertexStage.viewport[4];
+                        write.dstSet = descriptors[stageSet(write.dstBinding)];
                     push.depth[1] = draw.vertexStage.viewport[5];
                     push.alphaReference = draw.alphaTest.reference;
                     push.alphaFunction = std::int32_t(draw.alphaTest.function);
@@ -4972,14 +4989,15 @@ void main() {
                     return segment;
                 }
 
-                VkDescriptorSet allocateDescriptor(Segment &segment, VkDescriptorSetLayout layout)
+                std::array<VkDescriptorSet, 2> allocateDescriptors(Segment &segment, const std::array<VkDescriptorSetLayout, 2> &layouts,
+                                                                   unsigned count)
                 {
                     for (;; ++segment.descriptorPool) {
                         if (segment.descriptorPool == segment.descriptorPools.size()) {
                             const VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 512},
                                                                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2048}};
                             VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-                            info.maxSets = 256;
+                            info.maxSets = 512;
                             info.poolSizeCount = 2;
                             info.pPoolSizes = sizes;
                             VkDescriptorPool pool{};
@@ -4988,12 +5006,12 @@ void main() {
                         }
                         VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
                         info.descriptorPool = segment.descriptorPools[segment.descriptorPool];
-                        info.descriptorSetCount = 1;
-                        info.pSetLayouts = &layout;
-                        VkDescriptorSet set{};
-                        const auto result = vkAllocateDescriptorSets(device, &info, &set);
+                        info.descriptorSetCount = count;
+                        info.pSetLayouts = layouts.data();
+                        std::array<VkDescriptorSet, 2> sets{};
+                        const auto result = vkAllocateDescriptorSets(device, &info, sets.data());
                         if (result == VK_SUCCESS)
-                            return set;
+                            return sets;
                         if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL)
                             check(result, "allocate direct descriptor");
                     }
