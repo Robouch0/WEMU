@@ -784,6 +784,7 @@ namespace Core::Gfx {
                     std::vector<std::uint32_t> words;
                     std::optional<StreamOutTraits> streamOut;
                     bool foregroundOnly{}; // a background pass of this program failed: run the next ones at once
+                    std::uint32_t sampledResources{}; // see Latte::sampledResources()
                     std::shared_ptr<const Latte::Program> declaration;
                     std::shared_ptr<const Latte::VertexShader> vertexShader;
                     std::map<std::pair<std::array<unsigned, 4>, Latte::UniformBufferWindows>, std::shared_ptr<const Latte::FragmentShader>>

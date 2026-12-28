@@ -22,8 +22,7 @@ namespace Core::Gfx {
     struct FragmentVariant {
             bool biasedDepth{};
             unsigned fixedDepthBits{}; // 16 or 24: depth is quantized; 0: float depth
-            unsigned alphaFunction{7}; // 7 (ALWAYS): no alpha test
-            std::uint32_t alphaReference{}; // bits of the float
+            bool alphaTested{}; // the draw gives the function and the reference
             bool programmableBorder{};
             bool operator==(const FragmentVariant &) const = default;
     };

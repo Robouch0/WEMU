@@ -16,7 +16,8 @@
 namespace Core::Gfx::Latte {
 
     // The *Srgb variants are resources with a GX2 SRGB surface format: sampling decodes their RGB
-    // to linear, as Latte does. Bindings keep the base type and record the decode in `srgb`.
+    // to linear, as Latte does. Bindings keep the base type and record the decode in `srgb`. The
+    // source of a pixel shader is the same either way: the draw tells it (see kSrgbTexture).
     enum class TextureType { TwoD, TwoDArray, ThreeD, Cube, TwoDSrgb, TwoDArraySrgb, ThreeDSrgb, CubeSrgb };
     constexpr bool isSrgb(TextureType type) { return type >= TextureType::TwoDSrgb; }
     constexpr TextureType baseType(TextureType type) { return isSrgb(type) ? TextureType(int(type) - int(TextureType::TwoDSrgb)) : type; }
@@ -33,8 +34,16 @@ namespace Core::Gfx::Latte {
             bool comparison{};
             bool sizeQuery{}; // GET_TEXTURE_RESINFO: sampling.w carries the view's level count.
             bool derivativeLod{}; // SAMPLE coordinates proven available across the whole quad.
+            // The program addresses layers, and the source samples an array: a 2D surface is bound
+            // as an array of one layer, with kPlanarTexture set.
+            bool planarPath{};
             bool operator==(const TextureBinding &) const = default;
     };
+
+    // Bits of u.sampling[i].z beside bit 0, linear filtering: what a pixel shader needs to know of the
+    // texture a draw binds. Compiling them in would need another shader for each texture format.
+    constexpr int kSrgbTexture = 2; // texels decode to linear
+    constexpr int kPlanarTexture = 4; // a 2D surface where the program addresses the layers of an array
 
     using UniformBufferWindows = std::array<unsigned, 16>;
 
@@ -107,7 +116,8 @@ namespace Core::Gfx::Latte {
     // Initial reference-compatible subset, not a hardware-complete shader compiler.
     // ABI: locations 0..15 = interpolated inputs; set 0 binding 0 = 256 vec4 constants
     // (unused slots zero-filled); remaining bindings are normalized sampler2D or
-    // sampler2DArray/samplerCubeArray pairs. Resource types specialize source and shader cache keys.
+    // sampler2DArray/samplerCubeArray pairs. Resource types specialize shader cache keys, and the source
+    // only where the program does not tell which kind of texture it samples.
     // colorExport selects a direct guest color slot for an independent attachment
     // pass when onlyColorZero is true; it maps to native output location zero.
     // frontFace holds the SPI_PS_IN_CONTROL_1 front-face fields (zero when disabled): the
@@ -131,6 +141,8 @@ namespace Core::Gfx::Latte {
     [[nodiscard]] FragmentShader lowerColorExports(const Program &program, std::span<const TextureType> resourceTypes,
                                                    std::span<const unsigned> slots, unsigned positionRegister = 32, bool scalarReference = false,
                                                    unsigned frontFace = 0, unsigned linearInputs = 0);
+    // Pixel textures 0 to 31 a program samples: the types of the others do not matter to its shader.
+    [[nodiscard]] std::uint32_t sampledResources(const std::vector<std::uint32_t> &words);
     struct VertexShader : FragmentShader {};
     // Compute form of an unmasked, uniform-buffer-only vertex stream-output pass.
     // Strides are bytes; partial component writes preserve the supplied output bytes.

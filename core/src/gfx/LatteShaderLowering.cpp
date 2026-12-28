@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <bitset>
 #include <format>
 #include <map>
 #include <set>
@@ -725,6 +726,49 @@ namespace Core::Gfx::Latte {
         }
     } // namespace
 
+    namespace {
+        // Calls visit(resource, the three words) for each instruction that samples or queries a texture.
+        template<class Visit>
+        void visitSamples(const std::vector<std::uint32_t> &words, const Visit &visit)
+        {
+            for (std::size_t cf = 0; cf + 1 < words.size(); cf += 2) {
+                const auto w0 = words[cf], w1 = words[cf + 1];
+                if (isAluClause(w1))
+                    continue;
+                if (cfInst(w1) == CF_TEX) {
+                    const auto count = (((w1 >> 10) & 7) | ((w1 >> 16) & 8)) + 1;
+                    for (unsigned i = 0; i < count; ++i) {
+                        const auto offset = std::uint64_t(w0) * 2 + std::uint64_t(i) * 4;
+                        if (offset + 3 >= words.size())
+                            break;
+                        // Constant fetches, cube indices and gradients sample nothing by themselves.
+                        const auto op = words[offset] & 31;
+                        if (op == 0x06 || op == 0x0F || op == 0x10 || op == 0x11 || op == 0x12 || op == 0x13 || op == 0x18 || op == 0x1B)
+                            visit((words[offset] >> 8) & 255, std::span(words).subspan(offset, 3));
+                    }
+                }
+                if (cfEop(w1) || cfInst(w1) == CF_RETURN)
+                    break;
+            }
+        }
+        // Resources a program always addresses with an unnormalized third coordinate: the layer of an
+        // array. Compilers normalize the coordinates of every other kind of texture, and of the
+        // components they do not use.
+        std::bitset<256> layeredResources(const std::vector<std::uint32_t> &words)
+        {
+            std::bitset<256> layered, other;
+            visitSamples(words, [&](unsigned resource, std::span<const std::uint32_t> instruction) {
+                (instruction[1] >> 30 & 1 ? other : layered).set(resource);
+            });
+            return layered & ~other;
+        }
+    } // namespace
+    std::uint32_t sampledResources(const std::vector<std::uint32_t> &words)
+    {
+        std::uint32_t mask = 0;
+        visitSamples(words, [&](unsigned resource, std::span<const std::uint32_t>) { mask |= resource < 32 ? 1u << resource : 0u; });
+        return mask;
+    }
     static FragmentShader lowerShader(const Program &program, std::span<const TextureType> resourceTypes, bool vertexStage,
                                       bool onlyColorZero = false, unsigned colorExport = 0, unsigned bufferWindow = 0,
                                       const UniformBufferWindows &bufferWindows = {}, const std::array<unsigned, 4> *streamStrides = nullptr,
@@ -751,6 +795,8 @@ namespace Core::Gfx::Latte {
                         "r[0][0]=uintBitsToFloat(dispatch.first+(dispatch.span!=0u ? vertex%dispatch.span : vertex));\n"
                         "r[0][3]=uintBitsToFloat(dispatch.span!=0u ? vertex/dispatch.span : 0u);\n";
             std::set<unsigned> cubeIndices, uniformBuffers;
+            const auto layered = vertexStage ? std::bitset<256>{} : layeredResources(program.words);
+            bool planarSamples = false;
             for (unsigned i = 0; i < 16; ++i)
                 body += streamStrides
                                 ? std::format("r[{}]={}u<dispatch.inputs ? attributes.values[vertex*dispatch.inputs+{}u] : vec4(0.0);\n", i + 1, i, i)
@@ -1150,14 +1196,16 @@ namespace Core::Gfx::Latte {
                                 type != TextureType::Cube)
                                 throw std::runtime_error("unsupported texture resource type");
                             result.textures.push_back({resource, sampler, unsigned(result.textures.size() + 1), type, isSrgb(declared)});
+                            result.textures.back().planarPath =
+                                    layered[resource] && (type == TextureType::TwoD || type == TextureType::TwoDArray);
                             binding = result.textures.end() - 1;
                         }
                         // The host only takes whole offsets where it computes the level: others sample the base level.
                         const bool wholeOffsets = !(t2 & 0x421);
-                        const bool derivativeLod =
-                                !vertexStage && !scalarReference && texOp == 0x10 && binding->type == TextureType::TwoD && allActive &&
-                                !varyingWholeQuadUsed && wholeOffsets &&
+                        const bool wholeQuadLod =
+                                !vertexStage && !scalarReference && texOp == 0x10 && allActive && !varyingWholeQuadUsed && wholeOffsets &&
                                 std::none_of(jumpTargets.begin(), jumpTargets.end(), [&](const auto &target) { return target.first > cf / 2; });
+                        const bool derivativeLod = wholeQuadLod && binding->type == TextureType::TwoD;
                         binding->gather |= texOp == 0x0F;
                         binding->comparison |= compare;
                         binding->derivativeLod |= derivativeLod;
@@ -1172,7 +1220,8 @@ namespace Core::Gfx::Latte {
                                 wholeQuadWrites.read({(t0 >> 16) & 127, selector, false, false, false}, depth);
                         }
                         auto coords = std::format("{},{}", select(reg, (t2 >> 20) & 7), select(reg, (t2 >> 23) & 7));
-                        const bool array = binding->type == TextureType::TwoDArray;
+                        const bool planarPath = binding->planarPath;
+                        const bool array = planarPath || binding->type == TextureType::TwoDArray;
                         const bool volume = binding->type == TextureType::ThreeD;
                         const bool cube = binding->type == TextureType::Cube;
                         const auto lod = texOp == 0x11 ? select(reg, (t2 >> 29) & 7) : "0.0";
@@ -1190,10 +1239,14 @@ namespace Core::Gfx::Latte {
                                     texelOffset(5), binding->binding,
                                     texOp == 0x11 ? std::format("offsetLevelReference({},textureQueryLevels(tex{}))", lod, binding->binding) : "0");
                         const auto planar = coords;
+                        const auto isPlanar = std::format("(int(u.sampling[{}].z)&{})!=0", binding->binding - 1, kPlanarTexture);
+                        // A planar surface has one layer, whatever the program asks for.
+                        const auto layer = planarPath ? std::format("({} ? 0.0 : {})", isPlanar, select(reg, (t2 >> 26) & 7))
+                                                      : select(reg, (t2 >> 26) & 7);
                         if (volume)
                             coords += std::format(",{}", select(reg, (t2 >> 26) & 7));
                         if (array)
-                            coords += std::format(",arrayLayerReference({}{},textureSize(tex{},0).z)", select(reg, (t2 >> 26) & 7),
+                            coords += std::format(",arrayLayerReference({}{},textureSize(tex{},0).z)", layer,
                                                   texelOffset(10) != 0 ? std::format("+({:.1f})", texelOffset(10)) : "", binding->binding);
                         if (lodQuery) {
                             // x: the computed LOD relative to the base level, before clamping; y: the
@@ -1229,7 +1282,7 @@ namespace Core::Gfx::Latte {
                                 select(reg, (t2 >> (20 + c * 3)) & 7);
                             // Test exponent bits before clamping the layer. Metal fast math
                             // can fold isnan/isinf away even when the input is non-finite.
-                            const auto raw = array ? std::format("{},{}", planar, select(reg, (t2 >> 26) & 7)) : planar;
+                            const auto raw = array ? std::format("{},{}", planar, layer) : planar;
                             const unsigned n = array ? 3 : 2;
                             body += std::format("{{ vec{} coord=vec{}({}); vec4 sampled; "
                                                 "if(any(equal(floatBitsToUint(coord)&uvec{}(0x7f800000u),uvec{}(0x7f800000u)))) "
@@ -1244,7 +1297,7 @@ namespace Core::Gfx::Latte {
                                     "{{ float reference={}; vec{} coord=vec{}({}); vec4 state=u.sampling[{}]; vec4 sampled; "
                                     "if(any(isnan(coord))||any(isinf(coord))) "
                                     "sampled=vec4(compareDepthReference(vec4(u.borders[{}].r),reference,int(state.w)).x); "
-                                    "else if(state.z==1.0) {{ "
+                                    "else if((int(state.z)&1)!=0) {{ "
                                     "vec4 taps=textureGather(tex{},coord,0); "
                                     "vec4 passed=compareDepthReference(taps,reference,int(state.w)); "
                                     "vec2 fraction=fract(coord.xy*vec2(textureSize(tex{},0).xy)-vec2(0.5)); "
@@ -1252,32 +1305,47 @@ namespace Core::Gfx::Latte {
                                     "}} else sampled=vec4(compareDepthReference(vec4(textureLod(tex{},coord,0.0).r),reference,int(state.w)).x);\n",
                                     select(reg, (t2 >> 29) & 7), array ? 3 : 2, array ? 3 : 2, coords, binding->binding - 1, binding->binding - 1,
                                     binding->binding, binding->binding, binding->binding);
-                        } else if (array && texOp == 0x11) {
-                            body += std::format("{{ vec4 sampled=textureLod(tex{},vec3({}),{});\n", binding->binding, coords, lod);
-                        } else if (array) {
-                            body += std::format("{{ vec3 originalCoord=vec3({},{},{}); vec4 sampled; "
-                                                "if(any(equal(floatBitsToUint(originalCoord)&uvec3(0x7f800000u),uvec3(0x7f800000u)))) "
-                                                "sampled=u.borders[{}]; "
-                                                "else sampled=sampleArrayReference(tex{},vec3({}),u.sampling[{}]);\n",
-                                                select(reg, (t2 >> 20) & 7), select(reg, (t2 >> 23) & 7), select(reg, (t2 >> 26) & 7),
-                                                binding->binding - 1, binding->binding, coords, binding->binding - 1);
                         } else if (!volume) {
-                            binding->borderSample = true;
-                            const auto normal = derivativeLod && texelOffsets
-                                                        ? std::format("textureOffset(tex{},vec2({}),ivec2({},{}))", binding->binding, unmoved,
-                                                                      int(texelOffset(0)), int(texelOffset(5)))
-                                                : derivativeLod ? std::format("texture(tex{},uv)", binding->binding)
-                                                                : std::format("textureLod(tex{},uv,{})", binding->binding, lod);
-                            body += std::format("{{ vec2 uv=vec2({}); vec4 sampled; if(u.sampling[{}].w<0.0) "
-                                                "sampled=sampleBorderReference(tex{},uv,u.borders[{}],u.sampling[{}].z); else sampled={};\n",
-                                                coords, binding->binding - 1, binding->binding, binding->binding - 1, binding->binding - 1, normal);
+                            // The program tells whether it samples layers, not what the draw binds: such a
+                            // shader holds both paths, and each draw takes the one of its surface.
+                            const auto layers =
+                                    !array            ? std::string{}
+                                    : texOp == 0x11 ? std::format("sampled=textureLod(tex{},vec3({}),{});\n", binding->binding, coords, lod)
+                                                    : std::format("vec3 originalCoord=vec3({},{},{}); "
+                                                                  "if(any(equal(floatBitsToUint(originalCoord)&uvec3(0x7f800000u),uvec3(0x7f800000u)))) "
+                                                                  "sampled=u.borders[{}]; "
+                                                                  "else sampled=sampleArrayReference(tex{},vec3({}),u.sampling[{}]);\n",
+                                                                  select(reg, (t2 >> 20) & 7), select(reg, (t2 >> 23) & 7),
+                                                                  select(reg, (t2 >> 26) & 7), binding->binding - 1, binding->binding, coords,
+                                                                  binding->binding - 1);
+                            std::string surface;
+                            if (!array || planarPath) {
+                                binding->borderSample |= binding->type == TextureType::TwoD;
+                                planarSamples |= planarPath;
+                                const auto point = [&](const std::string &uv) { return planarPath ? std::format("vec3({},0.0)", uv) : uv; };
+                                const auto normal = wholeQuadLod && texelOffsets
+                                                            ? std::format("textureOffset(tex{},{},ivec2({},{}))", binding->binding,
+                                                                          point(std::format("vec2({})", unmoved)), int(texelOffset(0)),
+                                                                          int(texelOffset(5)))
+                                                    : wholeQuadLod ? std::format("texture(tex{},{})", binding->binding, point("uv"))
+                                                                   : std::format("textureLod(tex{},{},{})", binding->binding, point("uv"), lod);
+                                surface = std::format("vec2 uv=vec2({}); if(u.sampling[{}].w<0.0) "
+                                                      "sampled=sampleBorderReference(tex{},uv,u.borders[{}],u.sampling[{}].z); else sampled={};\n",
+                                                      planar, binding->binding - 1, binding->binding, binding->binding - 1, binding->binding - 1,
+                                                      normal);
+                            }
+                            body += planarPath ? std::format("{{ vec4 sampled; if({}) {{ {}}} else {{ {}}}\n", isPlanar, surface, layers)
+                                               : std::format("{{ vec4 sampled; {}", array ? layers : surface);
                         } else {
                             body += std::format("{{ vec4 sampled=textureLod(tex{},vec3({}),{});\n", binding->binding, coords, lod);
                         }
                         // sRGB resources decode texel colour, not depth comparisons or LOD queries;
                         // a gather returns four red values.
-                        if (binding->srgb && !compare && !lodQuery)
-                            body += texOp == 0x0F ? "sampled=srgbToLinear4(sampled);\n" : "sampled.rgb=srgbToLinear(sampled.rgb);\n";
+                        // Whether the bound texels are sRGB depends on the draw, not on the program.
+                        if (!compare && !lodQuery && (!vertexStage || binding->srgb))
+                            body += (vertexStage ? std::string{}
+                                                 : std::format("if((int(u.sampling[{}].z)&{})!=0) ", binding->binding - 1, kSrgbTexture)) +
+                                    (texOp == 0x0F ? "sampled=srgbToLinear4(sampled);\n" : "sampled.rgb=srgbToLinear(sampled.rgb);\n");
                         for (unsigned c = 0; c < 4; ++c) {
                             const auto selector = (t1 >> (9 + c * 3)) & 7;
                             if (selector != 7) {
@@ -1633,11 +1701,11 @@ float relativeConstant(int index,int channel) {
 )";
             // Keep unaffected shader sources byte-identical so this correction
             // does not invalidate their disk cache or add first-use compilation.
-            if (std::ranges::any_of(result.textures, &TextureBinding::borderSample))
+            if (std::ranges::any_of(result.textures, [](const auto &b) { return b.borderSample && !b.planarPath; }))
                 result.source += R"(vec4 sampleBorderReference(sampler2D tex,vec2 uv,vec4 border,float filterMode) {
     if(any(equal(floatBitsToUint(uv)&uvec2(0x7f800000u),uvec2(0x7f800000u)))) return border;
     vec2 size=vec2(textureSize(tex,0));
-    if(filterMode==0.0) {
+    if((int(filterMode)&1)==0) {
         if(any(lessThan(uv,vec2(0)))||any(greaterThanEqual(uv,vec2(1)))) return border;
         return texelFetch(tex,ivec2(floor(uv*size)),0);
     }
@@ -1646,6 +1714,19 @@ float relativeConstant(int index,int channel) {
     vec2 weight=clamp(min(uv,vec2(1)-uv)*size+vec2(0.5),vec2(0),vec2(1));
     vec2 edge=vec2(0.5)/size;
     return mix(border,textureLod(tex,clamp(uv,edge,vec2(1)-edge),0.0),weight.x*weight.y);
+}
+)";
+            if (planarSamples) // the same, for the only layer of a planar surface
+                result.source += R"(vec4 sampleBorderReference(sampler2DArray tex,vec2 uv,vec4 border,float filterMode) {
+    if(any(equal(floatBitsToUint(uv)&uvec2(0x7f800000u),uvec2(0x7f800000u)))) return border;
+    vec2 size=vec2(textureSize(tex,0).xy);
+    if((int(filterMode)&1)==0) {
+        if(any(lessThan(uv,vec2(0)))||any(greaterThanEqual(uv,vec2(1)))) return border;
+        return texelFetch(tex,ivec3(floor(uv*size),0),0);
+    }
+    vec2 weight=clamp(min(uv,vec2(1)-uv)*size+vec2(0.5),vec2(0),vec2(1));
+    vec2 edge=vec2(0.5)/size;
+    return mix(border,textureLod(tex,vec3(clamp(uv,edge,vec2(1)-edge),0.0),0.0),weight.x*weight.y);
 }
 )";
             if (comparisonSamples)
@@ -1683,7 +1764,7 @@ vec4 sampleArrayReference(sampler2DArray tex,vec3 p,vec4 state) {
     }
     vec2 xy=vec2(arrayCoordinate(p.x,modes.x),arrayCoordinate(p.y,modes.y))*vec2(size);
     int layer=int(p.z);
-    if(state.z==0.0) return arrayTexel(tex,ivec2(floor(xy)),layer,size,modes);
+    if((int(state.z)&1)==0) return arrayTexel(tex,ivec2(floor(xy)),layer,size,modes);
     vec2 pos=xy-vec2(0.5);
     ivec2 base=ivec2(floor(pos));
     vec2 fraction=fract(pos);
@@ -1715,7 +1796,7 @@ vec3 cubeDirectionReference(vec3 coord) {
                 throw std::runtime_error("size query of a depth-compared texture");
             for (const auto &b: result.textures)
                 result.source += std::format("layout(set=0,binding={}) uniform sampler{} tex{};\n", b.binding,
-                                             b.type == TextureType::TwoDArray ? "2DArray"
+                                             b.planarPath || b.type == TextureType::TwoDArray ? "2DArray"
                                              : b.type == TextureType::ThreeD  ? "3D"
                                              : b.type == TextureType::Cube    ? "CubeArray"
                                                                               : "2D",
@@ -1788,7 +1869,17 @@ vec3 cubeDirectionReference(vec3 coord) {
         {
             if (shader) {
                 recipe.words = program.words;
-                recipe.resourceTypes.assign(resourceTypes.begin(), resourceTypes.end());
+                if (recipe.kind == LoweringRecipe::Kind::Vertex || recipe.kind == LoweringRecipe::Kind::StreamOut)
+                    recipe.resourceTypes.assign(resourceTypes.begin(), resourceTypes.end());
+                else // only what the source depends on: equal shaders have equal recipes
+                    for (const auto &texture: shader.textures) {
+                        const auto type = texture.planarPath ? TextureType::TwoDArray : texture.type;
+                        if (type == TextureType::TwoD)
+                            continue;
+                        if (recipe.resourceTypes.size() <= texture.resource)
+                            recipe.resourceTypes.resize(texture.resource + 1);
+                        recipe.resourceTypes[texture.resource] = type;
+                    }
                 shader.recipe = std::make_shared<const LoweringRecipe>(std::move(recipe));
             }
             return shader;

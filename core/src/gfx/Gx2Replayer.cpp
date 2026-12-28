@@ -2629,6 +2629,7 @@ namespace Core::Gfx {
         if (&cache == &m_psCache)
             summarizePixelShaderBytecode(words, shader);
         cached = std::make_shared<ShaderProgram>(ShaderProgram{std::move(words)});
+        cached->sampledResources = Latte::sampledResources(cached->words);
         return cached;
     }
 
@@ -6749,6 +6750,11 @@ namespace Core::Gfx {
             for (unsigned i = 0; i < m_pixelTextures.size(); ++i)
                 if (decodesSrgb(m_pixelTextures[i]))
                     resourceTypes[i] = Latte::srgbType(resourceTypes[i]);
+            // What is left bound where the program samples nothing would only lower the same shader again.
+            if (m_psShader)
+                for (unsigned i = 0; i < std::min<std::size_t>(resourceTypes.size(), 32); ++i)
+                    if (!(m_psShader->sampledResources >> i & 1))
+                        resourceTypes[i] = Latte::TextureType::TwoD;
             const auto translatedShader = skipColorShader ? m_fragmentShaderCache.get({0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0xB24u})
                                                           : fragmentShader(resourceTypes, onlyColorZero, colorExport);
             const auto &shader = *translatedShader;

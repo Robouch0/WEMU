@@ -82,7 +82,7 @@ namespace Core::Gfx {
         {
             Words words{std::uint32_t(recipe.stage), recipe.lowering ? 1u : 0u};
             const auto &variant = recipe.variant;
-            words.insert(words.end(), {variant.biasedDepth ? 1u : 0u, variant.fixedDepthBits, variant.alphaFunction, variant.alphaReference,
+            words.insert(words.end(), {variant.biasedDepth ? 1u : 0u, variant.fixedDepthBits, variant.alphaTested ? 6u : 7u, 0u,
                                        variant.programmableBorder ? 1u : 0u});
             if (!recipe.lowering)
                 return words;
@@ -111,8 +111,8 @@ namespace Core::Gfx {
             const bool lowered = in.next(1);
             recipe.variant.biasedDepth = in.next(1);
             recipe.variant.fixedDepthBits = in.next(24);
-            recipe.variant.alphaFunction = in.next(7);
-            recipe.variant.alphaReference = in.next();
+            recipe.variant.alphaTested = in.next(7) != 7; // files of earlier builds name the function,
+            in.next(); // and the reference
             recipe.variant.programmableBorder = in.next(1);
             if (const auto bits = recipe.variant.fixedDepthBits; bits && bits != 16 && bits != 24)
                 return std::nullopt;

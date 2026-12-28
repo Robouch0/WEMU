@@ -46,7 +46,7 @@ namespace {
         const std::array types{TextureType::TwoDSrgb};
         const auto shader = lowerFragmentShader(*decodeProgram(samplingProgram(operation)), types);
         EXPECT_TRUE(shader) << shader.error;
-        return {ShaderStage::Fragment, shader.recipe, {.fixedDepthBits = 24, .alphaFunction = 4, .alphaReference = 0x3F000000u}};
+        return {ShaderStage::Fragment, shader.recipe, {.fixedDepthBits = 24, .alphaTested = true}};
     }
     ModuleRecipe vertexModule()
     {

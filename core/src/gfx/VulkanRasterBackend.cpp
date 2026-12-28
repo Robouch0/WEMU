@@ -127,18 +127,22 @@ void main() {
                 if (patched.empty())
                     patched = shader.source;
             };
-            if (variant.alphaFunction != 7) {
-                // The fixed-function alpha test runs on the exported color before any write.
-                constexpr const char *compare[]{"false", "<", "==", "<=", ">", "!=", ">="};
-                const auto reference = std::format("uintBitsToFloat({}u)", variant.alphaReference);
-                const auto test = variant.alphaFunction == 0
-                                          ? std::string("if(wroteOutput) discard;\n")
-                                          : std::format("if(wroteOutput&&!(exportAlpha{}{})) discard;\n", compare[variant.alphaFunction], reference);
+            const auto declare = [&](std::string_view functions) {
+                patched.insert(patched.find('\n') + 1, std::string(functions));
+            };
+            if (variant.alphaTested) {
+                // The fixed-function alpha test runs on the exported color before any write. Its function
+                // and reference are pushed: only shaders that test pay for a discard, which hides less
+                // of what is behind them from the GPU.
                 edit();
                 if (const auto end = patched.rfind("if(!wroteOutput||killed) discard;"); end != std::string::npos)
-                    patched.insert(end, test);
+                    patched.insert(end, "if(wroteOutput&&!alphaPasses(exportAlpha)) discard;\n");
+                declare("bool alphaPasses(float alpha) { float reference=drawState.alphaReference; int function=drawState.alphaFunction; "
+                        "return function==1 ? alpha<reference : function==2 ? alpha==reference : function==3 ? alpha<=reference : "
+                        "function==4 ? alpha>reference : function==5 ? alpha!=reference : function==6&&alpha>=reference; }\n");
             }
-            if (!variant.programmableBorder && std::ranges::any_of(shader.textures, &Latte::TextureBinding::borderSample)) {
+            if (!variant.programmableBorder &&
+                std::ranges::any_of(shader.textures, [](const auto &texture) { return texture.borderSample || texture.planarPath; })) {
                 edit();
                 for (const auto &texture: shader.textures) {
                     const auto test = std::format("if(u.sampling[{}].w<0.0)", texture.binding - 1);
@@ -148,12 +152,10 @@ void main() {
             }
             if (variant.biasedDepth) {
                 edit();
-                patched.insert(patched.find('\n') + 1,
-                                      "layout(push_constant) uniform Bias { layout(offset=112) vec4 value; } bias;\n"
-                                      "float biasedDepth() { float slope=max(abs(dFdx(gl_FragCoord.z)),abs(dFdy(gl_FragCoord.z))); "
-                                      "float b=bias.value.x+bias.value.y*slope; "
-                                      "if(bias.value.z>0.0) b=min(b,bias.value.z); else if(bias.value.z<0.0) b=max(b,bias.value.z); "
-                                      "return clamp(gl_FragCoord.z+b,0.0,1.0); }\n");
+                declare("float biasedDepth() { float slope=max(abs(dFdx(gl_FragCoord.z)),abs(dFdy(gl_FragCoord.z))); "
+                        "vec4 bias=drawState.depthBias; float b=bias.x+bias.y*slope; "
+                        "if(bias.z>0.0) b=min(b,bias.z); else if(bias.z<0.0) b=max(b,bias.z); "
+                        "return clamp(gl_FragCoord.z+b,0.0,1.0); }\n");
                 const auto initial = patched.find("gl_FragDepth=gl_FragCoord.z;");
                 if (initial != std::string::npos)
                     patched.replace(initial, std::string("gl_FragDepth=gl_FragCoord.z;").size(), "gl_FragDepth=biasedDepth();");
@@ -161,6 +163,9 @@ void main() {
                     patched.insert(patched.find("void main() {") + std::string("void main() {").size(),
                                           "\ngl_FragDepth=biasedDepth();\n");
             }
+            if (variant.alphaTested || variant.biasedDepth)
+                declare("layout(push_constant) uniform DrawState { layout(offset=40) float alphaReference; layout(offset=44) int alphaFunction; "
+                        "layout(offset=112) vec4 depthBias; } drawState;\n");
             if (variant.fixedDepthBits) {
                 // Direct draws store fixed-point depth from the fragment shader instead of the bundle
                 // quantization pass (three full-surface copies per draw). Rounding matches that pass;
@@ -1814,15 +1819,16 @@ void main() {
                 std::uint64_t feedbackEpoch{}, feedbackVersion{};
                 VkFormat format{VK_FORMAT_R8G8B8A8_UNORM};
                 DepthFormat depthFormat{DepthFormat::Float32};
-                std::map<std::array<unsigned, 4>, VkImageView> samplingViews;
-                VkImageView samplingView(VkComponentMapping components)
+                std::map<std::array<unsigned, 5>, VkImageView> samplingViews;
+                VkImageView samplingView(VkComponentMapping components, bool array = false)
                 {
-                    const std::array<unsigned, 4> key{unsigned(components.r), unsigned(components.g), unsigned(components.b), unsigned(components.a)};
+                    const std::array<unsigned, 5> key{unsigned(components.r), unsigned(components.g), unsigned(components.b), unsigned(components.a),
+                                                      array};
                     if (const auto found = samplingViews.find(key); found != samplingViews.end())
                         return found->second;
                     VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
                     info.image = image;
-                    info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                    info.viewType = array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
                     info.format = format;
                     info.components = components;
                     info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -1917,6 +1923,7 @@ void main() {
                         unsigned layers{1}; // depth slices for volume textures
                         bool array{}, volume{};
                         bool cube{};
+                        bool planar{}; // an array view of one 2D surface (see TextureBinding::planarPath)
                         std::vector<std::span<const std::byte>> mips;
                         VkSamplerAddressMode addressU{}, addressV{}, addressW{VK_SAMPLER_ADDRESS_MODE_REPEAT};
                         VkBorderColor borderColor{VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK};
@@ -2482,7 +2489,8 @@ void main() {
                     const float scale[]{2.0f / float(rasterWidth(draw)), 2.0f / float(rasterHeight(draw)), draw.depth.test ? 1.f : 0.f};
                     struct VertexPush {
                             float scale[3], unused;
-                            float window[4], depth[2], padding[2];
+                            float window[4], depth[2], alphaReference;
+                            std::int32_t alphaFunction;
                             std::int32_t inputs[16];
                             float bias[4];
                     } push{};
@@ -2493,6 +2501,8 @@ void main() {
                     push.window[3] = draw.vertexStage.viewport[3] * .5f;
                     push.depth[0] = draw.vertexStage.viewport[4];
                     push.depth[1] = draw.vertexStage.viewport[5];
+                    push.alphaReference = draw.alphaTest.reference;
+                    push.alphaFunction = std::int32_t(draw.alphaTest.function);
                     std::fill(std::begin(push.inputs), std::end(push.inputs), -1);
                     std::copy_n(draw.vertexStage.inputParams.begin(), draw.vertexStage.inputCount, push.inputs);
                     if (draw.depthBias.enabled && draw.depth.format != DepthFormat::Float32) {
@@ -3151,10 +3161,10 @@ void main() {
                     const auto &source = texture.rendered;
                     // Self-feedback must snapshot before the attachment is modified.
                     // Depth keeps the established D32-to-R32 conversion path.
-                    if (!enabled || !source || texture.array || texture.cube || !texture.mips.empty() || source == colorImage ||
+                    if (!enabled || !source || (texture.array && !texture.planar) || texture.cube || !texture.mips.empty() || source == colorImage ||
                         source == depthImage || source->format != texture.format)
                         return false;
-                    bindTextureDescriptor(texture.binding, samplers[index], source->samplingView(texture.components));
+                    bindTextureDescriptor(texture.binding, samplers[index], source->samplingView(texture.components, texture.array));
                     if (std::find(directImages.begin(), directImages.end(), source) == directImages.end()) {
                         directImages.push_back(source);
                         sampledImages.push_back(source);
@@ -4372,7 +4382,7 @@ void main() {
                             // Sampling an attachment of this draw would be a feedback loop: copy it first.
                             const bool attached = (hasColor && texture.rendered == in.targetSource) || texture.rendered == in.depthSource ||
                                                   std::ranges::any_of(queued.fused, [&](const auto &target) { return texture.rendered == target.color; });
-                            sources[i] = directTextures && !attached && !texture.array && !texture.cube && texture.mips.empty() &&
+                            sources[i] = directTextures && !attached && (!texture.array || texture.planar) && !texture.cube && texture.mips.empty() &&
                                                          texture.rendered->format == texture.format
                                                  ? Source::Direct
                                                  : Source::Copy;
@@ -4497,7 +4507,7 @@ void main() {
                                 segment.retained.push_back(shared[i]);
                                 break;
                             case Source::Direct:
-                                imageInfos[i].imageView = texture.rendered->samplingView(texture.components);
+                                imageInfos[i].imageView = texture.rendered->samplingView(texture.components, texture.array);
                                 if (std::find(sampled.begin(), sampled.end(), texture.rendered) == sampled.end())
                                     sampled.push_back(texture.rendered);
                                 segment.retained.push_back(texture.rendered);
@@ -4698,7 +4708,8 @@ void main() {
                     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0, 1, &descriptor, 0, nullptr);
                     struct VertexPush {
                             float scale[3], unused;
-                            float window[4], depth[2], padding[2];
+                            float window[4], depth[2], alphaReference;
+                            std::int32_t alphaFunction;
                             std::int32_t inputs[16];
                             float bias[4];
                     } push{};
@@ -4712,6 +4723,8 @@ void main() {
                     push.window[3] = draw.vertexStage.viewport[3] * .5f;
                     push.depth[0] = draw.vertexStage.viewport[4];
                     push.depth[1] = draw.vertexStage.viewport[5];
+                    push.alphaReference = draw.alphaTest.reference;
+                    push.alphaFunction = std::int32_t(draw.alphaTest.function);
                     std::fill(std::begin(push.inputs), std::end(push.inputs), -1);
                     std::copy_n(draw.vertexStage.inputParams.begin(), draw.vertexStage.inputCount, push.inputs);
                     if (draw.depthBias.enabled && draw.depth.format != DepthFormat::Float32) {
@@ -6761,10 +6774,10 @@ void main() {{
                                       .fixedDepthBits = !quantizedDepth                             ? 0u
                                                         : draw.depth.format == DepthFormat::UNorm16 ? 16u
                                                                                                     : 24u,
-                                      .alphaFunction = alphaTested ? draw.alphaTest.function : 7u,
-                                      .alphaReference = alphaTested ? std::bit_cast<std::uint32_t>(draw.alphaTest.reference) : 0u,
+                                      .alphaTested = alphaTested,
                                       .programmableBorder = programmableBorder};
-        const auto fragmentVariant = unsigned(biasedDepth) | variant.fixedDepthBits << 2 | variant.alphaFunction << 8 | unsigned(programmableBorder) << 1;
+        const auto fragmentVariant =
+                unsigned(biasedDepth) | unsigned(programmableBorder) << 1 | variant.fixedDepthBits << 2 | unsigned(alphaTested) << 8;
         const auto buildFragment = [&](const Latte::FragmentShader &shader) {
             std::string patched;
             const auto module = m_impl->compiler.compileDeferred(ShaderStage::Fragment, variantSource(shader, variant, patched));
@@ -6773,10 +6786,9 @@ void main() {{
             return module;
         };
         const auto fragmentModule = [&](const Latte::FragmentShader &shader) {
-            return cachedModule(shader.sourceHash ? mixKey(mixKey(mixKey(0x4653, shader.sourceHash), fragmentVariant), variant.alphaReference) : 0,
+            return cachedModule(shader.sourceHash ? mixKey(mixKey(0x4653, shader.sourceHash), fragmentVariant) : 0,
                                 [&] { return buildFragment(shader); });
         };
-        const auto fragment = fragmentModule(draw.shader);
         // The split draw's shader must read exactly what this pass binds.
         std::shared_ptr<const SpirvModule> fusedFragment;
         if (const auto *split = draw.split.shader.get();
@@ -6785,6 +6797,8 @@ void main() {{
             split->constantRegisters == draw.shader.constantRegisters && split->writesDepth == draw.shader.writesDepth)
             if (auto module = fragmentModule(*split); module && *module)
                 fusedFragment = std::move(module);
+        // With several attachments, the draw is refused rather than rendered with the shader of one pass.
+        const auto fragment = !draw.attachments.empty() && fusedFragment ? fusedFragment : fragmentModule(draw.shader);
         if (vertexBuild.valid()) {
             vertex = vertexBuild.get();
             if (vertex && vertexKey) {
@@ -7079,7 +7093,8 @@ void main() {{
             uploaded.width = texture.width;
             uploaded.height = texture.height;
             uploaded.layers = texture.layers;
-            uploaded.array = texture.binding.type == Latte::TextureType::TwoDArray;
+            uploaded.planar = texture.binding.planarPath && texture.binding.type == Latte::TextureType::TwoD;
+            uploaded.array = uploaded.planar || texture.binding.type == Latte::TextureType::TwoDArray;
             uploaded.volume = texture.binding.type == Latte::TextureType::ThreeD;
             uploaded.cube = texture.binding.type == Latte::TextureType::Cube;
             uploaded.addressW = address[(r >> 6) & 7];
@@ -7251,7 +7266,9 @@ void main() {{
             const auto sampler = texture.sampler.regs[0];
             stageConstants[offset] = float(sampler & 7);
             stageConstants[offset + 1] = float((sampler >> 3) & 7);
-            stageConstants[offset + 2] = float((sampler >> 9) & 7);
+            stageConstants[offset + 2] =
+                    float(((sampler >> 9) & 7) | (texture.binding.srgb ? unsigned(Latte::kSrgbTexture) : 0u) |
+                          (texture.binding.planarPath && texture.binding.type == Latte::TextureType::TwoD ? unsigned(Latte::kPlanarTexture) : 0u));
             // Comparison functions are nonnegative. Ordinary 2D samples use
             // the negative sentinel for single-level programmable borders.
             stageConstants[offset + 3] = shaderBorder[texture.binding.binding] ? -1.f

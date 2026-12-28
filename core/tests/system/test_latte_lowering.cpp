@@ -174,7 +174,7 @@ TEST(VulkanPointsTest, PackedHdrBlendsPreservesPaddingAndSamplesResidentAndForei
     EXPECT_FALSE(backend.render(sampleDraw));
 }
 
-TEST(LatteLoweringTest, SrgbResourcesDecodeSampledColorToLinear)
+TEST(LatteLoweringTest, OneSourceServesSrgbAndLinearTexels)
 {
     const std::vector<std::uint32_t> words{
             2, 1u << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, 0x13, 0x30000000u | (1u << 12) | (2u << 15) | (3u << 18), 1u << 23, 0};
@@ -183,18 +183,49 @@ TEST(LatteLoweringTest, SrgbResourcesDecodeSampledColorToLinear)
     const auto plain = lowerFragmentShader(*decodeProgram(words));
     ASSERT_TRUE(decoded) << decoded.error;
     ASSERT_TRUE(plain) << plain.error;
-    // The binding keeps its base type; only the sampled colour is decoded.
+    // The binding keeps its base type, and tells the draw whether to ask for the decode.
     ASSERT_EQ(decoded.textures.size(), 1u);
     EXPECT_EQ(decoded.textures[0].type, TextureType::TwoD);
     EXPECT_TRUE(decoded.textures[0].srgb);
     EXPECT_FALSE(plain.textures[0].srgb);
-    EXPECT_NE(decoded.source.find("sampled.rgb=srgbToLinear(sampled.rgb);"), std::string::npos);
-    EXPECT_EQ(plain.source.find("sampled.rgb=srgbToLinear(sampled.rgb);"), std::string::npos);
+    EXPECT_NE(plain.source.find("if((int(u.sampling[0].z)&2)!=0) sampled.rgb=srgbToLinear(sampled.rgb);"), std::string::npos);
+    EXPECT_EQ(decoded.source, plain.source);
+    EXPECT_EQ(decoded.sourceHash, plain.sourceHash);
+    EXPECT_EQ(*decoded.recipe, *plain.recipe);
     EXPECT_EQ(baseType(TextureType::CubeSrgb), TextureType::Cube);
     EXPECT_EQ(srgbType(TextureType::TwoDArray), TextureType::TwoDArraySrgb);
-    // The cache keys the variants apart.
+    // The cache still keys them apart: their bindings differ.
     FragmentShaderCache cache;
-    EXPECT_NE(cache.get(words, srgb)->sourceHash, cache.get(words)->sourceHash);
+    EXPECT_NE(cache.get(words, srgb)->textures, cache.get(words)->textures);
+}
+
+TEST(LatteLoweringTest, OneSourceServesLayersAndPlanarSurfaces)
+{
+    const std::array array{TextureType::TwoDArray};
+    for (const std::uint32_t operation: {0x0Fu, 0x10u, 0x11u, 0x13u, 0x18u}) {
+        SCOPED_TRACE(operation);
+        // The third coordinate, from Z, is unnormalized: only the layer of an array is.
+        std::vector<std::uint32_t> words{
+                2, 1u << 23, 0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u, operation, 0x30000000u | (0x688u << 9), (1u << 23) | (2u << 26), 0};
+        const auto layers = lowerFragmentShader(*decodeProgram(words), array);
+        const auto planar = lowerFragmentShader(*decodeProgram(words));
+        ASSERT_TRUE(layers) << layers.error;
+        ASSERT_TRUE(planar) << planar.error;
+        EXPECT_EQ(planar.source, layers.source);
+        EXPECT_EQ(*planar.recipe, *layers.recipe);
+        EXPECT_EQ(planar.textures[0].type, TextureType::TwoD);
+        EXPECT_EQ(layers.textures[0].type, TextureType::TwoDArray);
+        EXPECT_TRUE(planar.textures[0].planarPath);
+        EXPECT_NE(planar.source.find("uniform sampler2DArray tex1;"), std::string::npos);
+        // Normalized, with a constant zero: a 2D texture.
+        words[5] |= 0x40000000u;
+        words[6] = (1u << 23) | (4u << 26);
+        const auto texture = lowerFragmentShader(*decodeProgram(words));
+        ASSERT_TRUE(texture) << texture.error;
+        EXPECT_FALSE(texture.textures[0].planarPath);
+        EXPECT_NE(texture.source.find("uniform sampler2D tex1;"), std::string::npos);
+        EXPECT_EQ(sampledResources(words), 1u);
+    }
 }
 
 TEST(LatteLoweringTest, UnsupportedExportsIdentifyTheirEncoding)
@@ -957,7 +988,8 @@ TEST(VulkanRasterBackendTest, ArrayTexturesSelectLayersAndRefreshPaddedSnapshots
     ASSERT_EQ(shader.textures.size(), 1u);
     EXPECT_EQ(shader.textures[0].type, TextureType::TwoDArray);
     const auto flat = lowerFragmentShader(*program);
-    EXPECT_NE(flat.source, shader.source);
+    EXPECT_EQ(flat.source, shader.source); // the draw tells which one it binds
+    EXPECT_EQ(flat.textures[0].type, TextureType::TwoD);
     std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {4, 0, {}}, {0, 4, {}}}};
     std::vector<std::uint8_t> target(4 * 4 * 4);
     // Two rows per layer, one active texel and one padding texel per row.
@@ -2812,6 +2844,7 @@ TEST(LatteLoweringTest, VulkanTexturesMatchSoftwareReference)
         for (bool linear: {false, true}) {
             SCOPED_TRACE(secondResource);
             SCOPED_TRACE(linear);
+            // 2D textures: every coordinate is normalized.
             // Same resource with different samplers, then distinct resources. Two
             // TEX results feed ADD; the second fetch preserves the input alpha.
             const std::vector<std::uint32_t> words{3,
@@ -2821,11 +2854,11 @@ TEST(LatteLoweringTest, VulkanTexturesMatchSoftwareReference)
                                                    0,
                                                    (0x28u << 23) | (1u << 21) | 0x688u,
                                                    0x13u | (3u << 8),
-                                                   4u | 0x30000000u | (0x688u << 9),
+                                                   4u | 0x70000000u | (0x688u << 9),
                                                    (2u << 15) | (1u << 23),
                                                    0,
                                                    0x10u | (secondResource << 8) | (1u << 16),
-                                                   0x30000000u | (2u << 9) | (1u << 12) | (7u << 18),
+                                                   0x70000000u | (2u << 9) | (1u << 12) | (7u << 18),
                                                    (5u << 15) | (1u << 23),
                                                    0,
                                                    0x80000000u | (4u << 13),
