@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <type_traits>
+#include <thread>
 #include <utility>
 
 #include "cpu/memory/Memory.hpp"
@@ -143,6 +144,31 @@ TEST(MemoryTest, RejectsEmptyUnmappedAndOversizedHostRanges)
     EXPECT_THROW(memory.read<std::uint64_t>(UINT32_MAX), Core::MemoryException);
     EXPECT_THROW(memory.write<std::uint64_t>(UINT32_MAX, 0), Core::MemoryException);
     EXPECT_EQ(std::as_const(memory).hostPtr(app, 16), memory.hostPtr(app, 16));
+}
+
+// The replay thread starts watching pages while the CPU thread drops its decoded code.
+TEST(MemoryTest, WatchedPagesSurviveAConcurrentCodeReset)
+{
+    using Memory = Core::Memory;
+    constexpr unsigned page = 1u << Memory::kCodePageShift, pages = 256;
+    Memory memory((pages + 2) * page);
+    for (unsigned p = 0; p < pages; ++p)
+        memory.markCodePage(p * page);
+    std::thread watcher([&] {
+        for (unsigned p = 0; p < pages; p += 2)
+            memory.watchWrites(app + p * page, 1);
+    });
+    for (unsigned round = 0; round < 200; ++round) {
+        for (unsigned p = 0; p < pages; ++p)
+            memory.markCodePage(p * page);
+        memory.clearCodePages();
+    }
+    watcher.join();
+    for (unsigned p = 0; p < pages; p += 2) {
+        const auto before = memory.writeGeneration(app + p * page, 1);
+        memory.write<std::uint8_t>(app + p * page, 1);
+        EXPECT_NE(memory.writeGeneration(app + p * page, 1), before) << p;
+    }
 }
 
 TEST(MemoryTest, EmptyMainRegionStillAllowsStackAndImportAccess)

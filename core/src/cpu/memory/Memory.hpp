@@ -198,9 +198,15 @@ namespace Core {
             }
             void clearCodePages() noexcept
             {
-                std::fill(m_codePages.begin(), m_codePages.end(), 0);
-                for (std::size_t i = 0; i < m_codePages.size(); ++i)
-                    m_slowPages[i].store(m_tracking->watchedPages[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+                for (std::size_t i = 0; i < m_codePages.size(); ++i) {
+                    const auto code = std::exchange(m_codePages[i], 0);
+                    if (!code)
+                        continue;
+                    // Another thread may start watching these pages meanwhile: watchWrites() marks
+                    // them watched before slow, so reading watchedPages last never loses one.
+                    m_slowPages[i].fetch_and(~code, std::memory_order_seq_cst);
+                    m_slowPages[i].fetch_or(m_tracking->watchedPages[i].load(std::memory_order_seq_cst), std::memory_order_seq_cst);
+                }
                 ++m_codeEpoch;
             }
             // Write tracking for host caches of guest data (decoded textures, converted vertex
@@ -216,7 +222,7 @@ namespace Core {
                 for (auto word = pages->first / 64; word <= pages->second / 64; ++word) {
                     const auto mask = pageWordMask(pages->first, pages->second, word);
                     if ((m_tracking->watchedPages[word].load(std::memory_order_relaxed) & mask) != mask) {
-                        m_tracking->watchedPages[word].fetch_or(mask, std::memory_order_relaxed);
+                        m_tracking->watchedPages[word].fetch_or(mask, std::memory_order_seq_cst);
                         m_slowPages[word].fetch_or(mask, std::memory_order_seq_cst);
                     }
                 }
