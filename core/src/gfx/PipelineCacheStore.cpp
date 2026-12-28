@@ -20,6 +20,7 @@ namespace Core::Gfx::PipelineCacheStore {
 #ifdef __APPLE__
     namespace {
         std::string filename = "vk-pipeline.cache";
+        bool reuseStored = true;
         constexpr std::uint64_t kMaxBytes = std::uint64_t{256} * 1024 * 1024;
 
         struct Descriptor {
@@ -60,8 +61,9 @@ namespace Core::Gfx::PipelineCacheStore {
         }
     } // namespace
 
-    void selectExecutable(const std::string &path)
+    void selectExecutable(const std::string &path, bool reuse)
     {
+        reuseStored = reuse;
         // MoltenVK compiles every library at cache load, even for unrelated games.
         // Keep SPIR-V shared but partition the driver cache by canonical RPX path.
         std::uint64_t hash = 14695981039346656037ull;
@@ -72,7 +74,7 @@ namespace Core::Gfx::PipelineCacheStore {
 
     std::vector<std::uint8_t> load(const std::string &directory, const VkPhysicalDeviceProperties &device)
     {
-        Descriptor dir{openDirectory(directory)};
+        Descriptor dir{reuseStored ? openDirectory(directory) : -1};
         if (dir.fd < 0)
             return {};
         Descriptor file{::openat(dir.fd, filename.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};

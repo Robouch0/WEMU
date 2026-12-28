@@ -260,6 +260,11 @@ if(WEMU_ENABLE_ARM64_JIT AND APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|a
             src/cpu/jit/arm64/Arm64Emitter.cpp src/cpu/jit/arm64/Arm64EmitOps.cpp src/cpu/jit/arm64/Arm64EmitFloat.cpp)
     target_compile_definitions(core PUBLIC WEMU_HAS_ARM64_JIT=1)
 endif()
+# A store of compiled shaders for each game, instead of the one macOS shares between programs.
+if(APPLE)
+    target_sources(core PRIVATE src/gfx/MetalShaderCache.cpp)
+    target_link_libraries(core PRIVATE "-framework CoreFoundation")
+endif()
 if(WEMU_EMBED_GLSLANG)
     include(cmake/Glslang.cmake)
     target_link_libraries(core PRIVATE glslang SPIRV glslang-default-resource-limits)

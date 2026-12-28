@@ -15,8 +15,10 @@
 namespace Core::Gfx::PipelineCacheStore {
 #ifdef __APPLE__
     inline constexpr bool kEnabled = true;
-    // Configure once at startup, before creating the replay worker.
-    void selectExecutable(const std::string &path);
+    // Configure once at startup, before creating the replay worker. Without `reuse`, load() returns
+    // nothing: MoltenVK compiles every library of the data one after the other while loading it, a
+    // minute of black screen when macOS does not have them any more (see MetalShaderCache).
+    void selectExecutable(const std::string &path, bool reuse = true);
 #else
     inline constexpr bool kEnabled = false;
 #endif
