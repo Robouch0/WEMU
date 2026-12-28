@@ -4110,6 +4110,8 @@ void main() {
                     auto task = [this, draws = std::exchange(batch, {})] {
                         for (auto *draw: draws) {
                             record(*draw);
+                            if constexpr (kRecorderReleases)
+                                draw->reset();
                             recordedDraws.fetch_add(1, std::memory_order_release);
                         }
                     };
@@ -4128,13 +4130,20 @@ void main() {
                     }
                 }
                 // Recorded draws are recycled on the thread that allocated their buffers, which glibc's
-                // allocator does without cross-thread locking, and their images become reusable.
+                // allocator does without cross-thread locking, and their images become reusable. macOS's
+                // allocator has no such cost: there the record thread, which has time left, releases them.
+#if defined(__APPLE__)
+                static constexpr bool kRecorderReleases = true;
+#else
+                static constexpr bool kRecorderReleases = false;
+#endif
                 void releaseRecorded()
                 {
                     const auto recorded = recordedDraws.load(std::memory_order_acquire);
                     while (releasedDraws < recorded) {
                         auto &queued = inFlight.front();
-                        queued->reset();
+                        if constexpr (!kRecorderReleases)
+                            queued->reset();
                         if (spare.size() < 256)
                             spare.push_back(std::move(queued));
                         inFlight.pop_front();
