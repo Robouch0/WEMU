@@ -348,6 +348,26 @@ namespace Core::Gfx {
                     std::uint64_t used{};
                     std::size_t bytes() const;
             };
+            // Decoded index lists, kept while the version of the snapshot they were read from holds.
+            // Direct-mapped by the draw words that select a list: address, count, type, base vertex
+            // and primitive (a strip or fan with restarts becomes a list).
+            struct IndexList {
+                    std::vector<std::uint32_t> values;
+                    std::pair<std::uint32_t, std::uint32_t> range; // smallest and largest index
+                    unsigned mode{};
+            };
+            struct IndexListSlot {
+                    std::array<std::uint32_t, 5> source{};
+                    std::uint64_t version{};
+                    std::shared_ptr<const IndexList> list;
+            };
+            static constexpr unsigned kIndexListBits = 13;
+            std::vector<IndexListSlot> m_indexLists = std::vector<IndexListSlot>(std::size_t{1} << kIndexListBits);
+            std::size_t m_indexListBytes{};
+            IndexListSlot &indexListSlot(const std::array<std::uint32_t, 5> &source);
+            std::shared_ptr<const IndexList> findIndexList(const std::array<std::uint32_t, 5> &source, std::uint64_t version);
+            std::shared_ptr<const IndexList> keepIndexList(const std::array<std::uint32_t, 5> &source, std::uint64_t version,
+                                                           std::vector<std::uint32_t> &values, unsigned mode);
             std::unordered_map<std::uint64_t, DirectVertexEntry> m_directVertexCache;
             std::unordered_map<std::uint64_t, std::uint8_t> m_directVertexSeen; // key -> sightings, then changes
             // Content hashes of guest ranges read this frame, by address and size. A frame's bytes

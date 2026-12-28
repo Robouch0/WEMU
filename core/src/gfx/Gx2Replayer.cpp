@@ -701,6 +701,17 @@ namespace Core::Gfx {
             return SimplePixelShaderKind::TextureParamRegs;
         }
 
+
+        // Smallest and largest index of a list.
+        std::pair<std::uint32_t, std::uint32_t> rangeOf(const std::vector<std::uint32_t> &indices)
+        {
+            std::uint32_t low = ~0u, high = 0;
+            for (const auto value: indices) {
+                low = std::min(low, value);
+                high = std::max(high, value);
+            }
+            return {low, high};
+        }
     } // namespace
 
     void Gx2Replayer::buildClearFrame(std::vector<std::uint8_t> &frame, const ClearColor &clear, unsigned coveredWidth, unsigned coveredHeight)
@@ -3111,6 +3122,42 @@ namespace Core::Gfx {
         return slot->second;
     }
 
+    Gx2Replayer::IndexListSlot &Gx2Replayer::indexListSlot(const std::array<std::uint32_t, 5> &source)
+    {
+        std::uint64_t key = 0;
+        for (const auto word: source)
+            key = (key ^ word) * 0x9E3779B97F4A7C15ull ^ (key >> 29);
+        return m_indexLists[key >> (64 - kIndexListBits)];
+    }
+
+    std::shared_ptr<const Gx2Replayer::IndexList> Gx2Replayer::findIndexList(const std::array<std::uint32_t, 5> &source, std::uint64_t version)
+    {
+        if (!version)
+            return {};
+        const auto &slot = indexListSlot(source);
+        return slot.version == version && slot.source == source ? slot.list : nullptr;
+    }
+
+    std::shared_ptr<const Gx2Replayer::IndexList> Gx2Replayer::keepIndexList(const std::array<std::uint32_t, 5> &source, std::uint64_t version,
+                                                                             std::vector<std::uint32_t> &values, unsigned mode)
+    {
+        constexpr std::size_t budget = 64ull * 1024 * 1024;
+        auto &slot = indexListSlot(source);
+        if (slot.list)
+            m_indexListBytes -= slot.list->values.capacity() * sizeof(std::uint32_t);
+        slot = {};
+        const auto range = rangeOf(values);
+        auto list = std::make_shared<const IndexList>(IndexList{std::move(values), range, mode});
+        const auto bytes = list->values.capacity() * sizeof(std::uint32_t);
+        if (m_indexListBytes + bytes > budget) {
+            std::ranges::fill(m_indexLists, IndexListSlot{});
+            m_indexListBytes = 0;
+        }
+        m_indexListBytes += bytes;
+        slot = {source, version, list};
+        return list;
+    }
+
     const std::uint8_t *Gx2Replayer::bufferBytes(std::uint32_t address, std::size_t bytes, std::uint64_t *version) const
     {
         flushStreamOut(address, bytes);
@@ -4548,24 +4595,29 @@ namespace Core::Gfx {
             return;
         }
 
-        // Gather indices.
-        std::vector<std::uint32_t> idx;
-        idx.reserve(count);
+        // Gather indices: decoded for this draw, or shared with earlier draws of an unchanged buffer.
+        std::vector<std::uint32_t> gathered;
+        std::shared_ptr<const IndexList> sharedIndices;
         if (indexed) {
             const std::uint32_t type = cmd.gpr[2] & 0xF;
             if (type != 0 && type != 1 && type != 4 && type != 9)
                 return;
             const std::uint32_t indexBytes = type == 9 || type == 1 ? 4 : 2;
             // Whole buffers in one mapped range decode without per-index lookups.
+            std::uint64_t version = 0;
             const std::uint8_t *indices = std::uint64_t(cmd.gpr[3]) + std::uint64_t(count) * indexBytes <= 0x100000000ull
-                                                  ? bufferBytes(cmd.gpr[3], std::size_t(count) * indexBytes)
+                                                  ? bufferBytes(cmd.gpr[3], std::size_t(count) * indexBytes, &version)
                                                   : nullptr;
-            if (indices) {
+            const std::array<std::uint32_t, 5> source{cmd.gpr[3], count, type, cmd.gpr[4], mode};
+            sharedIndices = findIndexList(source, version);
+            if (sharedIndices)
+                mode = sharedIndices->mode;
+            else if (indices) {
                 // One loop per index type, so the decode vectorizes: every draw decodes all its indices.
-                idx.resize(count);
+                gathered.resize(count);
                 const auto decode = [&](auto read) {
                     for (std::uint32_t i = 0; i < count; i++)
-                        idx[i] = read(indices + std::size_t(i) * indexBytes) + cmd.gpr[4]; // base vertex
+                        gathered[i] = read(indices + std::size_t(i) * indexBytes) + cmd.gpr[4]; // base vertex
                 };
                 if (type == 1)
                     decode([](const std::uint8_t *p) {
@@ -4588,38 +4640,37 @@ namespace Core::Gfx {
                 if (!p || !m_mem->hostPtr(static_cast<std::uint32_t>(address + indexBytes - 1)))
                     return;
                 if (type == 1)
-                    idx.push_back(std::uint32_t(p[0]) | std::uint32_t(p[1]) << 8 | std::uint32_t(p[2]) << 16 | std::uint32_t(p[3]) << 24);
+                    gathered.push_back(std::uint32_t(p[0]) | std::uint32_t(p[1]) << 8 | std::uint32_t(p[2]) << 16 | std::uint32_t(p[3]) << 24);
                 else if (type == 9)
-                    idx.push_back(std::uint32_t(p[0]) << 24 | std::uint32_t(p[1]) << 16 | std::uint32_t(p[2]) << 8 | p[3]);
+                    gathered.push_back(std::uint32_t(p[0]) << 24 | std::uint32_t(p[1]) << 16 | std::uint32_t(p[2]) << 8 | p[3]);
                 else if (type == 0)
-                    idx.push_back(std::uint32_t(p[0]) | std::uint32_t(p[1]) << 8);
+                    gathered.push_back(std::uint32_t(p[0]) | std::uint32_t(p[1]) << 8);
                 else
-                    idx.push_back(std::uint32_t(p[0]) << 8 | p[1]);
-                idx.back() += cmd.gpr[4]; // base vertex
+                    gathered.push_back(std::uint32_t(p[0]) << 8 | p[1]);
+                gathered.back() += cmd.gpr[4]; // base vertex
             }
             // GX2 restarts strips and fans at the all-ones index of the index size. Assembled
             // through it instead, every piece of a strip gained triangles to a vertex far past
             // the mesh. Split draws continue as triangle lists.
             const std::uint32_t restart = (indexBytes == 4 ? ~0u : 0xFFFFu) + cmd.gpr[4];
-            if (triangleCount(mode, 3) && mode != 4 && std::ranges::find(idx, restart) != idx.end()) {
-                idx = restartTriangleList(mode, idx, restart);
+            if (!sharedIndices && triangleCount(mode, 3) && mode != 4 && std::ranges::find(gathered, restart) != gathered.end()) {
+                gathered = restartTriangleList(mode, gathered, restart);
                 mode = 4;
             }
+            if (!sharedIndices && version)
+                sharedIndices = keepIndexList(source, version, gathered, mode);
         } else {
+            gathered.reserve(count);
             for (std::uint32_t i = 0; i < count; i++)
-                idx.push_back(cmd.gpr[2] + i); // DrawEx: gpr[2] = first vertex offset
+                gathered.push_back(cmd.gpr[2] + i); // DrawEx: gpr[2] = first vertex offset
         }
         // Smallest and largest index, reduced once (vectorized) for the paths that need them.
         std::optional<std::pair<std::uint32_t, std::uint32_t>> indexRange;
+        if (sharedIndices)
+            indexRange = sharedIndices->range;
         const auto indexBounds = [&] {
-            if (!indexRange) {
-                std::uint32_t low = ~0u, high = 0;
-                for (const auto value: idx) {
-                    low = std::min(low, value);
-                    high = std::max(high, value);
-                }
-                indexRange = std::pair{low, high};
-            }
+            if (!indexRange)
+                indexRange = rangeOf(gathered);
             return *indexRange;
         };
 
@@ -4627,33 +4678,38 @@ namespace Core::Gfx {
         // Renumber the vertices so that one list draws them all, in instance order.
         Instancing instancing{.firstInstance = cmd.gpr[indexed ? 6 : 4]};
         std::uint32_t instances = std::max(cmd.gpr[indexed ? 5 : 3], 1u);
-        if (instances > 1 && !idx.empty()) {
-            if (mode != 4 && triangleCount(mode, std::uint32_t(idx.size()))) {
+        if (instances > 1 && sharedIndices) {
+            gathered = sharedIndices->values;
+            sharedIndices.reset();
+        }
+        if (instances > 1 && !gathered.empty()) {
+            if (mode != 4 && triangleCount(mode, std::uint32_t(gathered.size()))) {
                 std::vector<std::uint32_t> list; // strips and fans end with their instance
-                list.reserve(std::size_t(triangleCount(mode, std::uint32_t(idx.size()))) * 3);
-                assembleTriangles(mode, std::uint32_t(idx.size()),
-                                  [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) { list.insert(list.end(), {idx[a], idx[b], idx[c]}); });
-                idx = std::move(list);
+                list.reserve(std::size_t(triangleCount(mode, std::uint32_t(gathered.size()))) * 3);
+                assembleTriangles(mode, std::uint32_t(gathered.size()),
+                                  [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) { list.insert(list.end(), {gathered[a], gathered[b], gathered[c]}); });
+                gathered = std::move(list);
                 mode = 4;
             } else if (mode == 4)
-                idx.resize(idx.size() / 3 * 3); // an incomplete last triangle draws nothing
+                gathered.resize(gathered.size() / 3 * 3); // an incomplete last triangle draws nothing
         }
-        if (instances > 1 && !idx.empty()) {
+        if (instances > 1 && !gathered.empty()) {
             const auto [low, high] = indexBounds();
             const std::uint64_t span = std::uint64_t(high) - low + 1;
-            const auto vertices = idx.size();
+            const auto vertices = gathered.size();
             constexpr std::uint64_t indexLimit = 1u << 26; // far above any real draw, bounds a corrupt count
             instances = std::uint32_t(std::min(
                     {std::uint64_t(instances), std::max<std::uint64_t>(0xFFFFFFFFull / span, 1), std::max<std::uint64_t>(indexLimit / vertices, 1)}));
             if (instances > 1) {
                 instancing.firstVertex = low;
                 instancing.vertexSpan = std::uint32_t(span);
-                idx.resize(vertices * instances);
-                for (std::size_t i = idx.size(); i-- > 0;)
-                    idx[i] = idx[i % vertices] - low + std::uint32_t(i / vertices * span);
+                gathered.resize(vertices * instances);
+                for (std::size_t i = gathered.size(); i-- > 0;)
+                    gathered[i] = gathered[i % vertices] - low + std::uint32_t(i / vertices * span);
                 indexRange = std::pair{0u, std::uint32_t(span * instances - 1)};
             }
         }
+        const auto &idx = sharedIndices ? sharedIndices->values : gathered;
         const auto attributeFetch = prepareAttributeFetch(instancing);
         // Fetch one vertex: position from floats[0..1], uv heuristics by stride.
         const std::uint32_t nFloats = ab.stride / 4;
