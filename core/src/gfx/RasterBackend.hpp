@@ -440,5 +440,12 @@ namespace Core::Gfx {
             // Same borrowed-input lifetime as render; only the owned readback may
             // outlive this call. Backends without deferred support remain synchronous.
             virtual std::optional<RasterResult> renderDeferred(const RasterDraw &draw) { return render(draw); }
+            // A target holding these pixels, or this color, as if a deferred draw had just written it:
+            // only such targets can be RasterDraw::attachments. Null when it cannot stay on the GPU.
+            virtual std::shared_ptr<RasterReadback> residentTarget(std::span<const std::uint8_t>, unsigned /*width*/, unsigned /*height*/,
+                                                                   unsigned /*pitch*/, ColorFormat, const ClearedImage * = nullptr)
+            {
+                return {};
+            }
     };
 } // namespace Core::Gfx

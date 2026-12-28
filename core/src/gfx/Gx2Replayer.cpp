@@ -4023,8 +4023,28 @@ namespace Core::Gfx {
     bool Gx2Replayer::combinedTarget(const Surface &color) const
     {
         const auto pending = m_pendingReadbacks.find(makeSurfaceKey(color));
-        return pending != m_pendingReadbacks.end() && pending->second && pending->second->image() && color.pitch >= color.width && color.aa <= 3 &&
-               color.dimension == 1 && !color.firstMip && !color.firstSlice && !((color.format & 0x3F) == 0x22 && (color.format & 0x100));
+        return combinableTarget(color) && pending != m_pendingReadbacks.end() && pending->second && pending->second->image();
+    }
+
+    bool Gx2Replayer::combinableTarget(const Surface &color)
+    {
+        return color.pitch >= color.width && color.aa <= 3 && color.dimension == 1 && !color.firstMip && !color.firstSlice &&
+               !((color.format & 0x3F) == 0x22 && (color.format & 0x100));
+    }
+
+    void Gx2Replayer::makeTargetResident(const Surface &color)
+    {
+        const auto key = makeSurfaceKey(color);
+        const auto pending = m_pendingReadbacks.find(key);
+        const bool written = pending != m_pendingReadbacks.end();
+        const auto *cleared = written ? dynamic_cast<const ClearedImage *>(pending->second->image().get()) : nullptr;
+        if (written && !cleared)
+            return;
+        const auto &pixels = written ? m_viewBackings.at(key) : viewBacking(color);
+        if (auto resident = m_rasterBackend->residentTarget(pixels, color.width, color.height, color.pitch, colorFormat(color.format), cleared)) {
+            m_pendingReadbacks[key] = std::move(resident);
+            touchBacking(key);
+        }
     }
 
     RasterDraw::Blend Gx2Replayer::blendOf(unsigned slot) const
@@ -4439,9 +4459,15 @@ namespace Core::Gfx {
                     const auto *value = std::getenv("WEMU_NATIVE_COMBINE_TARGETS");
                     return (!value || value[0] != '0') && !std::getenv("WEMU_NATIVE_VERIFY_EVERY");
                 }();
-                if (combineTargets && !m_nativeVerifyEvery && deferredReadback() &&
-                    (!m_depthTest || !m_depth.imagePtr || (depth ? bool(depth->pending) : !writesDepth)) &&
-                    std::ranges::all_of(m_splitSlots, [&](unsigned slot) { return combinedTarget(m_colorBuffers[slot]); })) {
+                const bool combinable = combineTargets && !m_nativeVerifyEvery && deferredReadback() &&
+                                        (!m_depthTest || !m_depth.imagePtr || (depth ? bool(depth->pending) : !writesDepth)) &&
+                                        std::ranges::all_of(m_splitSlots, [&](unsigned slot) { return combinableTarget(m_colorBuffers[slot]); });
+                // Targets no draw has written yet go to the GPU first. Rendering that first draw one
+                // target at a time took a host shader for each, used once.
+                if (combinable && residentTargets() && m_rasterBackend->supportsRenderedTargets())
+                    for (const auto slot: m_splitSlots)
+                        makeTargetResident(m_colorBuffers[slot]);
+                if (combinable && std::ranges::all_of(m_splitSlots, [&](unsigned slot) { return combinedTarget(m_colorBuffers[slot]); })) {
                     CombinedPass combined;
                     for (const auto slot: std::span(m_splitSlots).first(m_splitSlots.size() - 1)) {
                         const auto &color = m_colorBuffers[slot];

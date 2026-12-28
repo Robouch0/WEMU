@@ -834,7 +834,10 @@ namespace Core::Gfx {
                     bool submitted{};
             };
             CombinedPass *m_combinedPass{};
+            // Whether a combined pass can write this surface, and whether the GPU holds it already.
+            static bool combinableTarget(const Surface &color);
             bool combinedTarget(const Surface &color) const;
+            void makeTargetResident(const Surface &color);
             [[nodiscard]] RasterDraw::Blend blendOf(unsigned slot) const;
             // Advances whenever rendering may become visible to texture reads: see Texture::feedbackEpoch.
             std::uint64_t m_renderEpoch{1};

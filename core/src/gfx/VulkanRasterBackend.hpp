@@ -35,6 +35,8 @@ namespace Core::Gfx {
             bool supportsRenderedTargets() const override { return true; }
             bool supportsDepth() const override { return true; }
             bool supportsStencil() const override { return true; }
+            std::shared_ptr<RasterReadback> residentTarget(std::span<const std::uint8_t> pixels, unsigned width, unsigned height, unsigned pitch,
+                                                           ColorFormat format, const ClearedImage *cleared = nullptr) override;
             bool supportsPoints() const override { return true; }
             bool supportsFloatTargets() const override { return true; }
             bool supportsVertexStage() const override { return true; }

@@ -4282,16 +4282,58 @@ void main() {
                     std::shared_ptr<const std::vector<std::uint8_t>> padding;
                     if (queued.targetSnapshot)
                         padding = queued.targetSnapshot->padding;
-                    else if (draw.pitch > draw.width) {
-                        const auto elementBytes = colorElementBytes(draw.colorFormat);
-                        const auto rowBytes = std::size_t(draw.pitch - draw.width) * elementBytes;
-                        auto snapshot = std::make_shared<std::vector<std::uint8_t>>(rowBytes * draw.height);
-                        for (unsigned y = 0; y < draw.height; ++y)
-                            std::memcpy(snapshot->data() + y * rowBytes,
-                                        draw.target.data() + (std::size_t(y) * draw.pitch + draw.width) * elementBytes, rowBytes);
-                        padding = std::move(snapshot);
-                    }
+                    else
+                        padding = colorPadding(draw.target, draw.width, draw.height, draw.pitch, draw.colorFormat);
                     result.readback = colorVersion(color, draw.pitch, draw.target.size(), std::move(padding));
+                    return result;
+                }
+                // The columns of a target past its width, which stay on the CPU.
+                static std::shared_ptr<const std::vector<std::uint8_t>> colorPadding(std::span<const std::uint8_t> target, unsigned width,
+                                                                                     unsigned height, unsigned pitch, ColorFormat format)
+                {
+                    if (pitch <= width)
+                        return {};
+                    const auto elementBytes = colorElementBytes(format);
+                    const auto rowBytes = std::size_t(pitch - width) * elementBytes;
+                    auto padding = std::make_shared<std::vector<std::uint8_t>>(rowBytes * height);
+                    for (unsigned y = 0; y < height; ++y)
+                        std::memcpy(padding->data() + y * rowBytes, target.data() + (std::size_t(y) * pitch + width) * elementBytes, rowBytes);
+                    return padding;
+                }
+                // An image to render in place, starting from these pixels or this color.
+                std::shared_ptr<RasterReadback> createTarget(std::span<const std::uint8_t> pixels, unsigned width, unsigned height, unsigned pitch,
+                                                             ColorFormat format, std::optional<std::array<float, 4>> cleared)
+                {
+                    flushHeld();
+                    auto image = createImage(width, height, colorVkFormat(format), false);
+                    image->initialized = true;
+                    ++image->version;
+                    auto result = colorVersion(image, pitch, pixels.size(), colorPadding(pixels, width, height, pitch, format));
+                    std::vector<std::uint8_t> upload;
+                    if (!cleared)
+                        upload.assign(pixels.begin(), pixels.end());
+                    auto task = [this, image = std::move(image), upload = std::move(upload), pitch, cleared] {
+                        const auto bytes = (upload.size() + alignment - 1) / alignment * alignment;
+                        auto &segment = open(bytes);
+                        endPass(segment.command);
+                        if (cleared) {
+                            clearImage(segment.command, *image, *cleared);
+                            ++context.targetClears;
+                        } else {
+                            std::memcpy(segment.mapped + segment.used, upload.data(), upload.size());
+                            uploadImage(segment.command, *image, segment.buffer, segment.used, pitch, false);
+                            segment.used += bytes;
+                            ++context.targetUploadTransfers;
+                        }
+                        imageBarrier(segment.command, image->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                        segment.retained.push_back(image);
+                    };
+                    if (recorder) {
+                        handOver();
+                        recorder->push(std::move(task));
+                    } else
+                        task();
                     return result;
                 }
                 // The ticket of a color image's current version.
@@ -6158,6 +6200,18 @@ void main() {{
     VulkanRasterBackend::~VulkanRasterBackend() = default;
     void VulkanRasterBackend::recordRecipesOf(const std::string &executable) { Impl::sessionExecutable() = executable; }
 
+    std::shared_ptr<RasterReadback> VulkanRasterBackend::residentTarget(std::span<const std::uint8_t> pixels, unsigned width, unsigned height,
+                                                                        unsigned pitch, ColorFormat format, const ClearedImage *cleared)
+    {
+        // Before the first direct draw, there is nobody to record it.
+        if (!m_impl->direct || !width || !height || pitch < width || pixels.size() != std::size_t(pitch) * height * colorElementBytes(format))
+            return {};
+        constexpr VkFormatFeatureFlags required =
+                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((m_impl->context->formatProperties(colorVkFormat(format)).optimalTilingFeatures & required) != required)
+            return {};
+        return m_impl->direct->createTarget(pixels, width, height, pitch, format, cleared ? std::optional(cleared->color) : std::nullopt);
+    }
     VulkanRasterBackend::Prepared VulkanRasterBackend::prepare(const ShaderRecipes &recipes, unsigned threads,
                                                                const std::function<bool(std::size_t, std::size_t)> &progress)
     {
