@@ -408,14 +408,45 @@ void main() {
             return VK_FORMAT_D32_SFLOAT;
         }
         bool stencilStorage(VkFormat format) { return format == VK_FORMAT_D32_SFLOAT_S8_UINT; }
-        bool nativeDepthFormat(VkFormat format) { return format == VK_FORMAT_D32_SFLOAT || stencilStorage(format); }
+        bool nativeDepthFormat(VkFormat format)
+        {
+            return format == VK_FORMAT_D32_SFLOAT || format == VK_FORMAT_D16_UNORM || stencilStorage(format);
+        }
         VkImageAspectFlags depthAspects(VkFormat format)
         {
             return VK_IMAGE_ASPECT_DEPTH_BIT | (stencilStorage(format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
         }
+        // Direct draws store 16-bit depth as such: every device has the format, rounds to the nearest value
+        // before it compares, like the console, and tests depth before running a fragment shader that would
+        // have to round. Hosts have no 24-bit format in common: there, fragment shaders round.
         VkFormat directDepthFormat(DepthFormat format)
         {
-            return format == DepthFormat::UNorm24 ? VK_FORMAT_D32_SFLOAT_S8_UINT : depthVkFormat(format);
+            return format == DepthFormat::UNorm24   ? VK_FORMAT_D32_SFLOAT_S8_UINT
+                   : format == DepthFormat::UNorm16 ? VK_FORMAT_D16_UNORM
+                                                    : depthVkFormat(format);
+        }
+        // What a depth image is sampled as, after a copy that leaves its bytes alone.
+        VkFormat depthTexels(VkFormat depth) { return depth == VK_FORMAT_D16_UNORM ? VK_FORMAT_R16_UNORM : VK_FORMAT_R32_SFLOAT; }
+        // Depths are floats outside the images.
+        void packDepth16(std::span<const std::uint8_t> floats, std::uint8_t *out)
+        {
+            for (std::size_t i = 0; i < floats.size() / 4; ++i) {
+                float depth;
+                std::memcpy(&depth, floats.data() + i * 4, 4);
+                const auto word = std::uint16_t(packDepth(depth, DepthFormat::UNorm16));
+                std::memcpy(out + i * 2, &word, 2);
+            }
+        }
+        void unpackDepth16(const std::uint8_t *words, std::size_t count, std::vector<std::uint8_t> &floats)
+        {
+            const auto start = floats.size();
+            floats.resize(start + count * 4);
+            for (std::size_t i = 0; i < count; ++i) {
+                std::uint16_t word;
+                std::memcpy(&word, words + i * 2, 2);
+                const float depth = unpackDepth(word, DepthFormat::UNorm16);
+                std::memcpy(floats.data() + start + i * 4, &depth, 4);
+            }
         }
         std::array<unsigned, 9> depthKey(const RasterDraw::Depth &depth)
         {
@@ -4000,8 +4031,8 @@ void main() {
                 };
                 class Staged final : public StagedReadback {
                     public:
-                        Staged(std::shared_ptr<StageSlot> slot, std::size_t bytes) :
-                            m_slot(std::move(slot)), m_bytes(bytes), m_encoded(m_slot->encoded)
+                        Staged(std::shared_ptr<StageSlot> slot, std::size_t bytes, bool depth16) :
+                            m_slot(std::move(slot)), m_bytes(bytes), m_encoded(m_slot->encoded), m_depth16(depth16)
                         {
                             m_slot->reading.store(true, std::memory_order_relaxed);
                         }
@@ -4011,14 +4042,19 @@ void main() {
                         {
                             m_slot->submitted.get();
                             m_slot->context->wait(m_slot->fence);
-                            return {m_slot->mapped, m_bytes};
+                            if (!m_depth16)
+                                return {m_slot->mapped, m_bytes};
+                            if (m_depths.empty())
+                                unpackDepth16(m_slot->mapped, m_bytes / 2, m_depths);
+                            return m_depths;
                         }
                         [[nodiscard]] bool encoded() const override { return m_encoded; }
 
                     private:
                         std::shared_ptr<StageSlot> m_slot;
                         std::size_t m_bytes;
-                        bool m_encoded;
+                        bool m_encoded, m_depth16;
+                        std::vector<std::uint8_t> m_depths;
                 };
                 // `depthAspect` copies the depths, as floats, of a depth image.
                 std::shared_ptr<StagedReadback> stage(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height, unsigned pitch,
@@ -4026,7 +4062,9 @@ void main() {
                 {
                     Profile::Scope reading(Profile::Stage::Readback);
                     flushHeld();
-                    const VkDeviceSize bytes = VkDeviceSize(pitch) * height * (depthAspect ? sizeof(float) : imageElementBytes(image->format));
+                    const bool depth16 = image->format == VK_FORMAT_D16_UNORM;
+                    const VkDeviceSize bytes =
+                            VkDeviceSize(pitch) * height * (depth16 ? 2 : depthAspect ? sizeof(float) : imageElementBytes(image->format));
                     std::shared_ptr<StageSlot> slot;
                     for (const auto &candidate: stageSlots)
                         if (!candidate->reading.load(std::memory_order_acquire) && candidate->ready({})) {
@@ -4067,7 +4105,7 @@ void main() {
                     // The copy follows the draws queued so far, without waiting for their recording.
                     auto submitted = std::make_shared<std::promise<void>>();
                     slot->submitted = submitted->get_future().share();
-                    auto result = std::make_shared<Staged>(slot, std::size_t(bytes));
+                    auto result = std::make_shared<Staged>(slot, std::size_t(bytes), depth16);
                     const VkImageAspectFlags aspect = depthAspect ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
                     auto copy = [this, slot, submitted = std::move(submitted), width, height, pitch, aspect] {
                         submit();
@@ -4656,7 +4694,12 @@ void main() {
                                 clearDepthImage(command, *depth, *draw.depth.clear);
                                 ++context.depthClears;
                             } else {
-                                const auto offset = pushUpload(draw.depth.target.data(), draw.depth.target.size_bytes(), 0);
+                                const auto depths = std::as_bytes(draw.depth.target);
+                                const std::span bytes(reinterpret_cast<const std::uint8_t *>(depths.data()), depths.size());
+                                const bool depth16 = depth->format == VK_FORMAT_D16_UNORM;
+                                const auto offset = pushUpload(depth16 ? nullptr : bytes.data(), depth16 ? 0 : bytes.size(), bytes.size());
+                                if (depth16)
+                                    packDepth16(bytes, segment.mapped + offset);
                                 uploadImage(command, *depth, segment.buffer, offset, draw.depth.pitch, true);
                             }
                             depthLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -5281,7 +5324,7 @@ void main() {
                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, levels, layers);
                 }
                 // Copies a resident image, or each layer (and level) of an array, into a sampled scratch
-                // texture; D32 depth goes through a device buffer to become R32 float texels. Layers
+                // texture; depth goes through a device buffer to become the color texels of depthTexels(). Layers
                 // without a resident image upload their CPU bytes through `upload`. Layers `base` already
                 // holds are left alone.
                 template<typename Upload>
@@ -5743,7 +5786,8 @@ void main() {
                     if (recorder)
                         drainRecorder();
                     submit();
-                    const auto elementBytes = stencilAspect ? 1 : depthAspect ? sizeof(float) : imageElementBytes(image->format);
+                    const bool depth16 = image->format == VK_FORMAT_D16_UNORM;
+                    const auto elementBytes = stencilAspect ? 1 : depth16 ? 2 : depthAspect ? sizeof(float) : imageElementBytes(image->format);
                     const VkDeviceSize bytes = VkDeviceSize(pitch) * height * elementBytes;
                     prepareReadback(bytes);
                     VkBufferImageCopy copy{};
@@ -5757,6 +5801,18 @@ void main() {
                     finishReadback();
                     // Appended row by row: zero-filling the whole target first cost as much as the copy.
                     std::vector<std::uint8_t> result;
+                    if (depth16) {
+                        const auto paddingFloats = std::size_t(pitch - width) * sizeof(float);
+                        result.reserve(std::size_t(pitch) * height * sizeof(float));
+                        for (unsigned y = 0; y < height; ++y) {
+                            unpackDepth16(readbackMapped + std::size_t(y) * pitch * 2, width, result);
+                            if (padding && paddingFloats)
+                                result.insert(result.end(), padding->data() + y * paddingFloats, padding->data() + (y + 1) * paddingFloats);
+                            else
+                                result.resize(result.size() + paddingFloats);
+                        }
+                        return result;
+                    }
                     result.reserve(bytes);
                     const auto rowBytes = std::size_t(pitch) * elementBytes, pixelBytes = std::size_t(width) * elementBytes;
                     const auto paddingBytes = rowBytes - pixelBytes;
@@ -6885,7 +6941,8 @@ void main() {{
         const bool biasedDepth = draw.depthBias.enabled && draw.depth.format != DepthFormat::Float32;
         // Both read-only and writing passes compare in the guest depth format.
         // On a float host attachment EQUAL would otherwise miss a preceding fixed-point write.
-        const bool quantizedDepth = draw.depth.test && draw.depth.format != DepthFormat::Float32;
+        const bool quantizedDepth =
+                draw.depth.test && draw.depth.format != DepthFormat::Float32 && !(direct && draw.depth.format == DepthFormat::UNorm16);
         const bool alphaTested = draw.alphaTest.function != 7 && draw.shader.exportsColor;
         // Few draws bind a border the host sampler cannot express. The others compile without
         // that path, instead of testing for it at every texture sample.
@@ -7096,12 +7153,18 @@ void main() {{
                 // Direct draws assemble the layers (and levels) into one image on the GPU: resident
                 // ones by copy, the others from their CPU version. Otherwise pack a single level's
                 // CPU versions into one tight snapshot.
-                const auto layerFormat = texture.renderedDepth ? VK_FORMAT_D32_SFLOAT : colorVkFormat(texture.renderedFormat);
+                auto layerFormat = texture.renderedDepth ? VK_FORMAT_D32_SFLOAT : colorVkFormat(texture.renderedFormat);
                 if (direct) {
                     auto &prepared = texture.renderedLayers.list()->prepared;
                     layerSet = std::static_pointer_cast<const LayerSet>(prepared);
-                    if (!layerSet ||
-                        !layerSet->current(m_impl->context.get(), texture.width, texture.height, texture.layers, texture.unorm8Pitch, layerFormat)) {
+                    if (!layerSet || !layerSet->current(m_impl->context.get(), texture.width, texture.height, texture.layers, texture.unorm8Pitch,
+                                                        texture.renderedDepth ? layerSet->format : layerFormat)) {
+                        // 16-bit depth layers stay so when one is an image. The others are converted.
+                        if (texture.renderedDepth && std::ranges::any_of(texture.renderedLayers, [](const auto &readback) {
+                                const auto native = std::dynamic_pointer_cast<const NativeImage>(readback->image());
+                                return native && native->storage->format == VK_FORMAT_D16_UNORM;
+                            }))
+                            layerFormat = VK_FORMAT_D16_UNORM;
                         auto set = std::make_shared<LayerSet>();
                         set->context = m_impl->context.get();
                         set->width = texture.width;
@@ -7117,7 +7180,9 @@ void main() {{
                             if (native && native->storage->context == m_impl->context && native->storage->version == native->version &&
                                 native->storage->width == std::max(1u, texture.width >> level) &&
                                 native->storage->height == std::max(1u, texture.height >> level) &&
-                                (texture.renderedDepth ? nativeDepthFormat(native->storage->format) : native->storage->format == layerFormat)) {
+                                (texture.renderedDepth ? nativeDepthFormat(native->storage->format) &&
+                                                                  depthTexels(native->storage->format) == depthTexels(layerFormat)
+                                                       : native->storage->format == layerFormat)) {
                                 set->entries.push_back({native->storage, native->version, native->storage, {}, {}});
                                 continue;
                             }
@@ -7130,6 +7195,13 @@ void main() {{
                             const auto pitch = level ? bytes.size() / height : std::size_t(texture.unorm8Pitch) * elementBytes;
                             if (pitch < std::size_t(width) * elementBytes || pitch % elementBytes || pitch * height != bytes.size())
                                 return reject("Invalid rendered mip level");
+                            if (layerFormat == VK_FORMAT_D16_UNORM) {
+                                auto words = std::make_shared<std::vector<std::uint8_t>>(bytes.size() / 2);
+                                packDepth16(bytes, words->data());
+                                const std::span<const std::uint8_t> packed(*words);
+                                set->entries.push_back({nullptr, 0, std::move(words), packed, pitch / 2});
+                                continue;
+                            }
                             set->entries.push_back({nullptr, 0, readback, bytes, pitch});
                         }
                         layerSet = set;
@@ -7184,8 +7256,8 @@ void main() {{
             if (compressedFormat != VK_FORMAT_UNDEFINED && !m_impl->context->blockTextures)
                 return reject("Device lacks BC texture compression support");
             const auto textureFormat = compressedFormat != VK_FORMAT_UNDEFINED ? compressedFormat
-                                       : resident                              ? (texture.renderedDepth ? VK_FORMAT_R32_SFLOAT : resident->format)
-                                       : residentArray ? (texture.renderedDepth ? VK_FORMAT_R32_SFLOAT : colorVkFormat(texture.renderedFormat))
+                                       : resident                              ? (texture.renderedDepth ? depthTexels(resident->format) : resident->format)
+                                       : residentArray ? (texture.renderedDepth ? depthTexels(layerSet->format) : colorVkFormat(texture.renderedFormat))
                                        : !texture.r32.empty() || !texture.r32Bytes.empty() ? VK_FORMAT_R32_SFLOAT
                                        : !texture.r11g11b10Bytes.empty()                   ? VK_FORMAT_B10G11R11_UFLOAT_PACK32
                                        : !texture.rg32Bytes.empty()                        ? VK_FORMAT_R32G32_SFLOAT

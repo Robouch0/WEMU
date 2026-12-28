@@ -32,9 +32,11 @@ signed clamp. Early rejection uses the same biased depth. Explicit shader Z
 exports override this adjustment.
 
 Vulkan float depth uses dynamic raster bias and checks support for a nonzero
-bias clamp. Canonical 16/24-bit depth is stored temporarily in D32 and quantized
-by the existing GPU conversion pass. Its bias uses the guest destination's units
-in the fragment stage, rather than the temporary float attachment's units.
+bias clamp. Direct draws store 16-bit depth in a D16 image, which rounds like the
+console, so their fragment shaders do not round. Sampling copies its bytes to an
+R16 texture. Elsewhere, canonical 16/24-bit depth is stored temporarily in D32 and
+quantized by the existing GPU conversion pass. A 16/24-bit bias uses the guest
+destination's units in the fragment stage, not those of the host's image.
 The bias inputs occupy the final 16 bytes of the 128-byte shared push-constant
 range. Values are dynamic; bias enable and depth format participate in pipeline
 reuse. The calculation runs before guest fragment control flow, and an explicit

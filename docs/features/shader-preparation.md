@@ -28,7 +28,7 @@ A program in a file does not tell how the game will draw with it. `expectedVerte
 | Color targets | one shader writing every target the program was compiled for |
 | sRGB, layers of an array, alpha function, depth bias | given by the draw, the shader is the same |
 | Alpha test or not | both are compiled, the untested one first |
-| 16-bit depth, texture borders the host cannot express, more than 16 textures | not foreseen: compiled during play, then noted |
+| Texture borders the host cannot express, more than 16 textures | not foreseen: compiled during play, then noted |
 
 Blending, formats and the like are not foreseen either: they belong to the pipeline, whose compilation is
 much shorter once both shaders exist.
