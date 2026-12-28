@@ -3038,6 +3038,63 @@ TEST(LatteLoweringTest, RejectsTextureStateThatNeedsAdditionalRuntimeSemantics)
     validateSpirv(supported);
 }
 
+TEST(LatteLoweringTest, WholeQuadFetchesLowerWhereEveryLaneSamples)
+{
+    // FETCH_WHOLE_QUAD asks for the texels of the quad's uncovered pixels too. Helper invocations
+    // already sample them, so the bit changes nothing while no condition masks lanes off.
+    constexpr auto wholeQuad = 1u << 7;
+    for (const auto op: {0x10u, 0x11u, 0x13u}) {
+        std::vector<std::uint32_t> words{2, 1u << 23, 0, (0x28u << 23) | (1u << 21) | 0x688u, op, 0x30000000u | (0x688u << 9), 1u << 23, 0};
+        const auto baseline = lowerFragmentShader(*decodeProgram(words));
+        ASSERT_TRUE(baseline) << baseline.error;
+        words[4] |= wholeQuad;
+        const auto shader = lowerFragmentShader(*decodeProgram(words));
+        ASSERT_TRUE(shader) << shader.error;
+        EXPECT_EQ(shader.source, baseline.source);
+        EXPECT_EQ(shader.requiresBaseLevelOnly, baseline.requiresBaseLevelOnly);
+        EXPECT_FALSE(shader.requiresDerivativeFreeSampling);
+    }
+}
+
+TEST(LatteLoweringTest, MaskedWholeQuadFetchesCannotEscapeTheirCondition)
+{
+    // R0.x > R1.x gates a fetch into R4; R3 = R4 inside the condition, then the export of R3.
+    constexpr auto wholeQuad = 1u << 7;
+    const std::vector<std::uint32_t> words{5, 9u << 26, 8, CF_TEX << 23, 6, 10u << 26, 3u << 15, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u,
+                                           0, CF_RETURN << 23, 0x80000000u | (1u << 13), (OP2_PRED_SETGT << 7) | 12u,
+                                           0x80000000u | 4u, (OP2_MOV << 7) | 16u | (3u << 21), 0, 0,
+                                           0x10u, 4u | (0x688u << 9) | 0x30000000u, 0x688u << 20, 0};
+    const auto baseline = lowerFragmentShader(*decodeProgram(words));
+    ASSERT_TRUE(baseline) << baseline.error;
+    EXPECT_FALSE(baseline.requiresDerivativeFreeSampling);
+
+    // Whether or not the fetch also writes the lanes masked off, only active lanes read R4. The
+    // coordinates of the others are not computed, so the level cannot come from derivatives.
+    auto quad = words;
+    quad[16] |= wholeQuad;
+    const auto shader = lowerFragmentShader(*decodeProgram(quad));
+    ASSERT_TRUE(shader) << shader.error;
+    EXPECT_EQ(shader.source, baseline.source);
+    EXPECT_TRUE(shader.requiresDerivativeFreeSampling);
+    validateSpirv(shader);
+
+    // Exporting R4 would show what the fetch left in the lanes masked off.
+    auto escaped = quad;
+    escaped[6] = 4u << 15;
+    const auto rejected = lowerFragmentShader(*decodeProgram(escaped));
+    EXPECT_FALSE(rejected);
+    EXPECT_TRUE(rejected.error.starts_with("whole-quad value escapes masked region:")) << rejected.error;
+    escaped[16] &= ~wholeQuad;
+    EXPECT_TRUE(lowerFragmentShader(*decodeProgram(escaped)));
+
+    // A constant condition keeps or masks whole quads: nothing to escape, and every lane has coordinates.
+    escaped[16] |= wholeQuad;
+    escaped[10] = 0x80000000u | 256u | (SRC_HALF << 13);
+    const auto uniform = lowerFragmentShader(*decodeProgram(escaped));
+    ASSERT_TRUE(uniform) << uniform.error;
+    EXPECT_FALSE(uniform.requiresDerivativeFreeSampling);
+}
+
 TEST(LatteLoweringTest, TextureSlotPaddingDoesNotChangeSemantics)
 {
     std::vector<std::uint32_t> words{2, 1u << 23, 0, (0x28u << 23) | (1u << 21) | 0x688u, 0x13u, 0x30000000u | (0x688u << 9), 1u << 23, 0};

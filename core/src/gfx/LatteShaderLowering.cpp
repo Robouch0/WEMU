@@ -95,7 +95,7 @@ namespace Core::Gfx::Latte {
                 bool scalar{true}, predicate{true};
         };
 
-        // Whole-quad ALU may write registers for inactive lanes. A lane-local
+        // Whole-quad ALU and fetches may write registers for inactive lanes. A lane-local
         // lowering is equivalent only while those extra writes stay unobservable:
         // no derivatives, mask updates, or reads after their mask is restored.
         struct EscapedQuadWrite : std::runtime_error {
@@ -137,9 +137,11 @@ namespace Core::Gfx::Latte {
                         escape(scope, depth);
                     escape(m_scalar, depth);
                 }
-                void textureWrite(unsigned reg, unsigned channel, unsigned depth, bool unconditional)
+                void textureWrite(unsigned reg, unsigned channel, unsigned depth, bool wholeQuad, bool unconditional)
                 {
-                    if (depth || unconditional)
+                    if (wholeQuad)
+                        m_registers[reg][channel] = std::max(m_registers[reg][channel], depth);
+                    else if (depth || unconditional)
                         m_registers[reg][channel] = std::min(m_registers[reg][channel], depth);
                 }
                 void merge(const WholeQuadWrites &other)
@@ -1057,7 +1059,7 @@ namespace Core::Gfx::Latte {
                             for (unsigned c = 0; c < 4; ++c)
                                 if (f.selectors[c] != 7) {
                                     uniformValues.registers[f.destination][c] = false;
-                                    wholeQuadWrites.textureWrite(f.destination, c, depth, !rootMaskChanged && jumpTargets.empty());
+                                    wholeQuadWrites.textureWrite(f.destination, c, depth, false, !rootMaskChanged && jumpTargets.empty());
                                     fetched(f.destination, c, cf);
                                     body += std::format("r[{}][{}]={};\n", f.destination, c, select("fetched", f.selectors[c]));
                                 }
@@ -1115,11 +1117,23 @@ namespace Core::Gfx::Latte {
                         const bool lodQuery = texOp == 0x06;
                         // Texel offsets (5-bit signed, one fraction bit) apply at the level the LOD selects.
                         const bool texelOffsets = (t2 & 0x7FFF) != 0;
-                        if ((texOp != 0x0F && texOp != 0x10 && texOp != 0x11 && texOp != 0x13 && !compare && !lodQuery) || (t0 & ~tex0Mask) ||
+                        // FETCH_WHOLE_QUAD (bit 7) also fetches for the pixels of a quad its triangle does not
+                        // cover, so the result has derivatives. Helper invocations always sample here: the bit
+                        // changes nothing while every lane is active. Under a condition it may write the lanes
+                        // masked off as well, which follows the rules of whole-quad ALU.
+                        const bool everyLane = allActive && !rootMaskChanged &&
+                                               std::none_of(jumpTargets.begin(), jumpTargets.end(),
+                                                            [&](const auto &target) { return target.first > cf / 2; });
+                        const bool maskVaries = !maskUniform || varyingControlSeen;
+                        const bool varyingQuad = (t0 & 1u << 7) && !everyLane && maskVaries;
+                        const bool quadSupported = !vertexStage && (everyLane || (depth && !hasLoops));
+                        const auto fetchMask = tex0Mask | (quadSupported ? 1u << 7 : 0u);
+                        if ((texOp != 0x0F && texOp != 0x10 && texOp != 0x11 && texOp != 0x13 && !compare && !lodQuery) || (t0 & ~fetchMask) ||
                             (t1 & ~tex1Mask) || (t1 & 0x30000000) != 0x30000000 ||
                             (texelOffsets && (vertexStage || (texOp != 0x10 && texOp != 0x11 && texOp != 0x13))))
                             throw std::runtime_error(std::format("unsupported texture instruction: cf={} slot={} op={} words={:08X},{:08X},{:08X}",
                                                                  cf / 2, i, texOp, t0, t1, t2));
+                        varyingWholeQuadUsed |= varyingQuad;
                         if (texOp == 0x10 || texOp == 0x0F || texOp == 0x18)
                             result.requiresBaseLevelOnly = true;
                         if (texOp == 0x0F)
@@ -1270,7 +1284,7 @@ namespace Core::Gfx::Latte {
                                 uniformValues.registers[t1 & 127][c] = false;
                                 fetched(t1 & 127, c, cf);
                                 body += std::format("r[{}][{}]={};\n", t1 & 127, c, select("sampled", selector));
-                                wholeQuadWrites.textureWrite(t1 & 127, c, depth,
+                                wholeQuadWrites.textureWrite(t1 & 127, c, depth, !scalarReference && varyingQuad,
                                                              !rootMaskChanged &&
                                                                      std::none_of(jumpTargets.begin(), jumpTargets.end(),
                                                                                   [&](const auto &target) { return target.first > cf / 2; }));
