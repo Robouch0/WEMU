@@ -13,6 +13,7 @@
 #include "emulator/EmulatorLauncher.hpp"
 #include "emulator/GameView.hpp"
 #include "emulator/SessionProbe.hpp"
+#include "emulator/ShaderPreparer.hpp"
 #include "gfx/DisplaySync.hpp"
 #include "gfx/GlobeDots.hpp"
 #include "i18n/AppLanguage.hpp"
@@ -90,6 +91,8 @@ int main(int argc, char *argv[])
     QObject::connect(&launcher, &EmulatorLauncher::stateChanged, &players, &PlayerSeats::setInGame);
     syncPlayers();
     GamePreviews previews(scanner, launcher, preferences);
+    ShaderPreparer shaderPreparer(scanner, launcher);
+    QObject::connect(&shaderPreparer, &ShaderPreparer::runningChanged, &previews, &GamePreviews::setPaused);
     MenuAudio menuAudio;
     QObject::connect(&launcher, &EmulatorLauncher::stateChanged, &menuAudio, &MenuAudio::setGameRunning);
     MenuKeyBridge menuKeys([&launcher] { return !launcher.running(); });
@@ -108,6 +111,7 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("AppLanguage", &language);
     engine.rootContext()->setContextProperty("AppPreferences", &preferences);
     engine.rootContext()->setContextProperty("GamePreviews", &previews);
+    engine.rootContext()->setContextProperty("ShaderPreparer", &shaderPreparer);
     engine.rootContext()->setContextProperty("MenuAudio", &menuAudio);
     // Player 1's controller joins the keyboard and the phone on the GamePad; players 2 to 5 are
     // the game's Pro Controllers. Controllers without a seat only drive the menus.

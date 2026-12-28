@@ -144,7 +144,7 @@ void GamePreviews::schedule(int delay)
 
 void GamePreviews::startNext()
 {
-    if (!m_current.isEmpty() || !enabled() || m_game.running())
+    if (!m_current.isEmpty() || !enabled() || m_paused || m_game.running())
         return;
     while (!m_queue.isEmpty()) {
         const auto found = m_games.find(m_queue.takeFirst());
@@ -157,6 +157,15 @@ void GamePreviews::startNext()
         touch();
         return;
     }
+}
+
+void GamePreviews::setPaused(bool paused)
+{
+    m_paused = paused;
+    if (paused)
+        abandon();
+    else
+        schedule(3000);
 }
 
 void GamePreviews::abandon()

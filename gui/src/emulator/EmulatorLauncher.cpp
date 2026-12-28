@@ -97,6 +97,16 @@ void EmulatorLauncher::lowerPriority(QProcess &process)
 #endif
 }
 
+QString EmulatorLauncher::coreBinary()
+{
+    // The configured build core takes priority over old copied executables.
+    const QDir application(QCoreApplication::applicationDirPath());
+    for (const auto &path: {QString::fromUtf8(WEMU_CORE_BINARY), application.filePath("../wemu"), application.filePath("wemu")})
+        if (QFileInfo(path).isExecutable())
+            return path;
+    return {};
+}
+
 void EmulatorLauncher::setError(const QString &error)
 {
     m_error = error;
@@ -164,8 +174,7 @@ void EmulatorLauncher::launch(const QString &rpxPath, const QString &title, cons
         setError(tr("Game files are missing. Choose the games folder again."));
         return;
     }
-    // The configured build core takes priority over old copied executables.
-    QString binary = QString::fromUtf8(WEMU_CORE_BINARY);
+    QString binary = coreBinary();
     if (!qEnvironmentVariable("QT_WEMU_SESSION_PROBE").isEmpty()) {
         const auto probeCore = qEnvironmentVariable("QT_WEMU_PROBE_CORE");
         if (!probeCore.isEmpty()) {
@@ -176,11 +185,7 @@ void EmulatorLauncher::launch(const QString &rpxPath, const QString &title, cons
             binary = probeCore;
         }
     }
-    if (!QFileInfo(binary).isExecutable())
-        binary = QDir(QCoreApplication::applicationDirPath()).filePath("../wemu");
-    if (!QFileInfo(binary).isExecutable())
-        binary = QDir(QCoreApplication::applicationDirPath()).filePath("wemu");
-    if (!QFileInfo(binary).isExecutable()) {
+    if (binary.isEmpty()) {
         setError(tr("The WEMU core executable was not found."));
         return;
     }

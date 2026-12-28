@@ -333,6 +333,66 @@
         <source>Unknown</source>
         <translation>알 수 없음</translation>
     </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="514"/>
+        <source>Starting…</source>
+        <translation>시작하는 중…</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="527"/>
+        <source>Prepare shaders</source>
+        <translation>셰이더 준비</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="527"/>
+        <source>Stopping…</source>
+        <translation>중지하는 중…</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="527"/>
+        <source>Stop</source>
+        <translation>중지</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="557"/>
+        <source>%1 of %2 shaders</source>
+        <translation>셰이더 %2개 중 %1개</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="558"/>
+        <source>The preparation stopped unexpectedly. Try again.</source>
+        <translation>준비가 예기치 않게 중단되었습니다. 다시 시도하세요.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="560"/>
+        <source>Shaders: none known yet. Play once, and those the game used can be prepared.</source>
+        <translation>셰이더: 아직 알려진 것이 없습니다. 한 번 플레이하면 게임이 사용한 셰이더를 준비할 수 있습니다.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="561"/>
+        <source>%1 could not be compiled.</source>
+        <translation>%1개는 컴파일하지 못했습니다.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="562"/>
+        <source>Shaders ready (%1 from your sessions). New places may need others.</source>
+        <translation>셰이더 준비 완료(플레이에서 확인된 %1개). 새로운 장소에서는 다른 셰이더가 필요할 수 있습니다.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="563"/>
+        <source>Shaders: %1 of %2 prepared.</source>
+        <translation>셰이더: %2개 중 %1개 준비됨.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="564"/>
+        <source>Shaders: to prepare again after an update.</source>
+        <translation>셰이더: 업데이트 후 다시 준비해야 합니다.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="565"/>
+        <source>Shaders: never prepared (%1 from your sessions).</source>
+        <translation>셰이더: 준비한 적 없음(플레이에서 확인된 %1개).</translation>
+    </message>
 </context>
 <context>
     <name>MenuSwitch</name>

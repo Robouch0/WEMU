@@ -34,6 +34,8 @@ class EmulatorLauncher : public QObject {
         explicit EmulatorLauncher(QObject *parent = nullptr, Mode mode = Mode::Interactive);
         // Lets background work give way to the game and the menus.
         static void lowerPriority(QProcess &process);
+        // The core program, or an empty string when there is none.
+        static QString coreBinary();
         ~EmulatorLauncher() override;
         bool running() const { return m_process.state() != QProcess::NotRunning; }
         QString error() const { return m_error; }

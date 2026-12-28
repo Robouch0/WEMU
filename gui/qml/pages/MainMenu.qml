@@ -22,11 +22,29 @@ Rectangle {
         else chooseFolder.forceActiveFocus()
     }
 
+    // The game to launch once the preparation it interrupted has saved its shaders.
+    property var waitingLaunch: null
+
     function launchCurrent() {
-        if (EmulatorLauncher.running || !selected) return
+        if (EmulatorLauncher.running || waitingLaunch || !selected) return
         AppPreferences.lastGame = selected.gameRpxPath
         MenuAudio.play("launch")
-        EmulatorLauncher.launch(selected.gameRpxPath, selected.gameName, selected.gameContentPath)
+        waitingLaunch = [selected.gameRpxPath, selected.gameName, selected.gameContentPath]
+        if (ShaderPreparer.current !== "") ShaderPreparer.stop()
+        else launchWaiting()
+    }
+
+    function launchWaiting() {
+        const game = waitingLaunch
+        waitingLaunch = null
+        if (game) EmulatorLauncher.launch(game[0], game[1], game[2])
+    }
+
+    Connections {
+        target: ShaderPreparer
+        function onRunningChanged(running) {
+            if (!running) page.launchWaiting()
+        }
     }
 
     function openSettings(tab) {
@@ -328,6 +346,11 @@ Rectangle {
             anchors.margins: Theme.space5
             spacing: Theme.space2
             transform: Translate { id: panelShift }
+            // Back returns to the games, as from the header.
+            Keys.onEscapePressed: {
+                MenuAudio.play("back")
+                page.focusContent()
+            }
 
             // The game's preview clip when it has one, its cover art otherwise.
             Rectangle {
@@ -488,8 +511,61 @@ Rectangle {
                 clickSound: ""
                 focusPolicy: Qt.NoFocus
                 font.pixelSize: Theme.fontSubtitle
-                text: qsTr("▶  Play")
+                text: page.waitingLaunch ? qsTr("Starting…") : qsTr("▶  Play")
                 onClicked: page.launchCurrent()
+            }
+
+            // Compiles the game's known shaders now rather than in the middle of a game.
+            MenuButton {
+                id: shaderButton
+                Layout.fillWidth: true
+                readonly property string rpxPath: page.selected ? page.selected.gameRpxPath : ""
+                readonly property var shaders: ShaderPreparer.revision, ShaderPreparer.state(rpxPath)
+                readonly property bool preparing: ShaderPreparer.current !== "" && ShaderPreparer.current === rpxPath
+                enabled: preparing || ShaderPreparer.current === "" && shaders.known > 0
+                soft: preparing
+                text: !preparing ? qsTr("Prepare shaders") : ShaderPreparer.stopping ? qsTr("Stopping…") : qsTr("Stop")
+                KeyNavigation.right: grid
+                KeyNavigation.down: logButton
+                onClicked: {
+                    if (preparing) ShaderPreparer.stop()
+                    else ShaderPreparer.start(rpxPath)
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Theme.space1
+                visible: shaderButton.preparing
+                radius: height / 2
+                color: Theme.surfaceMuted
+
+                Rectangle {
+                    width: ShaderPreparer.total > 0 ? parent.width * ShaderPreparer.done / ShaderPreparer.total : 0
+                    height: parent.height
+                    radius: parent.radius
+                    color: Theme.accent
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: {
+                    const shaders = shaderButton.shaders
+                    if (shaderButton.preparing) return qsTr("%1 of %2 shaders").arg(ShaderPreparer.done).arg(ShaderPreparer.total)
+                    if (shaders.error) return qsTr("The preparation stopped unexpectedly. Try again.")
+                    if (shaders.kind === "") return ""
+                    if (shaders.known === 0) return qsTr("Shaders: none known yet. Play once, and those the game used can be prepared.")
+                    const failed = shaders.failed > 0 ? " " + qsTr("%1 could not be compiled.").arg(shaders.failed) : ""
+                    if (shaders.kind === "ready") return qsTr("Shaders ready (%1 from your sessions). New places may need others.").arg(shaders.prepared) + failed
+                    if (shaders.kind === "partial") return qsTr("Shaders: %1 of %2 prepared.").arg(shaders.prepared).arg(shaders.known) + failed
+                    if (shaders.kind === "outdated") return qsTr("Shaders: to prepare again after an update.")
+                    return qsTr("Shaders: never prepared (%1 from your sessions).").arg(shaders.known)
+                }
+                visible: text !== ""
+                font.pixelSize: Theme.fontCaption
+                color: shaderButton.shaders.error ? Theme.danger : Theme.textMuted
+                wrapMode: Text.WordWrap
             }
 
             Text {
@@ -510,6 +586,7 @@ Rectangle {
                 visible: EmulatorLauncher.logPath !== ""
                 text: qsTr("Session log")
                 KeyNavigation.right: grid
+                KeyNavigation.up: shaderButton
                 onClicked: EmulatorLauncher.openLog()
             }
 
@@ -583,6 +660,7 @@ Rectangle {
         }
         Keys.onLeftPressed: {
             if (currentIndex % columns > 0) currentIndex--
+            else if (shaderButton.enabled) shaderButton.forceActiveFocus()
             else if (logButton.visible) logButton.forceActiveFocus()
         }
         Keys.onRightPressed: {

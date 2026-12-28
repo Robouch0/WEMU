@@ -333,6 +333,66 @@
         <source>Unknown</source>
         <translation>Inconnu</translation>
     </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="514"/>
+        <source>Starting…</source>
+        <translation>Démarrage…</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="527"/>
+        <source>Prepare shaders</source>
+        <translation>Préparer les shaders</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="527"/>
+        <source>Stopping…</source>
+        <translation>Arrêt…</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="527"/>
+        <source>Stop</source>
+        <translation>Arrêter</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="557"/>
+        <source>%1 of %2 shaders</source>
+        <translation>%1 shaders sur %2</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="558"/>
+        <source>The preparation stopped unexpectedly. Try again.</source>
+        <translation>La préparation s&apos;est arrêtée anormalement. Réessayez.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="560"/>
+        <source>Shaders: none known yet. Play once, and those the game used can be prepared.</source>
+        <translation>Shaders : aucun connu pour l&apos;instant. Jouez une fois, et ceux que le jeu a utilisés pourront être préparés.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="561"/>
+        <source>%1 could not be compiled.</source>
+        <translation>%1 n&apos;ont pas pu être compilés.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="562"/>
+        <source>Shaders ready (%1 from your sessions). New places may need others.</source>
+        <translation>Shaders prêts (%1 vus dans vos parties). De nouveaux lieux peuvent en demander d&apos;autres.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="563"/>
+        <source>Shaders: %1 of %2 prepared.</source>
+        <translation>Shaders : %1 prêts sur %2.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="564"/>
+        <source>Shaders: to prepare again after an update.</source>
+        <translation>Shaders : à préparer de nouveau après une mise à jour.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="565"/>
+        <source>Shaders: never prepared (%1 from your sessions).</source>
+        <translation>Shaders : jamais préparés (%1 vus dans vos parties).</translation>
+    </message>
 </context>
 <context>
     <name>MenuSwitch</name>

@@ -333,6 +333,66 @@
         <source>Unknown</source>
         <translation>Desconocido</translation>
     </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="514"/>
+        <source>Starting…</source>
+        <translation>Iniciando…</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="527"/>
+        <source>Prepare shaders</source>
+        <translation>Preparar sombreadores</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="527"/>
+        <source>Stopping…</source>
+        <translation>Deteniendo…</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="527"/>
+        <source>Stop</source>
+        <translation>Detener</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="557"/>
+        <source>%1 of %2 shaders</source>
+        <translation>%1 de %2 sombreadores</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="558"/>
+        <source>The preparation stopped unexpectedly. Try again.</source>
+        <translation>La preparación se detuvo de forma inesperada. Inténtelo de nuevo.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="560"/>
+        <source>Shaders: none known yet. Play once, and those the game used can be prepared.</source>
+        <translation>Sombreadores: ninguno conocido todavía. Juegue una vez y podrá preparar los que haya usado el juego.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="561"/>
+        <source>%1 could not be compiled.</source>
+        <translation>%1 no se pudieron compilar.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="562"/>
+        <source>Shaders ready (%1 from your sessions). New places may need others.</source>
+        <translation>Sombreadores listos (%1 de sus partidas). Los lugares nuevos pueden necesitar otros.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="563"/>
+        <source>Shaders: %1 of %2 prepared.</source>
+        <translation>Sombreadores: %1 de %2 preparados.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="564"/>
+        <source>Shaders: to prepare again after an update.</source>
+        <translation>Sombreadores: hay que prepararlos de nuevo tras una actualización.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/MainMenu.qml" line="565"/>
+        <source>Shaders: never prepared (%1 from your sessions).</source>
+        <translation>Sombreadores: nunca preparados (%1 de sus partidas).</translation>
+    </message>
 </context>
 <context>
     <name>MenuSwitch</name>

@@ -32,6 +32,8 @@ class GamePreviews : public QObject {
         Q_INVOKABLE [[nodiscard]] QUrl previewUrl(const QString &rpxPath) const;
         // A clip is still on its way for this game.
         Q_INVOKABLE [[nodiscard]] bool pending(const QString &rpxPath) const;
+        // Recording gives way to other background work, and comes back after it.
+        void setPaused(bool paused);
 
     signals:
         void changed();
@@ -64,4 +66,5 @@ class GamePreviews : public QObject {
         QString m_current; // being recorded, until the recorder reports back
         QTimer m_next;
         int m_revision = 0;
+        bool m_paused = false;
 };
