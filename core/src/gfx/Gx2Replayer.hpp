@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "gfx/BackgroundWorkers.hpp"
 #include "gfx/Gx2CommandStream.hpp"
 #include "gfx/LatteShaderLowering.hpp"
 #include "gfx/LatteVsInterp.hpp"
@@ -122,6 +123,10 @@ namespace Core::Gfx {
             [[nodiscard]] std::uint64_t comparedStreamOutPasses() const noexcept { return m_comparedStreamOutPasses; }
             [[nodiscard]] std::uint64_t streamOutInputReuses() const noexcept { return m_streamOutInputReuses; }
             [[nodiscard]] std::uint64_t deferredStreamOutPasses() const noexcept { return m_deferredStreamOutPasses; }
+            // Stream-output passes the CPU shades run on other threads while the replay goes on. By default,
+            // WEMU_PARALLEL_REPLAY=1 asks for it.
+            void setParallelStreamOut(bool enabled) { m_parallelStreamOut = enabled; }
+            [[nodiscard]] std::uint64_t backgroundStreamOutPasses() const noexcept { return m_backgroundStreamOutPasses; }
             [[nodiscard]] std::uint64_t differingNativeDraws() const noexcept { return m_differingNativeDraws; }
             [[nodiscard]] std::uint64_t earlyDepthRejectedFragments() const noexcept { return m_earlyDepthRejectedFragments; }
             [[nodiscard]] std::uint64_t earlyDepthRejectedTriangles() const noexcept { return m_earlyDepthRejectedTriangles; }
@@ -236,6 +241,8 @@ namespace Core::Gfx {
                     }
                     DepthFormat format{DepthFormat::Float32};
             };
+            // The current pixels, which must be here, as a version that keeps them. Built once until they change.
+            static const std::shared_ptr<RasterReadback> &depthVersion(DepthBacking &backing);
             // applyClear = false leaves a pending clear in DepthBacking::clear (pixels are stale).
             void dropDepthAliases(const Surface &color);
             void setColorAlias(DepthBacking &backing, bool aliased) const
@@ -399,15 +406,47 @@ namespace Core::Gfx {
             mutable std::vector<PendingStreamOut> m_pendingStreamOut;
             mutable std::size_t m_pendingStreamOutBytes{};
             std::uint64_t m_deferredStreamOutPasses{};
+            // Passes shaded by other threads, in submission order, and the ranges they write by address:
+            // these overlap neither each other nor those of m_pendingStreamOut.
+            struct FrozenTexels;
+            struct FrozenTexture;
+            struct StreamOutPass;
+            mutable std::vector<std::shared_ptr<StreamOutPass>> m_backgroundStreamOut;
+            struct BackgroundOutput {
+                    std::uint64_t begin, end;
+                    const StreamOutPass *pass;
+            };
+            mutable std::vector<BackgroundOutput> m_backgroundOutputs;
+            std::uint64_t m_backgroundStreamOutPasses{};
+            std::optional<bool> m_parallelStreamOut;
+            // Versions the passes of this frame read, so that they share one copy.
+            std::vector<std::pair<std::weak_ptr<RasterReadback>, std::shared_ptr<FrozenTexels>>> m_frozenVersions;
+            [[nodiscard]] std::shared_ptr<FrozenTexels> frozenVersion(const std::shared_ptr<RasterReadback> &version);
+            [[nodiscard]] std::shared_ptr<FrozenTexels> frozenGuest(const Surface &surface);
+            [[nodiscard]] bool freezeTexture(FrozenTexture &texture, const Surface &surface, bool texels, bool levels);
+            // Starts the pass on other threads and moves the output buffers past it. False when it must run
+            // now: it reads something that cannot be kept, or draws are bound to its outputs.
+            bool startStreamOut(const AttributeFetch &fetch, unsigned first, unsigned count, std::array<std::vector<std::uint8_t>, 4> &buffers);
+            void finishStreamOut(StreamOutPass &pass) const;
+            // Delivers every pending pass, those the GPU runs, or those that wrote into a range or a surface.
             void flushStreamOut() const;
+            void flushDeferredStreamOut() const;
             void flushStreamOut(std::uint32_t address, std::uint64_t bytes) const;
+            void flushStreamOut(const Surface &surface) const;
+            void flushStreamOutBefore(const Gx2Command &cmd, const Gx2CommandStream &stream) const;
             std::shared_ptr<const DirectVertices> streamOutInputs(const AttributeFetch &fetch, unsigned first, unsigned count,
                                                                   unsigned firstInstance);
             // Guest byte ranges [address, address + size) the fetch plan reads for vertices
             // low..high, merged; false when a read is not resident in one host range.
             static bool directVertexSources(const AttributeFetch &fetch, unsigned outputs, std::uint32_t low, std::uint32_t high,
                                             std::vector<std::pair<std::uint32_t, std::uint32_t>> &ranges);
-            bool fetchAttributes(const AttributeFetch &fetch, std::uint32_t vertex, std::span<std::array<float, 4>> out) const;
+            bool fetchAttributes(const AttributeFetch &fetch, std::uint32_t vertex, std::span<std::array<float, 4>> out) const
+            {
+                return fetchAttributes(fetch, vertex, out, this);
+            }
+            // `reader` reads the elements without host bytes; null: they fail.
+            static bool fetchAttributes(const AttributeFetch &fetch, std::uint32_t vertex, std::span<std::array<float, 4>> out,
+                                        const Gx2Replayer *reader);
             bool fetchAttributes(std::uint32_t vertex, std::span<std::array<float, 4>> out) const
             {
                 return fetchAttributes(prepareAttributeFetch(), vertex, out);
@@ -429,11 +468,25 @@ namespace Core::Gfx {
             // Materializes pending targets; with `within`, only those stored inside these surfaces.
             void resolvePendingBackings(std::span<const Surface> within = {}) const;
             [[nodiscard]] const std::vector<std::uint8_t> *findViewBacking(const Surface &s) const;
-            [[nodiscard]] std::array<std::uint8_t, 4> sampleViewBacking(const Surface &s, const std::vector<std::uint8_t> &backing, float u,
-                                                                        float v) const;
+            [[nodiscard]] static std::array<std::uint8_t, 4> sampleViewBacking(const Surface &s, std::span<const std::uint8_t> backing, float u,
+                                                                               float v);
+            // Where the texels of a 2D view are read, found once for all of them.
+            struct TexelSource {
+                    // Guest: tiled guest memory. Rendered: linear rows of a target drawn here. Feedback: the same,
+                    // chosen by the caller whatever the view says.
+                    enum class Kind : std::uint8_t { Guest, Rendered, Feedback } kind{};
+                    bool linear{}; // guest memory written here without tiles
+                    std::span<const std::uint8_t> rendered;
+                    std::span<const float> depth; // when not empty, replaces every other source
+                    const Core::Memory *memory{}; // null: `guest` holds the image's bytes
+                    std::span<const std::uint8_t> guest;
+                    [[nodiscard]] const std::uint8_t *bytes(const Surface &s, std::uint64_t offset, std::uint32_t size) const;
+            };
+            [[nodiscard]] TexelSource texelSource(const Surface &s) const;
 
             // Nearest-neighbour sample of a guest surface at normalized uv (RGBA out, 0..255).
             std::array<std::uint8_t, 4> sample(const Surface &s, float u, float v) const;
+            static std::array<std::uint8_t, 4> sample(const Surface &s, float u, float v, const TexelSource &source);
             // A whole UNORM slice decoded from guest memory exactly as sampleTexture reads each texel
             // (component-mapped floats appended to `values`); false when sampleTexture would read
             // another source for it (a rendered or depth backing, float or special formats).
@@ -441,6 +494,9 @@ namespace Core::Gfx {
             std::array<float, 4> sampleTexture(const Surface &s, const TextureSampler &sampler, float u, float v, float layer = 0,
                                                const std::vector<std::uint8_t> *feedback = nullptr, bool gather = false,
                                                const std::vector<float> *depthFeedback = nullptr) const;
+            // sampleTexture() of a 2D view whose source is known.
+            static std::array<float, 4> sampleTexels(const Surface &s, const TextureSampler &sampler, float u, float v, bool gather,
+                                                     const TexelSource &source);
             static bool supportsGather(const Surface &surface, const TextureSampler &sampler);
 
             // Decode a whole guest surface to a linear RGBA8 image (reuses sample() per texel, so it
@@ -550,6 +606,18 @@ namespace Core::Gfx {
             bool sampleVertexTexture(VertexTextures &textures, unsigned resource, unsigned sampler, const std::array<float, 4> &coords,
                                      std::array<float, 4> &rgba);
             bool fetchVertexTexture(VertexTextures &textures, const LatteVsInterp::TextureRequest &request, std::array<float, 4> &rgba);
+            template<class Sample, class Levels>
+            static bool fetchVertexView(const Surface &surface, const TextureSampler &sampler, const LatteVsInterp::TextureRequest &request,
+                                        std::array<float, 4> &rgba, Sample &&sample, Levels &&levels);
+            static std::array<float, 4> sampleVolumeSnapshot(const VolumeSnapshot *volume, const Surface &surface, const TextureSampler &sampler,
+                                                             float u, float v, float w);
+            // Guest bytes of the images passes read, kept while they do not change.
+            struct GuestCopy {
+                    std::uint32_t address{};
+                    std::shared_ptr<FrozenTexels> texels;
+                    WriteValidation writes;
+            };
+            std::vector<GuestCopy> m_guestCopies;
             // Raw canonical bytes of an array whose layers all live in view backings, packed layer
             // after layer without row padding. Rebuilt when any layer is written again.
             struct DecodedTexture;
@@ -704,8 +772,18 @@ namespace Core::Gfx {
             // A shader's bytecode (empty = unsupported), interned per guest GX2VertexShader or
             // GX2PixelShader address, with the results of the lookups draws make for it: hashing
             // and comparing whole programs in each cache cost milliseconds per MK8 race frame.
+            // What a stream-output program reads and writes.
+            struct StreamOutTraits {
+                    bool uniformOnly{true}; // fetches only read uniform blocks
+                    bool known{true}; // every other fetch samples one of the texture units
+                    // Units sampled at the base level, at the level the program asks, or asked for their size.
+                    std::uint32_t texels{}, levels{}, sizes{};
+                    unsigned buffers{}; // output buffers written
+            };
             struct ShaderProgram {
                     std::vector<std::uint32_t> words;
+                    std::optional<StreamOutTraits> streamOut;
+                    bool foregroundOnly{}; // a background pass of this program failed: run the next ones at once
                     std::shared_ptr<const Latte::Program> declaration;
                     std::shared_ptr<const Latte::VertexShader> vertexShader;
                     std::map<std::pair<std::array<unsigned, 4>, Latte::UniformBufferWindows>, std::shared_ptr<const Latte::FragmentShader>>
@@ -732,6 +810,10 @@ namespace Core::Gfx {
             std::shared_ptr<ShaderProgram> shaderProgram(ShaderCache &cache, std::uint32_t shader, std::uint32_t program, std::uint32_t buffer,
                                                          const char *stage);
             [[nodiscard]] static const std::vector<std::uint32_t> &programWords(const std::shared_ptr<ShaderProgram> &program);
+            static const StreamOutTraits &streamOutTraits(ShaderProgram &program);
+            // Copies the results of a vertex into the output buffers' records; false when they do not fit.
+            static bool storeStreamWrites(const LatteVsInterp::Output &result, unsigned vertex, const std::array<std::uint32_t, 4> &strides,
+                                          std::array<std::vector<std::uint8_t>, 4> &buffers, unsigned &written);
             [[nodiscard]] const std::vector<std::uint32_t> &vsProgram() const { return programWords(m_vsShader); }
             [[nodiscard]] const std::vector<std::uint32_t> &psProgram() const { return programWords(m_psShader); }
             [[nodiscard]] static std::shared_ptr<const Latte::Program> declaration(const std::shared_ptr<ShaderProgram> &program);
@@ -791,7 +873,8 @@ namespace Core::Gfx {
             // Current vertex shader + cache keyed by the guest GX2VertexShader struct address.
             std::shared_ptr<ShaderProgram> m_vsShader;
             std::optional<unsigned> m_streamOutVerifyEvery;
-            std::uint64_t m_nativeStreamOutPasses{}, m_comparedStreamOutPasses{};
+            std::uint64_t m_nativeStreamOutPasses{};
+            mutable std::uint64_t m_comparedStreamOutPasses{};
             ShaderCache m_vsCache;
             // Vertex uniform BLOCKS (GX2SetVertexUniformBlock): payload snapshots per binding —
             // read through the shader's kcache windows in uniform-block mode.
@@ -967,6 +1050,7 @@ namespace Core::Gfx {
             // Shared zero texels for sized views of null images; replaced (never resized) when too small.
             std::shared_ptr<const std::vector<std::uint8_t>> m_zeroTexels;
             mutable std::unordered_map<SurfaceKey, std::shared_ptr<RasterReadback>, SurfaceKeyHash> m_pendingReadbacks;
+            std::unique_ptr<BackgroundWorkers> m_backgroundWorkers; // last: stopped before what the jobs use
     };
 
 } // namespace Core::Gfx

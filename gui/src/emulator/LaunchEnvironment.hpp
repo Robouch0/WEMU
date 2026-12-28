@@ -11,13 +11,16 @@ inline QProcessEnvironment desktopLaunchEnvironment(QProcessEnvironment environm
                                                     unsigned region = 4, unsigned titleRegion = 4, bool x64Cpu = false)
 {
     // Keep host display/audio configuration, but never inherit emulation experiments.
-    // Two exceptions: WEMU_UNTHROTTLED=1 (no 60 Hz pacing, for measurements), which the window
-    // reads too, so both sides agree; and WEMU_PARALLEL_CORES, to compare both ways to run the cores.
+    // Three exceptions: WEMU_UNTHROTTLED=1 (no 60 Hz pacing, for measurements), which the window
+    // reads too, so both sides agree; WEMU_PARALLEL_CORES, to compare both ways to run the cores;
+    // and WEMU_PARALLEL_REPLAY=1, to try the parallel replay.
     const bool unthrottled = environment.value("WEMU_UNTHROTTLED") == "1";
     const auto parallelCores = environment.value("WEMU_PARALLEL_CORES");
+    const bool parallelReplay = environment.value("WEMU_PARALLEL_REPLAY") == "1";
     for (const auto &key : environment.keys())
         if (key.startsWith("WEMU_")) environment.remove(key);
     if (unthrottled) environment.insert("WEMU_UNTHROTTLED", "1");
+    if (parallelReplay) environment.insert("WEMU_PARALLEL_REPLAY", "1");
     environment.insert("WEMU_FRAME_CLOCK", "1");
     // Captured-command hashes do not cover live texture/vertex bytes. Replay
     // every frame and let the GPU caches reuse verified resources instead.

@@ -49,6 +49,12 @@ int main()
     if (desktopLaunchEnvironment(unthrottled, "/base", {}).value("WEMU_UNTHROTTLED") != "1") return 1;
     unthrottled.insert("WEMU_UNTHROTTLED", "0");
     if (desktopLaunchEnvironment(unthrottled, "/base", {}).contains("WEMU_UNTHROTTLED")) return 1;
+    if (environment.contains("WEMU_PARALLEL_REPLAY")) return 1;
+    for (const auto *choice : {"0", "1"}) {
+        auto replay = inherited;
+        replay.insert("WEMU_PARALLEL_REPLAY", choice);
+        if (desktopLaunchEnvironment(replay, "/base", {}).contains("WEMU_PARALLEL_REPLAY") != (QString(choice) == "1")) return 1;
+    }
     inherited.insert("QT_WEMU_INPUT_TRACE", "1");
     if (desktopLaunchEnvironment(inherited, "/base", {}).value("WEMU_VPAD_TRACE") != "1") return 1;
     const auto native = desktopLaunchEnvironment(inherited, "/base", {}, true, "/private/cache with spaces");

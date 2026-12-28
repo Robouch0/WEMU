@@ -631,6 +631,62 @@ TEST_F(Gx2CaptureTest, StreamOutPointsSampleAndCompareTextures)
                         ASSERT_EQ(at(12 + c), taps[c]) << point;
                 }
             }
+
+    // Passes shaded on other threads give the same bytes as on the replay thread, whatever the next
+    // ones do to what they read: an output read as attributes, attributes then texels overwritten.
+    constexpr unsigned points = 60, second = 0x2B014000, records = 0x2B018000;
+    const std::array<std::array<unsigned, 3>, 5> passes{{{data, vertices, points}, // samples both images
+                                                         {second, data, points}, // reads the first pass's records
+                                                         {vertices, second, points / 4}, // overwrites the first pass's attributes
+                                                         {images[1], data, pitch * size * 4 / stride}, // overwrites a bound texture
+                                                         {records, data, points}}}; // samples the new texels
+    const auto run = [&](bool parallel, bool verified = false) {
+        for (unsigned i = 0; i < most; ++i)
+            for (unsigned c = 0; c < 4; ++c)
+                cpu->m_memory.write<unsigned>(vertices + (i * 4 + c) * 4, std::bit_cast<unsigned>(input(i)[c]));
+        for (unsigned y = 0; y < size; ++y)
+            for (unsigned x = 0; x < pitch; ++x)
+                cpu->m_memory.write<unsigned>(images[1] + (y * pitch + x) * 4, std::byteswap(std::bit_cast<unsigned>(texel(1, x, y))));
+        for (const auto address: {data, second, records})
+            for (unsigned off = 0; off < points * stride; off += 4)
+                cpu->m_memory.write<unsigned>(address + off, 0xCDCDCDCD);
+        gx2Stream().clear();
+        record("GX2SetVertexShader", {shader});
+        record("GX2SetVertexTexture", {shadow, 0});
+        record("GX2SetVertexTexture", {other, 1});
+        record("GX2SetVertexSampler", {samplerWords, 0});
+        record("GX2SetStreamOutEnable", {1});
+        gx2Stream().push(discard);
+        for (const auto &[output, attributes, count]: passes) {
+            // Records are little-endian, the initial attributes big-endian.
+            auto layout = fetch;
+            if (attributes != vertices)
+                layout.payload[7] = 0;
+            gx2Stream().push(layout);
+            cpu->m_memory.write<unsigned>(buffer, count * stride);
+            cpu->m_memory.write<unsigned>(buffer + 4, output);
+            record("GX2SetAttribBuffer", {1, count * stride, attributes == vertices ? 16 : stride, attributes});
+            record("GX2SetStreamOutBuffer", {0, buffer});
+            record("GX2SetStreamOutContext", {0, buffer, 1});
+            record("GX2DrawEx", {1, count, 0, 1});
+        }
+        Gx2Replayer replay;
+        replay.setParallelStreamOut(parallel);
+        replay.setStreamOutVerificationInterval(verified);
+        replay.replay(gx2Stream(), &cpu->m_memory);
+        // The pass that writes to a bound texture stays on the replay thread.
+        EXPECT_EQ(replay.backgroundStreamOutPasses(), parallel ? passes.size() - 1 : 0u);
+        EXPECT_EQ(replay.comparedStreamOutPasses(), verified ? passes.size() - 1 : 0u);
+        std::vector<unsigned> words;
+        for (const auto &[output, attributes, count]: passes)
+            for (unsigned off = 0; off < count * stride; off += 4)
+                words.push_back(cpu->m_memory.read<unsigned>(output + off));
+        return words;
+    };
+    const auto serial = run(false);
+    EXPECT_EQ(std::ranges::count(serial, 0xCDCDCDCDu), 0);
+    for (unsigned attempt = 0; attempt < 8; ++attempt)
+        ASSERT_EQ(run(true, attempt % 2), serial) << attempt;
 }
 
 TEST_F(Gx2CaptureTest, DepthStencilControlCapturesStackArgumentsInDirectAndRegisterForms)

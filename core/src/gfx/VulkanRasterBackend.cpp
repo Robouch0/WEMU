@@ -3992,12 +3992,13 @@ void main() {
                         std::size_t m_bytes;
                         bool m_encoded;
                 };
+                // `depthAspect` copies the depths, as floats, of a depth image.
                 std::shared_ptr<StagedReadback> stage(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height, unsigned pitch,
-                                                      bool encodeSrgb)
+                                                      bool encodeSrgb, bool depthAspect = false)
                 {
                     Profile::Scope reading(Profile::Stage::Readback);
                     flushHeld();
-                    const VkDeviceSize bytes = VkDeviceSize(pitch) * height * imageElementBytes(image->format);
+                    const VkDeviceSize bytes = VkDeviceSize(pitch) * height * (depthAspect ? sizeof(float) : imageElementBytes(image->format));
                     std::shared_ptr<StageSlot> slot;
                     for (const auto &candidate: stageSlots)
                         if (!candidate->reading.load(std::memory_order_acquire) && candidate->ready({})) {
@@ -4039,9 +4040,10 @@ void main() {
                     auto submitted = std::make_shared<std::promise<void>>();
                     slot->submitted = submitted->get_future().share();
                     auto result = std::make_shared<Staged>(slot, std::size_t(bytes));
-                    auto copy = [this, slot, submitted = std::move(submitted), width, height, pitch] {
+                    const VkImageAspectFlags aspect = depthAspect ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+                    auto copy = [this, slot, submitted = std::move(submitted), width, height, pitch, aspect] {
                         submit();
-                        recordReadback(slot->command, slot->image->image, VK_IMAGE_ASPECT_COLOR_BIT, width, height, pitch, slot->buffer,
+                        recordReadback(slot->command, slot->image->image, aspect, width, height, pitch, slot->buffer,
                                        slot->encoded ? slot->encoded->image : VK_NULL_HANDLE);
                         slot->fence = context.enqueue(slot->command);
                         context.flush();
@@ -5963,7 +5965,10 @@ void main() {{
         }
         std::shared_ptr<StagedReadback> NativeImage::stage(bool encodeSrgb) const
         {
-            return renderer && aspect == Aspect::Color ? renderer->stage(storage, storage->width, storage->height, pitch, encodeSrgb) : nullptr;
+            if (!renderer || aspect == Aspect::Stencil)
+                return nullptr;
+            const bool depth = aspect == Aspect::Depth;
+            return renderer->stage(storage, storage->width, storage->height, pitch, encodeSrgb && !depth, depth);
         }
         std::vector<std::uint8_t> NativeImage::scanOut(const std::array<std::uint8_t, 256> *rgbTable) const
         {

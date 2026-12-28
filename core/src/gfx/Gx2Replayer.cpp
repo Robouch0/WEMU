@@ -20,6 +20,7 @@
 #include "gfx/LatteVsInterp.hpp"
 #include "gfx/PrimitiveAssembly.hpp"
 #include "gfx/Renderer.hpp" // full definition: the GPU path calls Renderer::gpu* methods
+#include "gfx/StreamOutPass.hpp"
 #include "gfx/SurfaceLayout.hpp"
 #include "gfx/TextureFormat.hpp"
 #include "gfx/TriangleCoverage.hpp"
@@ -998,7 +999,7 @@ namespace Core::Gfx {
         }
     }
 
-    std::array<std::uint8_t, 4> Gx2Replayer::sampleViewBacking(const Surface &s, const std::vector<std::uint8_t> &backing, float u, float v) const
+    std::array<std::uint8_t, 4> Gx2Replayer::sampleViewBacking(const Surface &s, std::span<const std::uint8_t> backing, float u, float v)
     {
         if (!s.width || !s.height || !s.pitch || backing.empty())
             return {128, 128, 128, 255};
@@ -1204,6 +1205,17 @@ namespace Core::Gfx {
         return result;
     }
 
+    const std::shared_ptr<RasterReadback> &Gx2Replayer::depthVersion(DepthBacking &backing)
+    {
+        if (!backing.snapshot) {
+            const auto size = backing.pixels.size() * sizeof(float);
+            std::vector<std::uint8_t> bytes(size);
+            std::memcpy(bytes.data(), backing.pixels.data(), size);
+            backing.snapshot = std::make_shared<RasterReadback>(size, [bytes = std::move(bytes)]() mutable { return std::move(bytes); });
+        }
+        return backing.snapshot;
+    }
+
     std::vector<std::shared_ptr<RasterReadback>> Gx2Replayer::renderedArrayLayers(const Surface &surface, bool &depthLayers)
     {
         // Every layer must have been rendered (or cleared) as its own surface; otherwise the guest
@@ -1263,13 +1275,7 @@ namespace Core::Gfx {
                     rendered = true;
                     continue;
                 }
-                if (!backing->snapshot) {
-                    const auto size = backing->pixels.size() * sizeof(float);
-                    std::vector<std::uint8_t> bytes(size);
-                    std::memcpy(bytes.data(), backing->pixels.data(), size);
-                    backing->snapshot = std::make_shared<RasterReadback>(size, [bytes = std::move(bytes)]() mutable { return std::move(bytes); });
-                }
-                layers.push_back(backing->snapshot);
+                layers.push_back(depthVersion(*backing));
                 continue;
             }
             if (const auto *pending = renderedVersion(*view)) {
@@ -2368,15 +2374,32 @@ namespace Core::Gfx {
         if (!depthPixels && liveDepthBacking(depthKey))
             if (const auto *backing = depthBacking(s))
                 depthPixels = &backing->pixels;
+        TexelSource source;
+        source.memory = m_mem;
+        if (feedback) {
+            source.kind = TexelSource::Kind::Feedback;
+            source.rendered = *feedback;
+        } else if (!depthPixels) // depth texels hide the color ones
+            source = texelSource(s);
+        if (depthPixels)
+            source.depth = *depthPixels;
+        return sampleTexels(s, sampler, u, v, gather, source);
+    }
+
+    std::array<float, 4> Gx2Replayer::sampleTexels(const Surface &s, const TextureSampler &sampler, float u, float v, bool gather,
+                                                   const TexelSource &source)
+    {
+        const bool feedback = source.kind == TexelSource::Kind::Feedback, guest = source.kind == TexelSource::Kind::Guest;
+        const auto &depthPixels = source.depth;
         const auto format = colorFormat(s.format);
         const auto elementBytes = colorElementBytes(format);
-        const auto *floatBacking = format != ColorFormat::RGBA8 ? (feedback ? feedback : findViewBacking(s)) : nullptr;
+        const bool floatBacking = format != ColorFormat::RGBA8 && !guest;
         auto fetch = [&](unsigned x, unsigned y) {
-            if (s.format == 0xF && !feedback && !findViewBacking(s) && m_mem && s.imagePtr) {
+            if (s.format == 0xF && guest && s.imagePtr) {
                 const auto offset = tiledElementOffset(x, y, s.pitch, 32, s.tileMode, s.swizzle);
                 if (std::uint64_t(offset) + 4 > s.imageSize || std::uint64_t(s.imagePtr) + offset + 4 > 0x100000000ull)
                     return sampler.border();
-                const auto *p = m_mem->hostPtr(s.imagePtr + offset, 4);
+                const auto *p = source.bytes(s, offset, 4);
                 if (!p)
                     return sampler.border();
                 const auto raw = decodeRg16Unorm(p);
@@ -2387,12 +2410,12 @@ namespace Core::Gfx {
                 }
                 return mapped;
             }
-            if ((s.format == 0x234 || s.format == 0x235) && m_mem && s.imagePtr && !feedback) {
+            if ((s.format == 0x234 || s.format == 0x235) && s.imagePtr && !feedback) {
                 const unsigned blockBytes = s.format == 0x234 ? 8 : 16;
                 const auto offset = tiledElementOffset(x / 4, y / 4, s.pitch, blockBytes * 8, s.tileMode, s.swizzle);
                 if (std::uint64_t(offset) + blockBytes > s.imageSize || std::uint64_t(s.imagePtr) + offset + blockBytes > 0x100000000ull)
                     return sampler.border();
-                const auto *block = m_mem->hostPtr(s.imagePtr + offset, blockBytes);
+                const auto *block = source.bytes(s, offset, blockBytes);
                 if (!block)
                     return sampler.border();
                 const unsigned pixel = (y % 4) * 4 + x % 4;
@@ -2404,17 +2427,15 @@ namespace Core::Gfx {
                 }
                 return mapped;
             }
-            if (format != ColorFormat::RGBA8 && (s.format != 5 || floatBacking) && !depthPixels && s.width && s.height && m_mem) {
+            if (format != ColorFormat::RGBA8 && (s.format != 5 || floatBacking) && depthPixels.empty() && s.width && s.height) {
                 std::array<float, 4> raw{};
                 const auto offset = floatBacking ? (std::size_t(y) * s.pitch + x) * elementBytes
                                                  : tiledElementOffset(x, y, s.pitch, elementBytes * 8, s.tileMode, s.swizzle);
-                if (floatBacking && offset + elementBytes <= floatBacking->size())
-                    raw = readFloatColor(floatBacking->data() + offset, format);
+                if (floatBacking && offset + elementBytes <= source.rendered.size())
+                    raw = readFloatColor(source.rendered.data() + offset, format);
                 else if (!floatBacking && offset + elementBytes <= s.imageSize &&
                          std::uint64_t(s.imagePtr) + offset + elementBytes <= 0x100000000ull) {
-                    const auto *p = m_mem->hostPtr(s.imagePtr + offset);
-                    const auto *last = m_mem->hostPtr(s.imagePtr + offset + elementBytes - 1);
-                    if (p && last && std::uintptr_t(last) - std::uintptr_t(p) == elementBytes - 1)
+                    if (const auto *p = source.bytes(s, offset, elementBytes))
                         raw = readFloatColor(p, format);
                 }
                 std::array<float, 4> mapped;
@@ -2424,8 +2445,8 @@ namespace Core::Gfx {
                 }
                 return mapped;
             }
-            if (depthPixels && x < s.width && y < s.height) {
-                const std::array raw{(*depthPixels)[std::size_t(y) * s.pitch + x], 0.f, 0.f, 1.f};
+            if (!depthPixels.empty() && x < s.width && y < s.height) {
+                const std::array raw{depthPixels[std::size_t(y) * s.pitch + x], 0.f, 0.f, 1.f};
                 std::array<float, 4> mapped{};
                 for (unsigned c = 0; c < 4; ++c) {
                     const auto selector = (s.compMap >> (24 - c * 8)) & 7;
@@ -2433,11 +2454,11 @@ namespace Core::Gfx {
                 }
                 return mapped;
             }
-            if (s.format == 5 && !feedback && !findViewBacking(s) && m_mem && s.imagePtr) {
+            if (s.format == 5 && guest && s.imagePtr) {
                 const auto offset = tiledElementOffset(x, y, s.pitch, 16, s.tileMode, s.swizzle);
                 if (offset + 2ull > s.imageSize || std::uint64_t(s.imagePtr) + offset + 2 > 0x100000000ull)
                     return sampler.border();
-                const auto *p = m_mem->hostPtr(s.imagePtr + offset, 2);
+                const auto *p = source.bytes(s, offset, 2);
                 if (!p)
                     return sampler.border();
                 const std::array raw{float(p[0] | (p[1] << 8)) / 65535.f, 0.f, 0.f, 1.f};
@@ -2448,12 +2469,10 @@ namespace Core::Gfx {
                 }
                 return mapped;
             }
-            if (s.format == 0x80E && !feedback && !findViewBacking(s) && m_mem && s.imagePtr) {
+            if (s.format == 0x80E && guest && s.imagePtr) {
                 const auto offset = tiledElementOffset(x, y, s.pitch, 32, s.tileMode, s.swizzle);
                 if (std::uint64_t(offset) + 4 <= s.imageSize && std::uint64_t(s.imagePtr) + offset + 4 <= 0x100000000ull) {
-                    const auto *p = m_mem->hostPtr(s.imagePtr + offset);
-                    const auto *end = m_mem->hostPtr(s.imagePtr + offset + 3);
-                    if (p && end && std::uintptr_t(end) - std::uintptr_t(p) == 3)
+                    if (const auto *p = source.bytes(s, offset, 4))
                         return decodeR32Float(p, s.compMap);
                 }
                 return sampler.border();
@@ -2463,11 +2482,11 @@ namespace Core::Gfx {
                 if (feedback) {
                     const auto offset = (std::size_t(y) * s.pitch + x) * 4;
                     raw = {128, 128, 128, 255};
-                    if (s.pitch && offset + 3 < feedback->size())
-                        std::copy_n(feedback->data() + offset, 4, raw.begin());
+                    if (s.pitch && offset + 3 < source.rendered.size())
+                        std::copy_n(source.rendered.data() + offset, 4, raw.begin());
                 } else {
                     const float tu = (float(x) + 0.5f) / float(s.width), tv = (float(y) + 0.5f) / float(s.height);
-                    raw = sample(s, tu, tv);
+                    raw = sample(s, tu, tv, source);
                 }
             }
             const auto mapped = mapTextureChannels(raw, s.compMap);
@@ -3017,14 +3036,38 @@ namespace Core::Gfx {
         return true;
     }
 
+    const std::uint8_t *Gx2Replayer::TexelSource::bytes(const Surface &s, std::uint64_t offset, std::uint32_t size) const
+    {
+        if (!memory)
+            return offset + size <= guest.size() ? guest.data() + offset : nullptr;
+        const auto *first = memory->hostPtr(static_cast<std::uint32_t>(s.imagePtr + offset));
+        return first && memory->hostPtr(static_cast<std::uint32_t>(s.imagePtr + offset + size - 1)) ? first : nullptr;
+    }
+
+    Gx2Replayer::TexelSource Gx2Replayer::texelSource(const Surface &s) const
+    {
+        TexelSource source;
+        source.memory = m_mem;
+        if (!useViewBacking())
+            source.linear = m_cpuWritten.contains(s.imagePtr);
+        else if (const auto *backing = findViewBacking(s)) {
+            source.kind = TexelSource::Kind::Rendered;
+            source.rendered = *backing;
+        }
+        return source;
+    }
+
     std::array<std::uint8_t, 4> Gx2Replayer::sample(const Surface &s, float u, float v) const
     {
         if (!m_mem || !s.imagePtr)
             return {128, 128, 128, 255};
-        if (useViewBacking()) {
-            if (const auto *backing = findViewBacking(s))
-                return sampleViewBacking(s, *backing, u, v);
-        }
+        return sample(s, u, v, texelSource(s));
+    }
+
+    std::array<std::uint8_t, 4> Gx2Replayer::sample(const Surface &s, float u, float v, const TexelSource &source)
+    {
+        if (source.kind == TexelSource::Kind::Rendered)
+            return sampleViewBacking(s, source.rendered, u, v);
         u -= std::floor(u); // wrap
         v -= std::floor(v);
         const auto tx = std::min(s.width - 1, static_cast<std::uint32_t>(u * static_cast<float>(s.width)));
@@ -3032,7 +3075,7 @@ namespace Core::Gfx {
         // Surfaces our own rasterizer produced are linear regardless of what the header claims. In
         // per-view backing mode, only an exact view match is considered CPU-written; another view of
         // the same image pointer must not force linear sampling of shared guest memory.
-        const std::uint32_t tile = (!useViewBacking() && m_cpuWritten.contains(s.imagePtr)) ? 0 : s.tileMode;
+        const std::uint32_t tile = source.linear ? 0 : s.tileMode;
         const std::uint32_t fmt = s.format & 0x3F;
         if (fmt == 0x31 || fmt == 0x32 || fmt == 0x33 || fmt == 0x34 || fmt == 0x35) {
             // BC1/2/3/4/5: element = 4x4 block. This is still nearest-neighbour and ignores the
@@ -3041,8 +3084,8 @@ namespace Core::Gfx {
             const std::uint32_t blockSize = (fmt == 0x31 || fmt == 0x34) ? 8 : 16;
             // GX2Surface.pitch already counts compression blocks for BC formats.
             const std::uint32_t off = tiledElementOffset(tx / 4, ty / 4, s.pitch, blockSize * 8, tile, s.swizzle);
-            const std::uint8_t *block = m_mem->hostPtr(s.imagePtr + off);
-            if (!block || !m_mem->hostPtr(s.imagePtr + off + blockSize - 1))
+            const std::uint8_t *block = source.bytes(s, off, blockSize);
+            if (!block)
                 return {128, 128, 128, 255};
             const auto pixel = (ty & 3) * 4 + (tx & 3);
             if (fmt == 0x34 || fmt == 0x35)
@@ -3067,20 +3110,20 @@ namespace Core::Gfx {
             const auto off = tiledElementOffset(tx, ty, s.pitch, 8, tile, s.swizzle);
             if (off >= s.imageSize || std::uint64_t(s.imagePtr) + off > UINT32_MAX)
                 return {128, 128, 128, 255};
-            const auto *px = m_mem->hostPtr(s.imagePtr + off, 1);
+            const auto *px = source.bytes(s, off, 1);
             return px ? decodeRg4Unorm(*px) : std::array<std::uint8_t, 4>{128, 128, 128, 255};
         }
         if (fmt == 0x01) { // R8_UNORM
             const std::uint32_t off = tiledElementOffset(tx, ty, s.pitch, 8, tile, s.swizzle);
-            const std::uint8_t *px = m_mem->hostPtr(s.imagePtr + off);
+            const std::uint8_t *px = source.bytes(s, off, 1);
             if (!px)
                 return {128, 128, 128, 255};
             return {px[0], px[0], px[0], 255};
         }
         if (fmt == 0x07) { // R8_G8_UNORM
             const std::uint32_t off = tiledElementOffset(tx, ty, s.pitch, 16, tile, s.swizzle);
-            const std::uint8_t *px = m_mem->hostPtr(s.imagePtr + off);
-            if (!px || !m_mem->hostPtr(s.imagePtr + off + 1))
+            const std::uint8_t *px = source.bytes(s, off, 2);
+            if (!px)
                 return {128, 128, 128, 255};
             return {px[0], px[1], 0, 255};
         }
@@ -3089,13 +3132,13 @@ namespace Core::Gfx {
             const std::uint64_t address = std::uint64_t(s.imagePtr) + off;
             if (std::uint64_t(off) + 2 > s.imageSize || address + 2 > 0x100000000ull)
                 return {128, 128, 128, 255};
-            const auto *px = m_mem->hostPtr(static_cast<std::uint32_t>(address), 2);
+            const auto *px = source.bytes(s, off, 2);
             return px ? decodeRgb565(px) : std::array<std::uint8_t, 4>{128, 128, 128, 255};
         }
         if (fmt == 0x05) { // R16_UNORM, little-endian GPU element
             const std::uint32_t off = tiledElementOffset(tx, ty, s.pitch, 16, tile, s.swizzle);
-            const std::uint8_t *px = m_mem->hostPtr(s.imagePtr + off);
-            if (!px || !m_mem->hostPtr(s.imagePtr + off + 1))
+            const std::uint8_t *px = source.bytes(s, off, 2);
+            if (!px)
                 return {128, 128, 128, 255};
             return {px[1], 0, 0, 255};
         }
@@ -3104,7 +3147,7 @@ namespace Core::Gfx {
             const auto off = tiledElementOffset(tx, ty, s.pitch, bytes * 8, tile, s.swizzle);
             if (std::uint64_t(off) + bytes > s.imageSize || std::uint64_t(s.imagePtr) + off + bytes > 0x100000000ull)
                 return {128, 128, 128, 255};
-            if (const auto *px = m_mem->hostPtr(s.imagePtr + off, bytes)) {
+            if (const auto *px = source.bytes(s, off, bytes)) {
                 const auto value = readFloatColor(px, format);
                 return {byteFromUnit(value[0]), byteFromUnit(value[1]), byteFromUnit(value[2]), byteFromUnit(value[3])};
             }
@@ -3112,8 +3155,8 @@ namespace Core::Gfx {
         }
         // Everything else: treat as RGBA8 (exact for our own intermediates and format 0x1A).
         const std::uint32_t off = tiledElementOffset(tx, ty, s.pitch, 32, tile, s.swizzle);
-        const std::uint8_t *px = m_mem->hostPtr(s.imagePtr + off);
-        if (!px || !m_mem->hostPtr(s.imagePtr + off + 3))
+        const std::uint8_t *px = source.bytes(s, off, 4);
+        if (!px)
             return {128, 128, 128, 255};
         return {px[0], px[1], px[2], px[3]};
     }
@@ -3324,7 +3367,8 @@ namespace Core::Gfx {
         return plan;
     }
 
-    bool Gx2Replayer::fetchAttributes(const AttributeFetch &fetch, std::uint32_t vertex, std::span<std::array<float, 4>> out) const
+    bool Gx2Replayer::fetchAttributes(const AttributeFetch &fetch, std::uint32_t vertex, std::span<std::array<float, 4>> out,
+                                      const Gx2Replayer *reader)
     {
         if (!fetch.valid)
             return false;
@@ -3346,7 +3390,7 @@ namespace Core::Gfx {
                 if (start >= e.size || std::uint64_t(e.address) + start + extent > 0x100000000ull)
                     return false;
                 const auto addr = e.address + static_cast<std::uint32_t>(start);
-                p = bufferBytes(addr, extent);
+                p = reader ? reader->bufferBytes(addr, extent) : nullptr;
                 if (!p)
                     return false;
             }
@@ -3618,18 +3662,7 @@ namespace Core::Gfx {
         return vertices;
     }
 
-    void Gx2Replayer::flushStreamOut(std::uint32_t address, std::uint64_t bytes) const
-    {
-        for (const auto &pass: m_pendingStreamOut)
-            for (unsigned i = 0; i < 4; ++i)
-                if ((pass.usedMask & (1u << i)) && std::uint64_t(address) < std::uint64_t(pass.addresses[i]) + pass.sizes[i] &&
-                    pass.addresses[i] < std::uint64_t(address) + bytes) {
-                    flushStreamOut();
-                    return;
-                }
-    }
-
-    void Gx2Replayer::flushStreamOut() const
+    void Gx2Replayer::flushDeferredStreamOut() const
     {
         if (m_pendingStreamOut.empty())
             return;
@@ -3667,18 +3700,21 @@ namespace Core::Gfx {
             textures.volumeChecked[resource] = true;
             volume = volumeSnapshot(surface);
         }
-        if (!volume) {
-            rgba = m_vertexSamplers[sampler].border();
-            return true;
-        }
-        rgba = sampleVolume(m_vertexSamplers[sampler], surface.width, surface.height, surface.depth, coords[0], coords[1], coords[2],
-                            [&](unsigned x, unsigned y, unsigned z) {
-                                std::array<float, 4> texel;
-                                const auto offset = ((std::size_t(z) * surface.height + y) * surface.width + x) * 4;
-                                std::copy_n(volume->texels.data() + offset, 4, texel.begin());
-                                return texel;
-                            });
+        rgba = sampleVolumeSnapshot(volume.get(), surface, m_vertexSamplers[sampler], coords[0], coords[1], coords[2]);
         return true;
+    }
+
+    std::array<float, 4> Gx2Replayer::sampleVolumeSnapshot(const VolumeSnapshot *volume, const Surface &surface, const TextureSampler &sampler,
+                                                           float u, float v, float w)
+    {
+        if (!volume)
+            return sampler.border();
+        return sampleVolume(sampler, surface.width, surface.height, surface.depth, u, v, w, [&](unsigned x, unsigned y, unsigned z) {
+            std::array<float, 4> texel;
+            const auto offset = ((std::size_t(z) * surface.height + y) * surface.width + x) * 4;
+            std::copy_n(volume->texels.data() + offset, 4, texel.begin());
+            return texel;
+        });
     }
 
     void Gx2Replayer::resolveVertexTexture(VertexTextures &textures, unsigned resource)
@@ -3703,61 +3739,26 @@ namespace Core::Gfx {
         if (request.resource >= m_vertexTextures.size() || request.sampler >= m_vertexSamplers.size())
             return false;
         const auto &surface = m_vertexTextures[request.resource];
-        if (request.resourceInfo) {
-            if (!surface.width || !surface.height || surface.dimension != 1 || surface.aa)
-                return false;
-            const auto levels = std::max(1u, surface.mipCount);
-            if (surface.firstMip >= levels)
-                return false;
-            const auto count = std::min(surface.viewMipCount ? surface.viewMipCount : levels, levels - surface.firstMip);
-            const auto level = std::bit_cast<unsigned>(request.coords[0]);
-            const auto shift = std::min(31u, surface.firstMip + level);
-            rgba = {asFloat(level < count ? std::max(1u, surface.width >> shift) : 0u),
-                    asFloat(level < count ? std::max(1u, surface.height >> shift) : 0u), asFloat(1u), asFloat(count)};
-            return true;
-        }
         const auto &sampler = m_vertexSamplers[request.sampler];
-        const auto &coord = request.coords;
-        if (request.gather) {
-            if ((surface.dimension != 1 && surface.dimension != 5) || surface.firstMip)
-                return false;
-            rgba = sampleTexture(surface, sampler, coord[0], coord[1], coord[2], nullptr, true);
-            return true;
-        }
-        if (request.compare) {
-            // Same filtering as the GPU lowering: compare each texel, then blend the results.
-            if ((surface.dimension != 1 && surface.dimension != 5) || surface.firstMip)
-                return false;
-            const auto function = (sampler.regs[0] >> 26) & 7;
-            const auto passes = [&](float texel) { return depthCompare(coord[3], texel, function) ? 1.f : 0.f; };
-            const bool layered = surface.dimension == 5;
-            float value;
-            if (!std::isfinite(coord[0]) || !std::isfinite(coord[1]) || (layered && !std::isfinite(coord[2])))
-                value = passes(sampler.border()[0]);
-            else if (sampler.baseFilter() != 1)
-                value = passes(sampleTexture(surface, sampler, coord[0], coord[1], coord[2])[0]);
-            else {
-                const auto taps = sampleTexture(surface, sampler, coord[0], coord[1], coord[2], nullptr, true);
-                const auto fraction = [](float position, unsigned size) {
-                    const auto texel = position * float(size) - .5f;
-                    return texel - std::floor(texel);
-                };
-                const auto x = fraction(coord[0], surface.width), y = fraction(coord[1], surface.height);
-                value = std::lerp(std::lerp(passes(taps[3]), passes(taps[2]), x), std::lerp(passes(taps[0]), passes(taps[1]), x), y);
+        const auto sample = [&](float u, float v, float layer, bool gather) {
+            std::array<float, 4> texel{};
+            if (gather)
+                texel = sampleTexture(surface, sampler, u, v, layer, nullptr, true);
+            else
+                sampleVertexTexture(textures, request.resource, request.sampler, {u, v, layer, 0.f}, texel);
+            return texel;
+        };
+        const auto levels = [&]() -> const MipSnapshot * {
+            auto &snapshot = textures.mips[request.resource];
+            // The bound view is fixed for the duration of a draw, including
+            // unsupported chains. Never retry a failed decode for each vertex.
+            if (!textures.mipChecked[request.resource]) {
+                textures.mipChecked[request.resource] = true;
+                snapshot = mipSnapshot(surface, true);
             }
-            rgba = {value, value, value, value};
-            return true;
-        }
-        if (surface.mipCount <= 1 && !surface.firstMip && surface.dimension != 3)
-            return sampleVertexTexture(textures, request.resource, request.sampler, coord, rgba);
-        auto &snapshot = textures.mips[request.resource];
-        // The bound view is fixed for the duration of a draw, including
-        // unsupported chains. Never retry a failed decode for each vertex.
-        if (!textures.mipChecked[request.resource]) {
-            textures.mipChecked[request.resource] = true;
-            snapshot = mipSnapshot(surface, true);
-        }
-        return snapshot && sampleMipSnapshot(*snapshot, sampler, coord, request.cubeIndex, true, rgba);
+            return snapshot.get();
+        };
+        return fetchVertexView(surface, sampler, request, rgba, sample, levels);
     }
 
     bool Gx2Replayer::streamOut(const Gx2Command &cmd, bool indexed)
@@ -3803,6 +3804,7 @@ namespace Core::Gfx {
         std::atomic<unsigned> usedMask{}, unresolved{};
         // Workers only read textures already resolved: they leave other vertices to a second round.
         std::vector<std::uint8_t> postponed;
+        const auto *source = &fetch;
         const auto shadeVertices = [&](unsigned begin, unsigned end, bool worker) {
             unsigned localUsed{}, missing{};
             const auto ready = [&](unsigned resource) {
@@ -3825,13 +3827,13 @@ namespace Core::Gfx {
                 if (!postponed.empty() && !postponed[vertex])
                     continue;
                 const auto index = first + vertex;
-                if (!fetchAttributes(fetch, index, std::span(attributes).first(m_vertexInputCount))) {
+                if (!fetchAttributes(*source, index, std::span(attributes).first(m_vertexInputCount))) {
                     valid.store(false, std::memory_order_relaxed);
                     return;
                 }
                 missing = 0;
                 const auto result = LatteVsInterp::runVertex(*program, std::span(attributes).first(m_vertexInputCount), m_vsRegs, 64, constants,
-                                                             sampleVertex, fetch.vertexIndex(index), fetchVertex, fetch.instanceIndex(index));
+                                                             sampleVertex, source->vertexIndex(index), fetchVertex, source->instanceIndex(index));
                 if (missing) {
                     unresolved.fetch_or(missing, std::memory_order_relaxed);
                     continue;
@@ -3840,45 +3842,21 @@ namespace Core::Gfx {
                     valid.store(false, std::memory_order_relaxed);
                     return;
                 }
-                for (const auto &write: result.streamWrites) {
-                    auto &bytes = pending[write.buffer];
-                    localUsed |= 1u << write.buffer;
-                    for (unsigned channel = 0; channel < 4; ++channel) {
-                        if (!(write.mask & (1u << channel)))
-                            continue;
-                        const auto offset = std::uint64_t(vertex) * m_streamOutStrides[write.buffer] + (std::uint64_t(write.offset) + channel) * 4;
-                        if (offset + 4 > bytes.size() || (write.offset + channel + 1) * 4 > m_streamOutStrides[write.buffer]) {
-                            valid.store(false, std::memory_order_relaxed);
-                            return;
-                        }
-                        const auto bits = std::bit_cast<std::uint32_t>(write.value[channel]);
-                        for (unsigned b = 0; b < 4; ++b)
-                            bytes[offset + b] = bits >> (b * 8);
-                    }
+                if (!storeStreamWrites(result, vertex, m_streamOutStrides, pending, localUsed)) {
+                    valid.store(false, std::memory_order_relaxed);
+                    return;
                 }
                 if (!postponed.empty())
                     postponed[vertex] = 0;
             }
             usedMask.fetch_or(localUsed, std::memory_order_relaxed);
         };
-        bool uniformOnly = true;
-        const auto &words = vsProgram();
-        for (unsigned cf = 0; cf + 1 < words.size(); cf += 2) {
-            const auto w0 = words[cf], w1 = words[cf + 1];
-            if (Latte::isAluClause(w1))
-                continue;
-            const auto op = Latte::cfInst(w1);
-            if (op == Latte::CF_TEX || op == Latte::CF_VTX || op == Latte::CF_VTX_TC) {
-                const auto slots = (((w1 >> 10) & 7) | ((w1 >> 16) & 8)) + 1;
-                for (unsigned slot = 0; slot < slots; ++slot) {
-                    const auto offset = std::uint64_t(w0) * 2 + std::uint64_t(slot) * 4;
-                    uniformOnly &=
-                            offset + 3 < words.size() && bool(Latte::decodeUniformBufferFetch(words[offset], words[offset + 1], words[offset + 2]));
-                }
-            }
-            if (Latte::cfEop(w1) || op == Latte::CF_RETURN)
-                break;
-        }
+        static const unsigned verifyEnvironment = [] {
+            const auto *value = std::getenv("WEMU_STREAMOUT_VERIFY_EVERY");
+            return value ? unsigned(std::strtoul(value, nullptr, 10)) : 0u;
+        }();
+        const auto interval = m_streamOutVerifyEvery.value_or(verifyEnvironment);
+        const bool uniformOnly = streamOutTraits(*m_vsShader).uniformOnly;
         bool native = false;
         static const bool nativeEnabled = [] {
             const auto *value = std::getenv("WEMU_NATIVE_STREAMOUT");
@@ -3906,11 +3884,6 @@ namespace Core::Gfx {
                     StreamOutDraw draw{shader, inputs->attributes, count, cmd.gpr[2], m_vertexInputCount, m_vsRegs, uniforms, {}, fetch.vertexSpan};
                     for (unsigned i = 0; i < 4; ++i)
                         draw.buffers[i] = pending[i];
-                    static const unsigned verifyEnvironment = [] {
-                        const auto *value = std::getenv("WEMU_STREAMOUT_VERIFY_EVERY");
-                        return value ? unsigned(std::strtoul(value, nullptr, 10)) : 0u;
-                    }();
-                    const auto interval = m_streamOutVerifyEvery.value_or(verifyEnvironment);
                     static const bool defer = [] {
                         const auto *value = std::getenv("WEMU_NATIVE_STREAMOUT_DEFER");
                         return !value || value[0] != '0';
@@ -3985,6 +3958,26 @@ namespace Core::Gfx {
                 }
             } else if (Profile::enabled())
                 Utils::Log::error("[STREAMOUT_NATIVE] frame={} native=false reason={}", m_presentCount, shader.error);
+        }
+        const bool verified = !native && interval && m_backgroundStreamOutPasses % interval == 0;
+        auto prior = verified ? pending : decltype(pending){};
+        if (!native && startStreamOut(fetch, first, count, pending)) {
+            if (verified) {
+                const auto pass = m_backgroundStreamOut.back();
+                // The CPU may already fill these buffers for the next frame: compare the copy of the
+                // attributes at once, then start from it.
+                std::array<std::array<float, 4>, 32> bound{}, copied{};
+                for (unsigned vertex = 0; vertex < count; ++vertex)
+                    if (!fetchAttributes(fetch, first + vertex, std::span(bound).first(m_vertexInputCount)) ||
+                        !fetchAttributes(pass->fetch, first + vertex, std::span(copied).first(m_vertexInputCount)) ||
+                        std::memcmp(bound.data(), copied.data(), sizeof(bound)) != 0)
+                        throw std::runtime_error("Background stream output copied other attributes");
+                source = &pass->fetch;
+                pending = std::move(prior);
+                shadeVertices(0, count, false);
+                pass->reference = {{valid.load(std::memory_order_relaxed), usedMask.load(std::memory_order_relaxed), std::move(pending)}};
+            }
+            return true;
         }
         if (!native)
             flushStreamOut();
@@ -4239,8 +4232,9 @@ namespace Core::Gfx {
 
     void Gx2Replayer::drawPrimitives(const Gx2Command &cmd, const bool indexed, int selectedColor, bool preserveColor, bool preserveDepth)
     {
+        // Passes on other threads go on: a draw waits for those whose results it reads.
         if (!m_streamOutEnabled || m_rasterizerEnabled)
-            flushStreamOut();
+            flushDeferredStreamOut();
         if (m_streamOutEnabled && selectedColor < 0) {
             const auto nativeBefore = m_nativeStreamOutPasses;
             const auto inputsBefore = m_streamOutInputReuses;
@@ -4275,7 +4269,7 @@ namespace Core::Gfx {
         }
         if (!m_rasterizerEnabled)
             return;
-        flushStreamOut();
+        flushDeferredStreamOut();
         static const bool nativeAuditEnabled = [] {
             const auto *value = std::getenv("WEMU_NATIVE_SHADER_AUDIT");
             return value && value[0] == '1';
@@ -8399,6 +8393,7 @@ namespace Core::Gfx {
         std::size_t done = 0;
         for (const auto &cmd: stream.sequence()) {
             if (done++ == checkpoint && reached) {
+                flushStreamOut(); // the CPU may read whatever was drawn before
                 // The GPU ends the previous frame before what this one just drew: both can be delivered.
                 stageLinearTargets();
                 m_checkpointTargets = std::exchange(m_drawnLinearTargets, {});
@@ -8406,53 +8401,8 @@ namespace Core::Gfx {
                 m_checkpointDelivered = false;
                 reached();
             }
-            // Pure register/snapshot bindings can run ahead of skinning. Guest memory reads
-            // and writes synchronize overlapping outputs; other commands form conservative
-            // barriers, including clears, texture bindings, presentation and graphics draws.
-            if (!m_pendingStreamOut.empty()) {
-                switch (cmd.type) {
-                    case Gx2Cmd::SetVertexShader:
-                    case Gx2Cmd::SetPixelShader:
-                        flushStreamOut(cmd.gpr[0], 0x140);
-                        break;
-                    case Gx2Cmd::SetVertexUniformBlock:
-                    case Gx2Cmd::SetPixelUniformBlock:
-                        flushStreamOut(cmd.gpr[2], std::uint64_t(stream.uniformBlock(cmd).size()) * 4);
-                        break;
-                    case Gx2Cmd::SetStreamOutContext:
-                    case Gx2Cmd::SaveStreamOutContext:
-                        if (cmd.payload.size() == 8 && cmd.payload[7])
-                            flushStreamOut(cmd.payload[7], 4);
-                        break;
-                    case Gx2Cmd::SetContextState:
-                    case Gx2Cmd::SetFetchShader:
-                    case Gx2Cmd::SetAttribBuffer:
-                    case Gx2Cmd::SetStreamOutEnable:
-                    case Gx2Cmd::SetStreamOutBuffer:
-                    case Gx2Cmd::SetViewport:
-                    case Gx2Cmd::SetScissor:
-                    case Gx2Cmd::SetVertexUniformReg:
-                    case Gx2Cmd::SetPixelUniformReg:
-                    case Gx2Cmd::SetPolygonControl:
-                    case Gx2Cmd::SetAlphaTest:
-                    case Gx2Cmd::SetAlphaToMask:
-                    case Gx2Cmd::SetScanBuffer:
-                    case Gx2Cmd::SetRasterizerClipControl:
-                    case Gx2Cmd::SetPolygonOffset:
-                    case Gx2Cmd::SetBlendControl:
-                    case Gx2Cmd::SetBlendConstantColor:
-                    case Gx2Cmd::SetColorControl:
-                    case Gx2Cmd::SetTargetChannelMasks:
-                    case Gx2Cmd::SetDepthStencilControl:
-                    case Gx2Cmd::DrawEx:
-                    case Gx2Cmd::DrawIndexedEx:
-                    case Gx2Cmd::Invalidate:
-                        break;
-                    default:
-                        flushStreamOut();
-                        break;
-                }
-            }
+            if (!m_pendingStreamOut.empty() || !m_backgroundStreamOut.empty())
+                flushStreamOutBefore(cmd, stream);
             trackRenderEpoch(cmd);
             switch (cmd.type) {
                 case Gx2Cmd::SetDepthBuffer:
@@ -8460,6 +8410,14 @@ namespace Core::Gfx {
                     break;
                 case Gx2Cmd::SetContextState:
                     setContextState(cmd.gpr[0]);
+                    if (!m_backgroundStreamOut.empty()) { // the bindings changed without a command of their own
+                        for (const auto *bound: {&m_pixelTextures, &m_vertexTextures})
+                            for (const auto &texture: *bound)
+                                flushStreamOut(texture);
+                        for (const auto &color: m_colorBuffers)
+                            flushStreamOut(color);
+                        flushStreamOut(m_depth);
+                    }
                     break;
                 case Gx2Cmd::SetAlphaTest:
                     m_alphaTest = cmd.gpr[0] != 0;
@@ -9024,6 +8982,7 @@ namespace Core::Gfx {
             }
         }
         flushStreamOut();
+        m_frozenVersions.clear();
         stageLinearTargets();
     }
 

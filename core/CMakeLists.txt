@@ -125,6 +125,10 @@ add_library(core STATIC
         src/gfx/Gx2CommandStream.hpp
         src/gfx/Gx2Replayer.hpp
         src/gfx/Gx2Replayer.cpp
+        src/gfx/Gx2ReplayerStreamOut.cpp
+        src/gfx/StreamOutPass.hpp
+        src/gfx/BackgroundWorkers.hpp
+        src/gfx/BackgroundWorkers.cpp
         src/gfx/GpuQuadRasterizer.cpp
         src/gfx/GpuRenderGraph.cpp
         src/gfx/LatteVsInterp.cpp
