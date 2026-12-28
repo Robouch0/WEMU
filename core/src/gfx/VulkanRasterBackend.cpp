@@ -35,6 +35,7 @@
 #include "gfx/SpirvCompiler.hpp"
 #include "gfx/VulkanPortability.hpp"
 #include "utils/FrameProfiler.hpp"
+#include "utils/LagLog.hpp"
 #include "utils/Logger.hpp"
 
 namespace Core::Gfx {
@@ -606,6 +607,13 @@ void main() {
                     if (first != names.end() && (!fragment || second != names.end()))
                         recipes.addPipeline({first->second, fragment ? second->second : 0, std::move(state)});
                 }
+                // Name of a module in the file of recipes, for the lag log.
+                std::string name(std::uint64_t id)
+                {
+                    const std::lock_guard lock(mutex);
+                    const auto found = names.find(id);
+                    return found == names.end() ? "?" : std::format("{:016x}", found->second);
+                }
         };
 
         struct Context {
@@ -682,6 +690,7 @@ void main() {
                     if (batch->completed)
                         return;
                     Profile::Scope waiting(Profile::Stage::GpuWait, profile);
+                    const LagLog::Span lag(LagLog::Work::Gpu);
                     if (!batch->submitted)
                         flush();
                     // The batch cannot be reused before it completes, so its fence stays valid unlocked.
@@ -700,6 +709,7 @@ void main() {
                     if (batch->completed)
                         return true;
                     Profile::Scope waiting(Profile::Stage::GpuWait);
+                    const LagLog::Span lag(LagLog::Work::Gpu);
                     if (!batch->submitted)
                         flush();
                     lock.unlock();
@@ -1096,6 +1106,7 @@ void main() {
                             pending = it->second;
                     }
                     if (pending.valid()) {
+                        const LagLog::Span lag(LagLog::Work::PipelineWait);
                         pending.wait();
                         std::lock_guard lock(pipelineMutex);
                         if (const auto it = pipelines.find(key); it != pipelines.end())
@@ -1147,6 +1158,7 @@ void main() {
                                              const std::vector<unsigned> &textureBindings, VkRenderPass pass, std::span<const FusedTarget> fused,
                                              bool keep = true)
                 {
+                    LagLog::Span lag(LagLog::Work::Pipeline);
                     const SpirvModule *shaders[]{&vertex, &fragment};
                     if (!vertex.validated() || !fragment.validated()) {
                         // Found out after the draw was queued: it draws nothing, and the next ones
@@ -1309,6 +1321,12 @@ void main() {
                     ++pipelineCreations;
                     if (notes && shaders[0] == &vertex)
                         notes->pipeline(vertex.id, fragment.id, key.stateWords());
+                    lag.describe([&] {
+                        return std::format("pipeline: vertex {} pixel {}, format {}, mask {:x}{}{}{}", notes ? notes->name(vertex.id) : "?",
+                                           notes ? notes->name(fragment.id) : "?", key.colorFormat, key.channelMask,
+                                           key.blend[0] ? ", blending" : "", key.fused.empty() ? "" : std::format(", {} targets", key.fused.size() + 1),
+                                           key.depth[0] ? std::format(", depth {}", key.depth[0] - 1) : "");
+                    });
                     return created;
                 }
                 void destroyPipelines() noexcept
@@ -1738,6 +1756,7 @@ void main() {
                                     vkDestroyShaderModule(device, value, nullptr);
                             }
                     } shader{device};
+                    LagLog::Span lag(LagLog::Work::Pipeline);
                     VkShaderModuleCreateInfo code{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
                     code.codeSize = module.words.size() * 4;
                     code.pCode = module.words.data();
@@ -1750,6 +1769,7 @@ void main() {
                     create.layout = m_layout;
                     VkPipeline value{};
                     check(vkCreateComputePipelines(device, m_context->pipelineCache, 1, &create, nullptr, &value), "create stream output pipeline");
+                    lag.describe([&] { return "stream output pipeline " + (m_context->notes ? m_context->notes->name(module.id) : "?"); });
                     return value;
                 }
                 std::shared_ptr<StreamOutReadback> run(const StreamOutDraw &draw, const SpirvModule &module)
@@ -6922,7 +6942,9 @@ void main() {{
         // fragment module, so a draw with two new shaders waits for the longer compile, not both. The
         // outcome is the same either way: only the modules cache fills in a different order.
         const auto vertexKey = vertexShader ? vertexShader->sourceHash ? mixKey(0x5653, vertexShader->sourceHash) : 0 : 0x5650;
+        const auto nameOf = [&](const std::shared_ptr<const SpirvModule> &module) { return m_impl->notes ? m_impl->notes->name(module->id) : "?"; };
         const auto buildVertex = [&]() -> std::shared_ptr<const SpirvModule> {
+            LagLog::Span lag(LagLog::Work::Shader);
             std::string patched;
             const auto source = vertexShader ? samplerSource(*vertexShader, patched) : assembledVertexSource;
             if (source.empty())
@@ -6930,6 +6952,7 @@ void main() {{
             const auto module = m_impl->compiler.compileDeferred(ShaderStage::Vertex, source);
             if (m_impl->notes && *module && (!vertexShader || vertexShader->recipe))
                 m_impl->notes->module(module->id, {ShaderStage::Vertex, vertexShader ? vertexShader->recipe : nullptr, {}});
+            lag.describe([&] { return "vertex shader " + nameOf(module); });
             return module;
         };
         std::shared_ptr<const SpirvModule> vertex;
@@ -6957,10 +6980,17 @@ void main() {{
         const auto fragmentVariant =
                 unsigned(biasedDepth) | unsigned(programmableBorder) << 1 | variant.fixedDepthBits << 2 | unsigned(alphaTested) << 8;
         const auto buildFragment = [&](const Latte::FragmentShader &shader) {
+            LagLog::Span lag(LagLog::Work::Shader);
             std::string patched;
             const auto module = m_impl->compiler.compileDeferred(ShaderStage::Fragment, variantSource(shader, variant, patched));
             if (m_impl->notes && *module)
                 m_impl->notes->module(module->id, {ShaderStage::Fragment, shader.recipe, variant});
+            lag.describe([&] {
+                return std::format("pixel shader {}{}{}{}{}{}", nameOf(module), biasedDepth ? ", depth bias" : "",
+                                   variant.fixedDepthBits ? std::format(", {}-bit depth", variant.fixedDepthBits) : "",
+                                   alphaTested ? ", alpha test" : "", programmableBorder ? ", texture border" : "",
+                                   shader.recipe && shader.recipe->colorExport ? std::format(", target {}", shader.recipe->colorExport) : "");
+            });
             return module;
         };
         const auto fragmentModule = [&](const Latte::FragmentShader &shader) {

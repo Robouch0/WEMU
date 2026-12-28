@@ -14,6 +14,7 @@
 #include "cpu/interpreter/Interpreter.hpp"
 #include "utils/DisplayTiming.hpp"
 #include "utils/FrameProfiler.hpp"
+#include "utils/LagLog.hpp"
 #include "utils/PreciseSleep.hpp"
 
 
@@ -64,6 +65,7 @@ void Renderer::flip_tv(const std::uint8_t *rgbx, std::uint32_t w, std::uint32_t 
         } else
             presentFrame(rgbx, w, h, true, swapInterval);
     }
+    Core::LagLog::picture();
     Core::Profile::report(guest_present_count(), movie_frame_count());
 }
 
@@ -418,6 +420,7 @@ void Renderer::service_pause(const std::function<void()> &onPaused)
         m_presentRate.reset();
         m_movieRate.reset();
         m_pacingReady = false;
+        Core::LagLog::restart();
         if (m_open)
             m_hostPresenter->paused(false, hostStatistics());
         return;
@@ -453,6 +456,7 @@ void Renderer::service_pause(const std::function<void()> &onPaused)
     m_presentRate.reset();
     m_movieRate.reset();
     m_pacingReady = false;
+    Core::LagLog::restart();
     m_pauseBackground.clear();
 }
 

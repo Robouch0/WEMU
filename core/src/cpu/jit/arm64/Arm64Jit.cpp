@@ -27,6 +27,7 @@
 #include "cpu/jit/arm64/Arm64CodeBuffer.hpp"
 #include "cpu/jit/arm64/Arm64Emitter.hpp"
 #include "cpu/types/Instruction.hpp"
+#include "utils/LagLog.hpp"
 #include "utils/Logger.hpp"
 
 namespace Core::Jit {
@@ -347,6 +348,7 @@ namespace Core::Jit {
 
             void flush()
             {
+                const LagLog::Span lag(LagLog::Work::Recompiler);
                 blocks.clear();
                 unlinked.clear();
                 slotCount = 0;

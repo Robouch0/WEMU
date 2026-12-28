@@ -28,6 +28,8 @@
 #include "cpu/memory/Memory.hpp"
 #include "gfx/PipelineBlobStore.hpp"
 #include "gfx/ShaderPreparation.hpp"
+#include "gfx/ShaderRecipes.hpp"
+#include "gfx/SpirvCompiler.hpp"
 #include "gfx/VulkanRasterBackend.hpp"
 #ifdef __APPLE__
     #include "gfx/MetalPipelines.hpp"
@@ -43,6 +45,7 @@
 #include "hle/StdlibHooks.hpp"
 #include "hle/Whb.hpp"
 #include "lib/coreinit/Coreinint.hpp"
+#include "utils/LagLog.hpp"
 #include "utils/BeDecoder.hpp"
 #include "utils/Diagnostics.hpp"
 #include "utils/Logger.hpp"
@@ -140,6 +143,11 @@ int main(const int ac, char const *const *av)
         if (preparation)
             return Core::Gfx::ShaderPreparation::prepare(canonicalExecutable);
         Core::Gfx::VulkanRasterBackend::recordRecipesOf(canonicalExecutable);
+        if (const auto directory = Core::Gfx::SpirvCompiler::defaultCacheDirectory(); !directory.empty()) {
+            const auto name = std::filesystem::path(Core::Gfx::ShaderRecipes::filename(canonicalExecutable)).stem().string();
+            const auto title = std::filesystem::path(canonicalExecutable).parent_path().parent_path().filename().string();
+            Core::LagLog::start(directory + "/lags-" + name.substr(name.find('-') + 1) + ".txt", title);
+        }
         Core::Loader loader(executable);
         const auto codeAddressRange = loader.codeAddressRange;
         const auto dataAddressRange = loader.dataAddressRange;

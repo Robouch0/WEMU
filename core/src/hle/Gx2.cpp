@@ -32,6 +32,7 @@
 #include "utils/Diagnostics.hpp"
 #include "utils/DisplayTiming.hpp"
 #include "utils/FrameProfiler.hpp"
+#include "utils/LagLog.hpp"
 #include "utils/Logger.hpp"
 
 // GX2 high-level emulation.
@@ -95,12 +96,14 @@ namespace {
             }
             void waitCheckpoint()
             {
+                const Core::LagLog::Span lag(Core::LagLog::Work::ReplayLate);
                 std::unique_lock lock(m_mutex);
                 m_done.wait(lock, [&] { return !m_job || m_checkpoint; });
             }
             // Blocks until the submitted frame finished; its failure is rethrown on the guest thread.
             void wait()
             {
+                const Core::LagLog::Span lag(Core::LagLog::Work::ReplayLate);
                 std::unique_lock lock(m_mutex);
                 m_done.wait(lock, [&] { return !m_job; });
                 if (auto error = std::exchange(m_error, nullptr))
@@ -112,7 +115,10 @@ namespace {
             {
                 std::unique_lock lock(m_mutex);
                 for (;;) {
-                    m_wake.wait(lock, [&] { return m_stop || m_job; });
+                    {
+                        const Core::LagLog::Span lag(Core::LagLog::Work::GameLate);
+                        m_wake.wait(lock, [&] { return m_stop || m_job; });
+                    }
                     if (!m_job)
                         return;
                     const auto job = m_job;

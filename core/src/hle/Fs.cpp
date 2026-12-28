@@ -15,6 +15,7 @@
 #include "hle/AsyncCallbacks.hpp"
 #include "hle/MessageQueue.hpp"
 #include "utils/Diagnostics.hpp"
+#include "utils/LagLog.hpp"
 #include "utils/Logger.hpp"
 
 // Cafe filesystem HLE, backed by the host filesystem.
@@ -293,6 +294,7 @@ namespace {
         std::uint8_t *dst = cpu.m_memory.hostPtr(bufAddr);
         if (!dst)
             return -1;
+        const Core::LagLog::Span lag(Core::LagLog::Work::File);
         return static_cast<std::int64_t>(std::fread(dst, 1, bytes, fp));
     }
 

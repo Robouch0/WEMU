@@ -51,6 +51,8 @@ add_library(core STATIC
         src/utils/BeDecoder.cpp
         src/utils/Diagnostics.hpp
         src/utils/Diagnostics.cpp
+        src/utils/LagLog.hpp
+        src/utils/LagLog.cpp
         src/hle/MemHeap.hpp
         src/cpu/interpreter/ParallelCores.cpp
         src/hle/MemHeap.cpp

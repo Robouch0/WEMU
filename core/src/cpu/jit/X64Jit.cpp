@@ -26,6 +26,7 @@
 #include "cpu/jit/CodeBuffer.hpp"
 #include "cpu/jit/Emitter.hpp"
 #include "cpu/types/Instruction.hpp"
+#include "utils/LagLog.hpp"
 #include "utils/Logger.hpp"
 
 namespace Core::Jit {
@@ -249,6 +250,7 @@ namespace Core::Jit {
 
             void flush()
             {
+                const LagLog::Span lag(LagLog::Work::Recompiler);
                 blocks.clear();
                 unlinked.clear();
                 slotCount = 0;
