@@ -265,7 +265,8 @@ endif()
 target_link_libraries(wemu_session_lifecycle_tests PRIVATE Qt6::Core Qt6::Gui Qt6::Network gtest)
 add_dependencies(wemu_session_lifecycle_tests wemu)
 add_test(NAME wemu_session_lifecycle_tests COMMAND wemu_session_lifecycle_tests)
-set_tests_properties(wemu_session_lifecycle_tests PROPERTIES ENVIRONMENT "XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/session-test-data")
+set_tests_properties(wemu_session_lifecycle_tests PROPERTIES ENVIRONMENT
+    "XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/session-test-data;XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/session-test-cache")
 
 # With a core of its own, a script the test writes.
 add_executable(wemu_shader_preparer_tests tests/ShaderPreparerTest.cpp src/emulator/ShaderPreparer.cpp src/emulator/ShaderPreparer.hpp
