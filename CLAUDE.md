@@ -20,7 +20,13 @@ Cafe OS en HLE). Ces règles valent pour toute session d'optimisation.
 - Jeux : dossier `games/` (jamais commité).
 - Variables utiles : `WEMU_ARM64_JIT=1` (recompilateur AArch64, activé par défaut
   par la GUI sur Apple Silicon), `WEMU_UNTHROTTLED=1` (sans limite de 60 Hz, pour
-  mesurer), `WEMU_SHADER_CACHE_DIR=<dossier vide>` (session à froid).
+  mesurer), `WEMU_SHADER_CACHE_DIR=<dossier vide>` (session à froid),
+  `WEMU_METAL4_PIPELINES=1` (pipelines Metal 4, macOS 26, éteints par défaut : à poser
+  pour la préparation des shaders et pour le jeu), `WEMU_LAG_LOG=0` (coupe le journal
+  des lags).
+- Journal des lags : `~/.cache/wemu/spirv/lags-*.txt`, un fichier par jeu, écrit à chaque
+  partie. Chaque image en retard y est notée avec sa cause (`docs/features/lag-log.md`).
+  C'est le premier endroit où regarder quand un joueur signale une saccade.
 - Fenêtre scriptée / capture : `scratchpad/session_probe.py`.
 
 ## Règle n°1 : pas de hacks spécifiques à un jeu
@@ -242,7 +248,7 @@ partie par mesure :
 - vérifié : village, lac et pluie de BotW jusqu'à l'image ~1400, 5000 images depuis l'introduction, 13 000
   images de MK8 avec la vidéo du menu et trois pauses. Pas essayé sous Linux ;
 - l'application retire les variables `WEMU_*` avant de lancer le jeu, sauf `WEMU_UNTHROTTLED`,
-  `WEMU_PARALLEL_CORES` et `WEMU_PARALLEL_REPLAY` : une autre option posée devant `appgui` ne fait rien, sans message ;
+  `WEMU_PARALLEL_CORES`, `WEMU_PARALLEL_REPLAY` et `WEMU_METAL4_PIPELINES` : une autre option posée devant `appgui` ne fait rien, sans message ;
 - mode coupé, les médianes de MK8 sont les mêmes qu'avant (7,1 / 7,5 / 7,2 contre 7,5 / 7,0 / 7,2 ms).
 
 Replay (28 décembre 2026, commits db62f43..59c8479, cœurs parallèles, sans limite, cache chaud, une partie
@@ -269,19 +275,49 @@ shaders inconnus de macOS, un passage par mesure, recettes venues d'une partie d
 | MK8 conduit | 50 → 3 | 18,8 → 1,0 s | 5,9 → 0,7 s | 513 pipelines, 9,6 s, 69 Mo |
 | BotW, lac | 63 → 13 | 23,7 → 3,6 s | 1,8 → 0,4 s | 605 pipelines, 11,0 s, 72 Mo |
 
-Niveau « Tout » non écrit : les fichiers du jeu contiennent presque tous les programmes (MK8 464 sur 465,
-BotW 511 sur 512), mais le shader final dépend de l'état du draw. Avec une hypothèse par programme, on ne
-retrouve que 41 shaders de pixels sur 427 (MK8) et 106 sur 543 (BotW), et les 20 états de pipeline les plus
-courants ne couvrent que 40 % et 27 % des pipelines.
+Tous les shaders d'un jeu préparés sans y avoir joué (28 décembre 2026, commits 23e262b..2e49a02) :
+- le shader final ne dépend presque plus de l'état du draw (23e262b) : au lac de BotW, les fichiers du jeu
+  donnent maintenant 591 des 602 pipelines rencontrés, au lieu d'un shader de pixels sur cinq ;
+- les fichiers disent aussi quels programmes vont ensemble (archives `BAHS`, `FSHA`, `GFD`, et effets `EFTB`,
+  dont chaque émetteur nomme ses programmes par numéro) ;
+- `WEMU_METAL4_PIPELINES=1` compile chaque paire une seule fois pour tous ses états. macOS plafonne chacun de
+  ses fichiers de shaders compilés à 1 Go, puis n'y ajoute plus rien, sans message : les paires sont donc
+  gardées dans nos propres archives (`metal-*/pairs-*.archive`) ;
+- préparation complète depuis zéro : BotW 49 212 pipelines, 10 min 05 s, 6,6 Go (4 non traduits) ; MK8 39 947
+  pipelines, 4 min 15 s, 2,4 Go. Elle peut être arrêtée et reprise ;
+- premier lancement après cette préparation, shaders inconnus de macOS, un passage par mesure, sans limite :
+
+| Session entière | images > 100 ms | temps perdu | pire image |
+|---|---|---|---|
+| MK8 conduit | 46 → 3 | 16,6 → 1,2 s | 5,5 → 0,6 s (29 ms en course) |
+| BotW, lac | 72 → 5 | 28,9 → 2,6 s | 2,2 → 1,7 s |
+| BotW, village | 11 (pas de référence à vide) | 3,5 s | 1,7 s |
+| BotW, pluie | 10 (pas de référence à vide) | 3,4 s | 1,7 s |
+
+- la pire image de BotW est au chargement du titre : cinq paires non prévues, ~1,5 s chacune, compilées ensemble,
+  toujours les mêmes. Une sixième coûte 0,46 s en jeu. Au premier lancement, le 1 % low reste donc loin de la
+  médiane : MK8 45 FPS pour 162, BotW 4 à 10 FPS pour 35 à 43. Trouver d'où viennent ces six paires est la suite ;
+- plantage de Metal en préparation : deux threads qui compilent le même shader dans la même archive. Le code d'un
+  shader de sommets dépend des sorties que le shader de pixels **utilise** vraiment, ce que sa source ne dit pas :
+  ne jamais alléger le verrou de `MetalPipelines` sur cette base (essayé, plantage après 36 000 pipelines) ;
+- profondeur 16 bits gardée en 16 bits (b76b8cd) : BotW, village 32,5 → 26,6 ms, lac 29,7 → 23,4 ms ;
+- à chaque image, les particules de BotW lisent la profondeur sur le CPU ; elle repartait ensuite vers le GPU
+  pour chacune des quatre cibles du draw suivant (ef59d84 : lac 23,2 → 22,4 ms, 2 à 5 % selon la paire de parties). C'était aussi 5 shaders de plus par effet, que les
+  fichiers ne pouvaient pas prévoir ;
+- reste non prévu : bords de texture que Metal ne sait pas exprimer, programmes à plus de 16 textures (15 sur
+  7106 dans BotW, aucun dans MK8), tableau de textures là où le microcode attend une texture simple.
 
 Pièges de mesure :
 - le dossier `WEMU_SHADER_CACHE_DIR` doit être en droits 700, sinon le cache est
   ignoré sans message. Vérifier qu'un `vk-pipeline-*.cache` y est écrit en fin de
   session. Un cache par version comparée, chauffé par deux passages ;
-- vider `WEMU_SHADER_CACHE_DIR` ne suffit pas pour un vrai départ à froid : macOS garde les
-  shaders compilés dans son propre cache, commun à tous les programmes. Une version dont les
-  shaders ont changé y paraît bien plus lente que l'ancienne au premier passage. Pour
-  comparer, marquer les sources des deux versions (un nom de bloc `uniform` unique) ;
+- depuis d5da884, un `WEMU_SHADER_CACHE_DIR` vide est un vrai départ à froid sur macOS : ce que
+  Metal compile est gardé dans ce dossier, par jeu (`metal-*`). Le dossier dépend du chemin du
+  `.rpx` : une copie du jeu ailleurs repart de zéro. Avant, ce cache était commun à tous les
+  programmes ;
+- pour rejouer un premier lancement, copier un cache préparé (`cp -Rcp`) dans un dossier dont le
+  chemin a **la même longueur** : sinon macOS ne relit pas ses bibliothèques et chaque shader
+  coûte ~60 ms, comme à froid, sans message ;
 - mesurer avec un joueur qui bouge : `mk8-stadium-gp.json` laisse le kart arrêté.
   `mk8-drive.json` (images 2400-4200) conduit, `botw-run.json` (images 1520-1820)
   fait courir Link depuis une sauvegarde en plein air ;

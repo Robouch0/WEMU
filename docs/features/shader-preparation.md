@@ -127,12 +127,18 @@ A game never played, prepared from its files alone:
 | Mario Kart 8, race driven | 46 → 27 | 16.6 → 5.5 s | 5.5 → 2.4 s | 15 231 pipelines, 3 min 25 s, 1.0 GB |
 | Breath of the Wild, lake | 72 → 29 | 28.9 → 8.5 s | 2.2 → 1.4 s | 18 390 pipelines, 6 min 54 s, 2.3 GB |
 
-The same with `WEMU_METAL4_PIPELINES=1`:
+The same with `WEMU_METAL4_PIPELINES=1`, every pair prepared:
 
 | Scene | Frames > 100 ms | Time lost | Worst frame | Preparation |
 |---|---|---|---|---|
-| Mario Kart 8, race driven | 46 → 4 | 16.6 → 0.9 s | 5.5 → 0.5 s | 17 213 pipelines, 3 min 25 s, 1.0 GB |
-| Breath of the Wild, lake | 72 → 25 | 28.9 → 5.9 s | 2.2 → 1.3 s | 29 937 pipelines, 7 min 44 s, 2.4 GB |
+| Mario Kart 8, race driven | 46 → 3 | 16.6 → 1.2 s | 5.5 → 0.6 s | 39 947 pipelines, 4 min 15 s, 2.4 GB |
+| Breath of the Wild, lake | 72 → 5 | 28.9 → 2.6 s | 2.2 → 1.7 s | 49 212 pipelines, 10 min 05 s, 6.6 GB |
+| Breath of the Wild, village | 11 | 3.5 s | 1.7 s | the same |
+| Breath of the Wild, rain | 10 | 3.4 s | 1.7 s | the same |
+
+The village and the rain were not measured with an empty directory. The worst frame of Breath of the Wild comes
+once, while the title screen loads: five pairs that were not foreseen, 1.5 s each, compiled together. A sixth one
+costs 0.46 s during play. They are the same in every scene.
 
 A session where nothing is left to compile still loses 0.5 s (Mario Kart 8) and 0.4 s (Breath of the Wild).
 
