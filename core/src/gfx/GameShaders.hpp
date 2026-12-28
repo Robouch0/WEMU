@@ -25,6 +25,13 @@ namespace Core::Gfx {
             unsigned inputs{}; // vertex: attributes read; pixel: interpolants
             // Pixel only, as SetPixelShader derives them from the registers.
             unsigned positionRegister{32}, frontFace{}, linearInputs{}, colorMask{};
+            [[nodiscard]] unsigned colorTargets() const
+            {
+                unsigned targets = 0;
+                for (unsigned slot = 0; slot < 8; ++slot)
+                    targets += (colorMask >> (slot * 4) & 15) != 0;
+                return targets;
+            }
             bool operator==(const GameShader &other) const
             {
                 return *words == *other.words && inputs == other.inputs && positionRegister == other.positionRegister &&
@@ -52,4 +59,10 @@ namespace Core::Gfx {
     // program this build does not translate, whose draws the CPU runs.
     std::vector<ModuleRecipe> expectedVertexShaders(const GameShader &program);
     std::vector<ModuleRecipe> expectedPixelShaders(const GameShader &program);
+    // The pixel shaders of most draws that only write depth, whatever their program: without and with a
+    // depth bias.
+    std::vector<ModuleRecipe> colorlessPixelShaders();
+    // The pixel shaders of those whose alpha test cuts holes in what they draw, for a program that may
+    // be made for them.
+    std::vector<ModuleRecipe> cutoutPixelShaders(const GameShader &program);
 } // namespace Core::Gfx

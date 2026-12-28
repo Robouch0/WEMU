@@ -6802,8 +6802,9 @@ namespace Core::Gfx {
                 for (unsigned i = 0; i < std::min<std::size_t>(resourceTypes.size(), 32); ++i)
                     if (!(m_psShader->sampledResources >> i & 1))
                         resourceTypes[i] = Latte::TextureType::TwoD;
-            const auto translatedShader = skipColorShader ? m_fragmentShaderCache.get({0, (Latte::CF_EXP_DONE << 23) | (1u << 21) | 0xB24u})
-                                                          : fragmentShader(resourceTypes, onlyColorZero, colorExport);
+            const auto translatedShader =
+                    skipColorShader ? m_fragmentShaderCache.get({Latte::kColorlessProgram.begin(), Latte::kColorlessProgram.end()})
+                                    : fragmentShader(resourceTypes, onlyColorZero, colorExport);
             const auto &shader = *translatedShader;
             bool supported = bool(shader);
             std::string unsupportedReason = supported ? std::string{} : "fragment shader not lowered: " + shader.error;

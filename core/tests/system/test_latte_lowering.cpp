@@ -6438,6 +6438,52 @@ TEST(VulkanDepthTest, PolygonBiasUsesSlopeUnitsClampAndDynamicPipelineState)
     EXPECT_FLOAT_EQ(polygonDepthBias({0, 4, 0}, {0, 0, 4}, {.25f, .25f, .25f}, DepthFormat::UNorm24, 16777215, 0, 0), 1.f);
 }
 
+TEST(VulkanDepthTest, DirectDrawsKeepBiasAndSample16BitDepth)
+{
+    using namespace Core::Gfx;
+    if (!std::getenv("WEMU_TEST_VULKAN") || !SpirvCompiler::available())
+        GTEST_SKIP();
+    const auto shader = lowerFragmentShader(*decodeProgram({0, (CF_EXP_DONE << 23) | (1u << 21) | 0x688u}));
+    std::array<RasterDraw::Vertex, 3> vertices{{{0, 0, {}}, {8, 0, {}}, {0, 8, {}}}};
+    vertices[0].z = .25f;
+    vertices[1].z = .5f;
+    vertices[2].z = .75f;
+    std::vector<std::uint8_t> color(6 * 4 * 4);
+    // Two columns of padding, and a pixel the draw does not reach.
+    std::vector<float> depths(6 * 4, quantizeDepth(.9f, DepthFormat::UNorm16));
+    depths[3] = quantizeDepth(.001f, DepthFormat::UNorm16);
+    depths[4] = .123f;
+    VulkanRasterBackend backend(true, true);
+    for (const RasterDraw::DepthBias bias: {RasterDraw::DepthBias{},
+                                            {true, 4, 0, 0},
+                                            {true, -900, 0, 0},
+                                            {true, 0, 1.5f, 0},
+                                            {true, 100, 2.f, .01f},
+                                            {true, -100, -2.f, -.01f}}) {
+        RasterDraw draw{shader, vertices, {}, {}, color, 4, 4, 6, {0, 0, 4, 4}, 0, {}};
+        draw.depth = {true, true, 1, DepthFormat::UNorm16, depths, 4, 4, 6, {}};
+        draw.depthBias = bias;
+        auto result = backend.renderDeferred(draw);
+        ASSERT_TRUE(result && result->depthReadback) << backend.lastError();
+        const auto written = result->depthReadback;
+        const auto staged = written->stage();
+        result->resolveDepth();
+        ASSERT_EQ(result->depth.size(), depths.size());
+        const float offset = bias.enabled ? polygonDepthBias({0, 8, 0}, {0, 0, 8}, {.25f, .5f, .75f}, DepthFormat::UNorm16, bias.constant,
+                                                             bias.slope, bias.clamp)
+                                          : 0.f;
+        for (unsigned y = 0; y < 4; ++y)
+            for (unsigned x = 0; x < 6; ++x) {
+                const auto at = y * 6 + x;
+                const float incoming = quantizeDepth(.25f + (float(x) + .5f) / 32.f + (float(y) + .5f) / 16.f + offset, DepthFormat::UNorm16);
+                EXPECT_EQ(result->depth[at], x < 4 && incoming < depths[at] ? incoming : depths[at]) << x << ' ' << y << ' ' << bias.constant;
+            }
+        if (staged)
+            for (unsigned y = 0; y < 4; ++y)
+                EXPECT_FALSE(std::memcmp(staged->pixels().data() + y * 24, &result->depth[y * 6], 16)) << "Staged row " << y;
+    }
+}
+
 TEST(VulkanDepthTest, SeparateVertexProgramsKeepSlopedPrepassEqualCoverage)
 {
     using namespace Core::Gfx;

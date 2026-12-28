@@ -779,12 +779,13 @@ namespace Core::Gfx::Latte {
         std::vector<TextureType> types;
         const auto layered = layeredResources(words);
         visitSamples(words, [&](unsigned resource, std::span<const std::uint32_t> instruction) {
-            const auto z = instruction[2] >> 26 & 7;
+            const auto x = instruction[2] >> 20 & 7, y = instruction[2] >> 23 & 7, z = instruction[2] >> 26 & 7;
             TextureType type = TextureType::TwoD;
             if (layered[resource])
                 type = TextureType::TwoDArray;
             else if (instruction[1] >> 30 & 1 && z < 4)
-                type = (instruction[0] & 31) != 0x10 || (cubes && z == 3) ? TextureType::Cube : TextureType::ThreeD;
+                // A face is never read as another coordinate too, unlike the diagonal of a volume.
+                type = x != z && y != z && ((instruction[0] & 31) != 0x10 || (cubes && z == 3)) ? TextureType::Cube : TextureType::ThreeD;
             if (type == TextureType::TwoD)
                 return;
             if (types.size() <= resource)

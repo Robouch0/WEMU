@@ -106,6 +106,10 @@ namespace Core::Gfx::Latte {
             explicit operator bool() const { return error.empty() && !source.empty(); }
     };
 
+    // Exports a constant color. Draws that write no color run it instead of a program without other
+    // effects: see FragmentShaderCache::hasUnconditionalColorOnlyEffects().
+    inline constexpr std::array<std::uint32_t, 2> kColorlessProgram{0, (CF_EXP_DONE << 23) | (1u << 21) | 0xB24u};
+
     // u.k holds the uniform vectors a program reads after c[256], borders[16] and sampling[16]:
     // kcache references first (at most 512), then one window per dynamically indexed vertex
     // uniform block. The windows share what the references leave of 512 vectors unless the

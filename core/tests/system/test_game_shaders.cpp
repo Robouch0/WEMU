@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -144,6 +145,37 @@ namespace {
         put(data, 8, std::uint32_t(data.size()), true);
         return data;
     }
+    // Particle effects: a set of emitters, each with the ranks of its three pairs, then the shaders.
+    Bytes effects(const std::vector<std::array<std::uint32_t, 6>> &emitters, const Bytes &shaders)
+    {
+        Bytes data(48);
+        std::copy_n("EFTB", 4, data.begin());
+        put(data, 4, 20);
+        const auto section = [&](const char *magic, std::size_t size, std::uint32_t child, std::uint32_t next) {
+            const auto at = data.size();
+            data.resize(at + 32);
+            std::copy_n(magic, 4, data.begin() + std::ptrdiff_t(at));
+            put(data, at + 4, std::uint32_t(size));
+            put(data, at + 8, child);
+            put(data, at + 12, next);
+            put(data, at + 20, 32);
+        };
+        constexpr std::uint32_t kNone = 0xFFFFFFFF, kEmitter = 2400;
+        const auto all = std::uint32_t(emitters.size()) * (kEmitter + 32);
+        section("ESTA", all + 32, 32, all + 64);
+        section("ESET", all, 32, kNone);
+        for (std::size_t i = 0; i < emitters.size(); ++i) {
+            section("EMTR", kEmitter, kNone, i + 1 < emitters.size() ? kEmitter + 32 : kNone);
+            const auto content = data.size();
+            data.resize(content + kEmitter);
+            for (std::size_t k = 0; k < 6; ++k)
+                put(data, content + 2324 + k * 4, emitters[i][k]);
+        }
+        section("SHDA", 0, 32, kNone);
+        section("SHDB", shaders.size(), kNone, kNone);
+        append(data, shaders);
+        return data;
+    }
     // Yaz0 made of copied bytes only, but for a final repetition of the last one.
     Bytes yaz0(const Bytes &data)
     {
@@ -204,6 +236,10 @@ TEST(GameShadersTest, PairsTheShadersOfEachVariation)
     EXPECT_EQ(findGameShaders(gfdOf({vertices[0], vertices[1]}, pixels)).pairs.size(), 3u);
     EXPECT_EQ(pairsOf(findGameShaders(archive(vertices[0], pixels[0], {pixels[1], pixels[2]}))),
               (Pairs{{vertices[0], pixels[0]}, {vertices[0], pixels[1]}, {vertices[0], pixels[2]}}));
+    // Emitters name theirs. A rank the file does not have is left out.
+    const auto shaders = gfdOf({vertices[0], vertices[1], vertices[2]}, {pixels[0], pixels[1]});
+    EXPECT_EQ(pairsOf(findGameShaders(effects({{0, 1, 0, 0, 0, 0}, {2, 1, 2, 0, 3, 1}}, shaders))),
+              (Pairs{{vertices[0], pixels[1]}, {vertices[0], pixels[0]}, {vertices[2], pixels[1]}, {vertices[2], pixels[0]}}));
 }
 
 TEST(GameShadersTest, LooksInsideContainersAndKeepsEachProgramOnce)

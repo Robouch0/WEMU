@@ -15,7 +15,8 @@ Two sources, in this order:
    game) and finds the programs compiled for the console: GFD blocks, `FSHA` shaders inside `BFRES`
    models, `BAHS` archives, inside any container and under any number of `Yaz0` layers. Their magic
    numbers and pointers are looked for, so no archive format has to be known. A game never played can be
-   prepared.
+   prepared. The files also tell which vertex and pixel programs go together; those of particle effects
+   (`EFTB`, a library of the SDK) are named by each emitter.
 
 No recipe is written by hand, there is no list for any game, and nothing is sent anywhere.
 
@@ -28,6 +29,7 @@ A program in a file does not tell how the game will draw with it. `expectedVerte
 | Color targets | one shader writing every target the program was compiled for |
 | sRGB, layers of an array, alpha function, depth bias | given by the draw, the shader is the same |
 | Alpha test or not | both are compiled, the untested one first |
+| Several instances | a second vertex shader, for the programs that read the instance |
 | Texture borders the host cannot express, more than 16 textures | not foreseen: compiled during play, then noted |
 
 Blending, formats and the like are not foreseen either: they belong to the pipeline, whose compilation is
@@ -36,11 +38,24 @@ much shorter once both shaders exist.
 ### Metal 4 pipelines (macOS 26, off by default)
 
 With `WEMU_METAL4_PIPELINES=1`, `MetalPipelines` prepares the pipelines too. Metal 4 compiles a pair of
-shaders once without the state of its color targets, then gives the pipeline of each blending, format and
-mask in a millisecond or two. MoltenVK only knows the older calls, so the ones it makes are replaced: in a
-preparation all of them go through Metal 4, and the pairs compiled are noted in `metal-*/pairs`; in a game
-only those of the noted pairs do, and the others are compiled as usual. Every pair found in the files is
-prepared. The variable must be set for both the preparation and the game.
+shaders once without the state of its color targets, then gives the pipeline of each number of targets,
+blending, format and mask in less than a millisecond, seven at worst. MoltenVK only knows the older calls,
+so the ones it makes are replaced, in a preparation and in a game prepared this way. The variable must be set
+for both.
+
+Every pair found in the files is prepared. Draws that only write depth, those of shadow maps above all, make
+pairs of their own, because MoltenVK writes other shaders for them: every vertex program goes with the empty
+pixel shader most of these draws use, and with the short programs that may cut holes in what they draw.
+
+The compiled pairs are kept in archives of 1024, `metal-*/pairs-<n>.archive`, and `metal-*/pairs` tells which
+archive has each one. Metal would keep them itself, but its files stop at 1 GB and then take nothing more,
+without a word: Breath of the Wild needs four times that. An archive also holds the code it was made from,
+for other GPUs; that quarter is cut off. Opening one takes 30 to 70 ms, so all are opened in the background
+when the game starts. Reading a pair then takes half a millisecond.
+
+An archive holds the code of each shader apart. A shader already in one is not compiled again for another
+pair, whether by the preparation or by the game when it meets a pair that was not foreseen; only a vertex
+shader is, for pixel shaders that read other outputs of it.
 
 The compiled code is not the same as for a pipeline made in one go: with 16-bit float targets and blending,
 11 values out of 3.7 million differed by one unit in a test. No difference was found in the pictures of a
@@ -64,8 +79,8 @@ the path of the game's program:
 |---|---|
 | `recipes-*.bin` | Append-only log of recipes, 1 to 2 MB per game. Each record is named by the hash of its content: a damaged one is skipped, a half-written end is cut. |
 | `*.spv` | Translated shaders, compressed, shared by all games. Beyond 2 GB in all, a preparation deletes those used longest ago. |
-| `metal-*/` | macOS only: what Metal compiled for this game (`MetalShaderCache`), at most 1.5 GB for each of its two files. Emptied after an update of macOS. |
-| `metal-*/pairs` | With Metal 4 pipelines only: the pairs of shaders prepared, 8 bytes each. |
+| `metal-*/` | macOS only: what Metal compiled for this game (`MetalShaderCache`). Each of its two files stops at 1 GB. Emptied after an update of macOS. |
+| `metal-*/pairs`, `metal-*/pairs-*.archive` | With Metal 4 pipelines only: the pairs of shaders prepared, 16 bytes each, and their code, about 0.1 MB each. |
 | `prepared-recipes-*.bin.txt` | Result of the last preparation, and the version of WEMU, system and driver it was made with. |
 
 Metal normally keeps what it compiles in files of about 1 GB, shared by every program without a bundle:
@@ -85,7 +100,20 @@ wemu --shader-states <game.rpx>...    # "<never|partial|ready|outdated> <known> 
 ```
 
 SIGTERM or SIGINT stops the preparation once the pipelines being compiled are done; the next one resumes
-from there. `WEMU_PREPARE_THREADS` sets the number of threads, three quarters of the machine's by default.
+from there. `WEMU_PREPARE_THREADS` sets the number of threads: three quarters of the machine's by default, and
+three times that with Metal 4, whose compiler does the work in another process at low priority. Threads take
+turns to add to an archive, so eight are filled at once.
+
+Two threads that compile the same shader at once make Metal crash now and then: both add it to the archive,
+and the code of the first one is freed even if a third thread is reading it. So `MetalPipelines` never compiles
+two pairs of the same vertex shader at once in an archive: the second one goes to another of the eight. Knowing
+that the vertex shader is already there is not enough, because its code depends on which of its outputs the
+pixel shader really uses, and only Metal knows that. If the driver crashes all the same, the pairs not in an
+archive yet are lost, 8192 at most, and the application starts the core again as long as each try gets further
+than the last one.
+
+A copy of the directory works as well as the original, but for the libraries of `metal-*/`: macOS only reads
+them again when the path of the copy has the same length. Otherwise each shader costs about 60 ms once more.
 
 ## Measurements
 

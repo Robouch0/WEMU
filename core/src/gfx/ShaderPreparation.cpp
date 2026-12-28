@@ -170,7 +170,7 @@ namespace Core::Gfx::ShaderPreparation {
         void addExpected(ShaderRecipes &recipes, const std::string &executable, unsigned threads)
         {
             const auto shaders = findGameShaders(contentFolders(executable), threads, [](auto, auto) { return !g_stop; });
-            std::vector<std::vector<ModuleRecipe>> vertex(shaders.vertex.size()), pixel(shaders.pixel.size());
+            std::vector<std::vector<ModuleRecipe>> vertex(shaders.vertex.size()), pixel(shaders.pixel.size()), cutouts(shaders.pixel.size());
             std::atomic<std::size_t> next{};
             std::vector<std::thread> workers;
             for (unsigned i = 0; i < std::max(threads, 1u); ++i)
@@ -178,8 +178,12 @@ namespace Core::Gfx::ShaderPreparation {
                     for (std::size_t index; !g_stop && (index = next.fetch_add(1)) < vertex.size() + pixel.size();)
                         if (index < vertex.size())
                             vertex[index] = expectedVertexShaders(shaders.vertex[index]);
-                        else
-                            pixel[index - vertex.size()] = expectedPixelShaders(shaders.pixel[index - vertex.size()]);
+                        else {
+                            const auto &program = shaders.pixel[index - vertex.size()];
+                            pixel[index - vertex.size()] = expectedPixelShaders(program);
+                            if (MetalPipelines::enabled())
+                                cutouts[index - vertex.size()] = cutoutPixelShaders(program);
+                        }
                 });
             for (auto &worker: workers)
                 worker.join();
@@ -198,31 +202,75 @@ namespace Core::Gfx::ShaderPreparation {
             const auto attributes = [&](std::size_t index, const ModuleRecipe &recipe) {
                 return shaders.vertex[index].inputs + (recipe.lowering->vertexIndexSlot ? 1 : 0);
             };
-            const auto targets = [](const ModuleRecipe &recipe) { return std::max<unsigned>(1, unsigned(recipe.lowering->slots.size())); };
+            const auto targets = [&](std::size_t index, const ModuleRecipe &recipe) {
+                return shaders.pixel[index].colorTargets() ? std::max(1u, unsigned(recipe.lowering->slots.size())) : 0u;
+            };
             Stage anyVertex, anyPixel;
             for (std::size_t i = 0; !anyVertex.name && i < vertex.size(); ++i)
                 if (!vertex[i].empty())
                     anyVertex = {recipes.addModule(vertex[i].front()), attributes(i, vertex[i].front()), 0};
             for (std::size_t i = 0; !anyPixel.name && i < pixel.size(); ++i)
                 if (!pixel[i].empty())
-                    anyPixel = {recipes.addModule(pixel[i].front()), 0, targets(pixel[i].front())};
+                    anyPixel = {recipes.addModule(pixel[i].front()), 0, targets(i, pixel[i].front())};
             if (!anyVertex.name || !anyPixel.name)
                 return;
             const auto add = [&](const Stage &first, const Stage &second) {
                 recipes.addPipeline({first.name, second.name, VulkanRasterBackend::plainState(first.attributes, second.targets)});
             };
             add(anyVertex, anyPixel);
+            for (const auto &colorless: colorlessPixelShaders())
+                add(anyVertex, {recipes.addModule(colorless), 0, 0});
             std::vector<std::vector<std::uint32_t>> partners(pixel.size());
             for (const auto &[first, second]: shaders.pairs)
                 partners[second].push_back(first);
-            for (std::size_t rank = 0, left = MetalPipelines::enabled(); left; ++rank) {
-                left = 0;
-                for (const auto &[first, second]: shaders.pairs)
-                    if (!vertex[first].empty() && pixel[second].size() > rank) {
-                        ++left;
-                        const auto &recipe = vertex[first].front();
-                        add({name(recipe).first, attributes(first, recipe), 0}, {name(pixel[second][rank]).first, 0, targets(pixel[second][rank])});
+            if (MetalPipelines::enabled()) {
+                // An archive holds each of its shaders once, so the pairs of a vertex program come close to one
+                // another. But two of them are not compiled at once in an archive, so they do not follow one another.
+                const auto addPairs = [&](const std::vector<std::vector<ModuleRecipe>> &recipesOf, std::size_t instanced, std::size_t from,
+                                          std::size_t to) {
+                    constexpr std::size_t kApart = 64;
+                    struct Placed {
+                            std::size_t place{};
+                            Stage vertex, pixel;
+                    };
+                    std::vector<Placed> placed;
+                    std::size_t place = 0;
+                    for (std::size_t i = 0; i < shaders.pairs.size(); ++i) { // sorted by vertex program
+                        const auto &[first, second] = shaders.pairs[i];
+                        if (!i || shaders.pairs[i - 1].first != first)
+                            place = placed.size();
+                        if (vertex[first].size() <= instanced)
+                            continue;
+                        const auto &recipe = vertex[first][instanced];
+                        for (std::size_t rank = from; rank < std::min(to, recipesOf[second].size()); ++rank, place += kApart)
+                            placed.push_back({place,
+                                              {name(recipe).first, attributes(first, recipe), 0},
+                                              {name(recipesOf[second][rank]).first, 0,
+                                               &recipesOf == &pixel ? targets(second, recipesOf[second][rank]) : 0}});
                     }
+                    for (auto &pair: placed)
+                        pair.place %= placed.size();
+                    std::ranges::stable_sort(placed, {}, &Placed::place);
+                    for (const auto &pair: placed)
+                        add(pair.vertex, pair.pixel);
+                };
+                // Draws that only write depth, such as those of shadow maps, make other pairs. Any vertex
+                // program may be in one that has no use for its pixel program.
+                const auto colorless = colorlessPixelShaders();
+                const auto addColorless = [&](const ModuleRecipe &shader) {
+                    for (std::size_t i = 0; i < vertex.size(); ++i)
+                        for (const auto &recipe: vertex[i])
+                            add({name(recipe).first, attributes(i, recipe), 0}, {recipes.addModule(shader), 0, 0});
+                };
+                constexpr auto kAll = ~std::size_t{};
+                for (const auto &[from, to]: {std::pair<std::size_t, std::size_t>{0, 2}, {2, kAll}}) // without and with an alpha test, then others
+                    for (const std::size_t instanced: {0, 1}) // the second vertex shader is for several instances
+                        addPairs(pixel, instanced, from, to);
+                addColorless(colorless.front());
+                addPairs(cutouts, 0, 0, 1);
+                for (std::size_t i = 1; i < colorless.size(); ++i)
+                    addColorless(colorless[i]);
+                addPairs(cutouts, 0, 1, kAll);
             }
             for (std::size_t rank = 0, left = 1; left; ++rank) {
                 left = 0;
@@ -240,7 +288,7 @@ namespace Core::Gfx::ShaderPreparation {
                                 partner = {first, attributes(candidate, vertex[candidate][rank]), 0};
                                 break;
                             }
-                    add(partner, {second, 0, targets(pixel[i][rank])});
+                    add(partner, {second, 0, targets(i, pixel[i][rank])});
                 }
                 for (std::size_t i = 0; i < vertex.size(); ++i) {
                     if (vertex[i].size() <= rank)
@@ -284,6 +332,8 @@ namespace Core::Gfx::ShaderPreparation {
         const auto start = std::chrono::steady_clock::now();
         // The system's compiler works in other processes: leave it, and the desktop, some cores.
         auto threads = std::max(2u, std::thread::hardware_concurrency() * 3 / 4);
+        if (MetalPipelines::enabled()) // its threads only wait for Metal, which yields to the desktop by itself
+            threads *= 3;
         if (const char *configured = std::getenv("WEMU_PREPARE_THREADS"))
             threads = unsigned(std::strtoul(configured, nullptr, 10));
         ShaderRecipes recipes({}, executable, false);
@@ -302,6 +352,7 @@ namespace Core::Gfx::ShaderPreparation {
                 return !g_stop && ::getppid() == parent; // nobody left to show it to
             });
         } // the backend stores its caches here
+        MetalPipelines::finish();
         const auto prepared = result.done - result.failed;
         // Room for a dozen games, and for one earlier build of a few.
         if (result.total && !g_stop)

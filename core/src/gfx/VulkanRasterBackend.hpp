@@ -26,6 +26,7 @@ namespace Core::Gfx {
                     std::size_t stored{}; // whose shaders an earlier run had already compiled
             };
             // State words of a PipelineRecipe whose draws are not known: opaque triangles in plain formats.
+            // Without a color target, they only write depth.
             static std::vector<std::uint32_t> plainState(unsigned attributes, unsigned targets);
             // Compiles every pipeline of the recipes, so that a session finds them in the caches. Those
             // after the first `played` ones are not added to the pipeline cache, which each session

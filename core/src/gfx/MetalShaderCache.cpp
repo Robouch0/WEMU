@@ -65,7 +65,8 @@ namespace Core::Gfx::MetalShaderCache {
                 return true;
             std::ofstream(marker) << systemBuild() << '\n';
         }
-        // The size of each of its two files, in bytes. A whole game takes about 0.7 GB.
+        // The size of each of its two files, in bytes. macOS 27 stops at 1.05 GiB whatever is asked, and
+        // keeps nothing more once there.
         ::setenv("MTL_SHADER_CACHE_SIZE", "1610612736", 0);
         if (const auto path = ::CFStringCreateWithCString(nullptr, folder.c_str(), kCFStringEncodingUTF8)) {
             setPath(path);

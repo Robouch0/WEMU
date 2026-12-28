@@ -6276,7 +6276,7 @@ void main() {{
     std::vector<std::uint32_t> VulkanRasterBackend::plainState(unsigned attributes, unsigned targets)
     {
         Context::PipelineKey key;
-        key.channelMask = 15;
+        key.channelMask = targets ? 15 : 0;
         key.attributeStride = std::min(attributes, 16u);
         key.blend = blendKey({});
         RasterDraw::Depth depth;
@@ -6938,6 +6938,7 @@ void main() {{
         std::future<std::shared_ptr<const SpirvModule>> vertexBuild;
         if (!vertex)
             vertexBuild = std::async(std::launch::async, buildVertex);
+        // Apple GPUs add one unit too many to the bias of fixed-point depth: the shader keeps it exact.
         const bool biasedDepth = draw.depthBias.enabled && draw.depth.format != DepthFormat::Float32;
         // Both read-only and writing passes compare in the guest depth format.
         // On a float host attachment EQUAL would otherwise miss a preceding fixed-point write.

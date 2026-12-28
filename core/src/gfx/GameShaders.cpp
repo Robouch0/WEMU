@@ -205,9 +205,11 @@ namespace Core::Gfx {
             }
         }
 
-        // GFD: a block with the structure, then one with the program, for each shader. A pixel shader goes
-        // with the vertex shader before it or, when all the vertex shaders come first, with that of its rank.
-        std::size_t readGfd(Bytes data, Collection &out)
+        // GFD: a block with the structure, then one with the program, for each shader. `named` gives the
+        // ranks of those that go together. Without it, a pixel shader goes with the vertex shader before it
+        // or, when all the vertex shaders come first, with that of its rank.
+        using Ranks = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+        std::size_t readGfd(Bytes data, Collection &out, const Ranks &named = {})
         {
             std::size_t at = word(data, 4);
             std::optional<std::size_t> header;
@@ -236,6 +238,11 @@ namespace Core::Gfx {
                 if (type == 1)
                     break;
             }
+            for (const auto &[first, second]: named)
+                if (first < vertex.size() && second < pixel.size() && vertex[first] && pixel[second])
+                    out.pair(*vertex[first], *pixel[second]);
+            if (!named.empty())
+                return at;
             const bool ranked = vertex.size() == pixel.size();
             for (std::size_t i = 0; i < pixel.size(); ++i)
                 if (const auto rank = ranked ? i : before[i] - 1; rank < vertex.size() && vertex[rank] && pixel[i])
@@ -279,6 +286,31 @@ namespace Core::Gfx {
             return length;
         }
 
+        // Particle effects of the SDK: sections inside sections, each with the distance to its first child,
+        // to the next one and to its data. All the shaders are in one GFD, all the vertex ones first, and
+        // each emitter names its own by rank: a pair for each of the three ways it may be drawn.
+        struct Effects {
+                std::size_t shaders{}; // place of the GFD
+                Ranks pairs;
+        };
+        void readEffects(Bytes data, std::size_t at, Effects &out, unsigned depth = 0)
+        {
+            constexpr std::size_t kNone = 0xFFFFFFFF, kPairs = 2324;
+            while (at + 32 <= data.size()) {
+                const std::size_t child = word(data, at + 8), next = word(data, at + 12), content = at + word(data, at + 20);
+                if (magic(data, at, "EMTR") && content + kPairs + 24 <= data.size())
+                    for (std::size_t pair = content + kPairs; pair < content + kPairs + 24; pair += 8)
+                        out.pairs.emplace_back(word(data, pair), word(data, pair + 4));
+                else if (magic(data, at, "SHDB") && content + 32 <= data.size() && magic(data, content, "Gfx2"))
+                    out.shaders = content;
+                if (child != kNone && child >= 32 && depth < 4)
+                    readEffects(data, at + child, out, depth + 1);
+                if (next == kNone || next < 32)
+                    return;
+                at += next;
+            }
+        }
+
         void scan(Bytes data, Collection &out, unsigned depth = 0)
         {
             for (std::size_t at = 0; at + 32 <= data.size(); at += 4) {
@@ -294,6 +326,11 @@ namespace Core::Gfx {
                         readFsha(data.subspan(at, length), out);
                         at += (length & ~std::size_t{3}) - 4;
                     }
+                } else if (p[0] == 'E' && magic(data, at, "EFTB") && word(data, at + 4) == 20) { // the version whose emitters are known
+                    Effects effects;
+                    readEffects(data, at + 48, effects);
+                    if (effects.shaders)
+                        at = effects.shaders + (readGfd(data.subspan(effects.shaders), out, effects.pairs) & ~std::size_t{3}) - 4;
                 } else if (p[0] == 'G' && magic(data, at, "Gfx2") && word(data, at + 4) == 32)
                     at += (readGfd(data.subspan(at), out) & ~std::size_t{3}) - 4;
                 else if (p[0] == 'B' && magic(data, at, "BAHS"))
@@ -411,24 +448,20 @@ namespace Core::Gfx {
         return recipes;
     }
 
-    std::vector<ModuleRecipe> expectedPixelShaders(const GameShader &program)
-    {
-        // One export for each color target the program was compiled for.
-        unsigned targets = 0;
-        for (unsigned slot = 0; slot < 8; ++slot)
-            targets += (program.colorMask >> (slot * 4) & 15) != 0;
-        const auto types = Latte::expectedTypes(*program.words);
-        const auto declaration = Latte::decodeProgram(*program.words);
-        // As Gx2Replayer::fragmentShader() chooses: some programs take the slower translation that
-        // follows the reference interpreter, always or when their textures have mip levels.
-        const auto single = [&](unsigned target) {
-            std::vector<Latte::FragmentShader> shaders{Latte::lowerFragmentShader(*declaration, types, true, target, program.positionRegister,
+    namespace {
+        // The shaders writing one color target. As Gx2Replayer::fragmentShader() chooses: some programs
+        // take the slower translation that follows the reference interpreter, always or when their
+        // textures have mip levels.
+        std::vector<Latte::FragmentShader> singleTarget(const GameShader &program, const Latte::Program &declaration, unsigned target)
+        {
+            const auto types = Latte::expectedTypes(*program.words);
+            std::vector<Latte::FragmentShader> shaders{Latte::lowerFragmentShader(declaration, types, true, target, program.positionRegister,
                                                                                   program.frontFace, program.linearInputs)};
             const auto &shader = shaders.front();
             const bool mips = shader.requiresDerivativeFreeSampling &&
                               std::ranges::any_of(shader.textures, [](const auto &texture) { return texture.implicitLod; });
             if (shader.escapedQuadWrite || mips)
-                if (auto reference = Latte::lowerReferenceColor(*declaration, types, target, program.positionRegister, program.frontFace,
+                if (auto reference = Latte::lowerReferenceColor(declaration, types, target, program.positionRegister, program.frontFace,
                                                                 program.linearInputs)) {
                     if (shader.escapedQuadWrite)
                         shaders.clear();
@@ -437,8 +470,15 @@ namespace Core::Gfx {
             // The GPU path has 16 texture bindings; a few programs of BotW read 17.
             std::erase_if(shaders, [](const auto &lowered) { return !lowered || lowered.textures.size() > 16; });
             return shaders;
-        };
-        auto shaders = single(0);
+        }
+    } // namespace
+
+    std::vector<ModuleRecipe> expectedPixelShaders(const GameShader &program)
+    {
+        const auto targets = program.colorTargets();
+        const auto types = Latte::expectedTypes(*program.words);
+        const auto declaration = Latte::decodeProgram(*program.words);
+        auto shaders = singleTarget(program, *declaration, 0);
         if (targets > 1 && !shaders.empty()) {
             // One shader for all of them, or one for each when their masks differ.
             constexpr std::array<unsigned, 8> slots{0, 1, 2, 3, 4, 5, 6, 7};
@@ -450,7 +490,7 @@ namespace Core::Gfx {
                 shaders = std::move(combined);
             else
                 for (unsigned target = 1; target < targets; ++target)
-                    std::ranges::move(single(target), std::back_inserter(shaders));
+                    std::ranges::move(singleTarget(program, *declaration, target), std::back_inserter(shaders));
         }
         std::vector<ModuleRecipe> recipes;
         for (const auto &shader: shaders)
@@ -459,6 +499,28 @@ namespace Core::Gfx {
         for (const auto &shader: shaders)
             if (shader.exportsColor)
                 recipes.push_back({ShaderStage::Fragment, shader.recipe, {.alphaTested = true}});
+        return recipes;
+    }
+    std::vector<ModuleRecipe> colorlessPixelShaders()
+    {
+        const auto program = Latte::decodeProgram({Latte::kColorlessProgram.begin(), Latte::kColorlessProgram.end()});
+        const auto recipe = Latte::lowerFragmentShader(*program).recipe;
+        return {{ShaderStage::Fragment, recipe, {}}, {ShaderStage::Fragment, recipe, {.biasedDepth = true}}};
+    }
+
+    std::vector<ModuleRecipe> cutoutPixelShaders(const GameShader &program)
+    {
+        // Longer programs light what they draw: shadow maps have their own.
+        std::vector<ModuleRecipe> recipes;
+        if (!program.colorTargets() || program.words->size() > 192)
+            return recipes;
+        for (const auto &shader: singleTarget(program, *Latte::decodeProgram(*program.words), 0))
+            if (shader.exportsColor && !shader.textures.empty())
+                for (const bool bias: {false, true}) {
+                    recipes.push_back({ShaderStage::Fragment, shader.recipe, {.biasedDepth = bias, .alphaTested = true}});
+                    if (shader.kills)
+                        recipes.push_back({ShaderStage::Fragment, shader.recipe, {.biasedDepth = bias}});
+                }
         return recipes;
     }
 } // namespace Core::Gfx
