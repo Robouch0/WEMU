@@ -4,10 +4,12 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <vector>
 
 #include "gfx/LatteProgram.hpp"
 
@@ -32,6 +34,25 @@ namespace Core::Gfx::Latte {
             bool sizeQuery{}; // GET_TEXTURE_RESINFO: sampling.w carries the view's level count.
             bool derivativeLod{}; // SAMPLE coordinates proven available across the whole quad.
             bool operator==(const TextureBinding &) const = default;
+    };
+
+    using UniformBufferWindows = std::array<unsigned, 16>;
+
+    // Everything a lowering depends on: the guest program and the draw state that specialized it.
+    // lowerAgain() repeats it, in another session or another build of the lowering.
+    struct LoweringRecipe {
+            enum class Kind : std::uint8_t { Fragment, ReferenceColor, ColorExports, Vertex, StreamOut };
+            Kind kind{};
+            std::vector<std::uint32_t> words;
+            std::vector<TextureType> resourceTypes;
+            bool onlyColorZero{}, scalarReference{};
+            unsigned colorExport{}, positionRegister{32}, frontFace{}, linearInputs{};
+            std::vector<unsigned> slots; // ColorExports
+            unsigned bufferWindow{}; // Vertex, StreamOut
+            UniformBufferWindows bufferWindows{};
+            std::array<unsigned, 4> strides{}; // StreamOut
+            std::optional<unsigned> vertexIndexSlot; // Vertex: see withVertexIndexAttribute()
+            bool operator==(const LoweringRecipe &) const = default;
     };
 
     struct FragmentShader {
@@ -72,6 +93,7 @@ namespace Core::Gfx::Latte {
             // Constant registers u.c[0, constantRegisters) the program may read; hand-written
             // shaders keep the whole file.
             unsigned constantRegisters{256};
+            std::shared_ptr<const LoweringRecipe> recipe; // null for hand-written shaders
             explicit operator bool() const { return error.empty() && !source.empty(); }
     };
 
@@ -110,7 +132,6 @@ namespace Core::Gfx::Latte {
                                                    std::span<const unsigned> slots, unsigned positionRegister = 32, bool scalarReference = false,
                                                    unsigned frontFace = 0, unsigned linearInputs = 0);
     struct VertexShader : FragmentShader {};
-    using UniformBufferWindows = std::array<unsigned, 16>;
     // Compute form of an unmasked, uniform-buffer-only vertex stream-output pass.
     // Strides are bytes; partial component writes preserve the supplied output bytes.
     FragmentShader lowerStreamOutShader(const Program &program, const std::array<unsigned, 4> &strides,
@@ -122,6 +143,8 @@ namespace Core::Gfx::Latte {
     // compact attribute `slot` (as floats) so that draws may renumber their vertices. The
     // register preloaded from that slot keeps its reference default.
     VertexShader withVertexIndexAttribute(const VertexShader &shader, unsigned slot);
+    // The shader whose `recipe` this is, as this build lowers it.
+    [[nodiscard]] FragmentShader lowerAgain(const LoweringRecipe &recipe);
     class VertexShaderCache {
         public:
             std::shared_ptr<const VertexShader> get(const std::vector<std::uint32_t> &words, unsigned bufferWindow = 0,

@@ -30,6 +30,7 @@
 
 #include "gfx/PipelineBlobStore.hpp"
 #include "gfx/PipelineCacheStore.hpp"
+#include "gfx/ShaderRecipes.hpp"
 #include "gfx/SpirvCompiler.hpp"
 #include "gfx/VulkanPortability.hpp"
 #include "utils/FrameProfiler.hpp"
@@ -54,6 +55,138 @@ namespace Core::Gfx {
             if (definedFloats > samplerStart)
                 std::memcpy(static_cast<std::byte *>(destination) + samplerStart * sizeof(float), values.data() + samplerStart,
                             (definedFloats - samplerStart) * sizeof(float));
+        }
+
+        constexpr std::string_view assembledVertexSource = R"(#version 450
+layout(location=0) in vec2 position;
+layout(location=1) in vec4 attributes[16];
+layout(location=17) in vec2 depthAndW;
+layout(location=0) out vec4 fragmentInput0;
+layout(location=1) out vec4 fragmentInput1;
+layout(location=2) out vec4 fragmentInput2;
+layout(location=3) out vec4 fragmentInput3;
+layout(location=4) out vec4 fragmentInput4;
+layout(location=5) out vec4 fragmentInput5;
+layout(location=6) out vec4 fragmentInput6;
+layout(location=7) out vec4 fragmentInput7;
+layout(location=8) out vec4 fragmentInput8;
+layout(location=9) out vec4 fragmentInput9;
+layout(location=10) out vec4 fragmentInput10;
+layout(location=11) out vec4 fragmentInput11;
+layout(location=12) out vec4 fragmentInput12;
+layout(location=13) out vec4 fragmentInput13;
+layout(location=14) out vec4 fragmentInput14;
+layout(location=15) out vec4 fragmentInput15;
+layout(location=16) noperspective out float windowDepth;
+invariant gl_Position; precise gl_Position;
+layout(push_constant) uniform Viewport { vec2 scale; float depthEnabled; } viewport;
+void main() {
+    gl_PointSize=1.0;
+    float w=1.0/depthAndW.y;
+    gl_Position=vec4((position*viewport.scale-vec2(1.0))*w,viewport.depthEnabled!=0.0?depthAndW.x*w:0.0,w);
+    fragmentInput0=attributes[0];
+    fragmentInput1=attributes[1];
+    fragmentInput2=attributes[2];
+    fragmentInput3=attributes[3];
+    fragmentInput4=attributes[4];
+    fragmentInput5=attributes[5];
+    fragmentInput6=attributes[6];
+    fragmentInput7=attributes[7];
+    fragmentInput8=attributes[8];
+    fragmentInput9=attributes[9];
+    fragmentInput10=attributes[10];
+    fragmentInput11=attributes[11];
+    fragmentInput12=attributes[12];
+    fragmentInput13=attributes[13];
+    fragmentInput14=attributes[14];
+    fragmentInput15=attributes[15];
+    windowDepth=depthAndW.x;
+}
+)";
+        // The source of a translated vertex shader as the host compiles it: its samplers follow the 16
+        // pixel bindings. Empty when it lacks one. `patched` backs the view when it differs.
+        std::string_view samplerSource(const Latte::FragmentShader &shader, std::string &patched)
+        {
+            if (shader.textures.empty())
+                return shader.source;
+            patched = shader.source;
+            for (const auto &binding: shader.textures) {
+                const auto old = "binding=" + std::to_string(binding.binding) + ")";
+                const auto pos = patched.find(old);
+                if (pos == std::string::npos)
+                    return {};
+                patched.replace(pos, old.size(), "binding=" + std::to_string(binding.binding + 17) + ")");
+            }
+            return patched;
+        }
+        // The source of a pixel shader with the draw state its variant names compiled in.
+        std::string_view variantSource(const Latte::FragmentShader &shader, const FragmentVariant &variant, std::string &patched)
+        {
+            patched.clear();
+            const auto edit = [&] {
+                if (patched.empty())
+                    patched = shader.source;
+            };
+            if (variant.alphaFunction != 7) {
+                // The fixed-function alpha test runs on the exported color before any write.
+                constexpr const char *compare[]{"false", "<", "==", "<=", ">", "!=", ">="};
+                const auto reference = std::format("uintBitsToFloat({}u)", variant.alphaReference);
+                const auto test = variant.alphaFunction == 0
+                                          ? std::string("if(wroteOutput) discard;\n")
+                                          : std::format("if(wroteOutput&&!(exportAlpha{}{})) discard;\n", compare[variant.alphaFunction], reference);
+                edit();
+                if (const auto end = patched.rfind("if(!wroteOutput||killed) discard;"); end != std::string::npos)
+                    patched.insert(end, test);
+            }
+            if (!variant.programmableBorder && std::ranges::any_of(shader.textures, &Latte::TextureBinding::borderSample)) {
+                edit();
+                for (const auto &texture: shader.textures) {
+                    const auto test = std::format("if(u.sampling[{}].w<0.0)", texture.binding - 1);
+                    for (auto at = patched.find(test); at != std::string::npos; at = patched.find(test, at))
+                        patched.replace(at, test.size(), "if(false)");
+                }
+            }
+            if (variant.biasedDepth) {
+                edit();
+                patched.insert(patched.find('\n') + 1,
+                                      "layout(push_constant) uniform Bias { layout(offset=112) vec4 value; } bias;\n"
+                                      "float biasedDepth() { float slope=max(abs(dFdx(gl_FragCoord.z)),abs(dFdy(gl_FragCoord.z))); "
+                                      "float b=bias.value.x+bias.value.y*slope; "
+                                      "if(bias.value.z>0.0) b=min(b,bias.value.z); else if(bias.value.z<0.0) b=max(b,bias.value.z); "
+                                      "return clamp(gl_FragCoord.z+b,0.0,1.0); }\n");
+                const auto initial = patched.find("gl_FragDepth=gl_FragCoord.z;");
+                if (initial != std::string::npos)
+                    patched.replace(initial, std::string("gl_FragDepth=gl_FragCoord.z;").size(), "gl_FragDepth=biasedDepth();");
+                else
+                    patched.insert(patched.find("void main() {") + std::string("void main() {").size(),
+                                          "\ngl_FragDepth=biasedDepth();\n");
+            }
+            if (variant.fixedDepthBits) {
+                // Direct draws store fixed-point depth from the fragment shader instead of the bundle
+                // quantization pass (three full-surface copies per draw). Rounding matches that pass;
+                // the depth test then compares quantized incoming values, as fixed-point hardware does.
+                edit();
+                const bool writesDepth = patched.find("gl_FragDepth=") != std::string::npos;
+                const auto maximum = variant.fixedDepthBits == 16 ? "65535u" : "16777215u";
+                patched.insert(patched.find('\n') + 1, std::format(R"(float wemuQuantizedDepth(float depth) {{
+    const uint maximum={0};
+    float value=clamp(depth,0.0,1.0);
+    float scaled=value*float(maximum+1u);
+    uint integer=uint(int(scaled)+int(floor(fract(scaled)-value+0.5)));
+    if(integer==0u) return 0.0;
+    if(integer>=maximum) return 1.0;
+    uint leading=uint(findMSB(integer));
+    uint t=integer<<(23u-leading);
+    uint significand=t+(maximum==65535u ? (t+32767u)/65535u : 1u);
+    uint exponent=leading+(maximum==65535u ? 111u : 103u);
+    return uintBitsToFloat((exponent<<23)|(significand&0x7fffffu));
+}}
+)",
+                                                                                 maximum));
+                patched.insert(patched.rfind('}'),
+                                      std::format("gl_FragDepth=wemuQuantizedDepth({});\n", writesDepth ? "gl_FragDepth" : "gl_FragCoord.z"));
+            }
+            return patched.empty() ? std::string_view(shader.source) : patched;
         }
 
         bool depthOnly(const RasterDraw &draw) { return draw.depth.test && !draw.channelMask; }
@@ -410,6 +543,27 @@ namespace Core::Gfx {
                 std::vector<std::thread> m_threads;
         };
 
+        // Recipes of the shaders and pipelines a session compiles, noted from the threads that do.
+        struct RecipeNotes {
+                explicit RecipeNotes(const std::string &executable) : recipes(SpirvCompiler::defaultCacheDirectory(), executable, true) {}
+                std::mutex mutex;
+                ShaderRecipes recipes;
+                std::unordered_map<std::uint64_t, std::uint64_t> names; // by SpirvModule id
+                void module(std::uint64_t id, const ModuleRecipe &recipe)
+                {
+                    const std::lock_guard lock(mutex);
+                    if (!names.contains(id))
+                        names.emplace(id, recipes.addModule(recipe));
+                }
+                void pipeline(std::uint64_t vertex, std::uint64_t fragment, std::vector<std::uint32_t> state)
+                {
+                    const std::lock_guard lock(mutex);
+                    const auto first = names.find(vertex), second = names.find(fragment);
+                    if (first != names.end() && (!fragment || second != names.end()))
+                        recipes.addPipeline({first->second, fragment ? second->second : 0, std::move(state)});
+                }
+        };
+
         struct Context {
                 struct BatchFence {
                         VkDevice device{};
@@ -529,6 +683,80 @@ namespace Core::Gfx {
                         // Formats of the attachments after the draw's own, which it leaves untouched.
                         std::vector<unsigned> unwritten;
                         auto operator<=>(const PipelineKey &) const = default;
+
+                        // The key without its shaders, as words a later session can read back (see
+                        // PipelineRecipe). Change the version whenever a word changes its meaning.
+                        static constexpr std::uint32_t kStateVersion = 1;
+                        std::vector<std::uint32_t> stateWords() const
+                        {
+                            std::vector<std::uint32_t> words{kStateVersion, channelMask, topology, colorFormat, cull, depthBias, attributeStride};
+                            words.insert(words.end(), blend.begin(), blend.end());
+                            words.insert(words.end(), depth.begin(), depth.end());
+                            words.push_back(std::uint32_t(bindings.size()));
+                            words.insert(words.end(), bindings.begin(), bindings.end());
+                            words.push_back(std::uint32_t(fused.size()));
+                            for (const auto &target: fused)
+                                words.insert(words.end(), target.begin(), target.end());
+                            words.push_back(std::uint32_t(unwritten.size()));
+                            words.insert(words.end(), unwritten.begin(), unwritten.end());
+                            return words;
+                        }
+                        // Nullopt unless every word is one stateWords() could have written: they come from a file.
+                        static std::optional<PipelineKey> fromStateWords(std::span<const std::uint32_t> words)
+                        {
+                            bool valid = true;
+                            const auto next = [&](std::uint32_t limit = 0xFFFFFFFFu) {
+                                if (words.empty() || words.front() > limit) {
+                                    valid = false;
+                                    return 0u;
+                                }
+                                const auto word = words.front();
+                                words = words.subspan(1);
+                                return word;
+                            };
+                            constexpr auto lastFormat = unsigned(ColorFormat::RGBA16Unorm);
+                            // Enabled, then source, destination and operation twice, then the constant color.
+                            const auto nextBlend = [&](auto out) {
+                                constexpr std::array<std::uint32_t, 11> limits{1, 31, 31, 4, 31, 31, 4, 255, 255, 255, 255};
+                                for (const auto limit: limits)
+                                    *out++ = next(limit);
+                            };
+                            if (next() != kStateVersion)
+                                return std::nullopt;
+                            PipelineKey key;
+                            key.channelMask = next(15);
+                            key.topology = next(unsigned(RasterDraw::Topology::Points));
+                            key.colorFormat = next(lastFormat);
+                            key.cull = next(7);
+                            key.depthBias = next(1);
+                            key.attributeStride = next(16);
+                            nextBlend(key.blend.begin());
+                            constexpr std::array<std::uint32_t, 9> depthLimits{unsigned(DepthFormat::UNorm24) + 1, 1, 1, 7, 1, 0xFFFFFFFFu,
+                                                                              0xFFFFFFFFu, 0xFFFFFFFFu, 1};
+                            for (std::size_t i = 0; i < key.depth.size(); ++i)
+                                key.depth[i] = next(depthLimits[i]);
+                            valid &= bool(key.depth[0]) == bool(key.depth[1]);
+                            std::uint64_t seen = 1ull | 1ull << 17; // the uniform buffers
+                            for (auto count = next(32); valid && count; --count) {
+                                key.bindings.push_back(next(33));
+                                valid &= !(seen >> key.bindings.back() & 1);
+                                seen |= 1ull << key.bindings.back();
+                            }
+                            for (auto count = next(7); valid && count; --count) {
+                                auto &target = key.fused.emplace_back();
+                                target[0] = next(lastFormat);
+                                target[1] = next(15);
+                                nextBlend(target.begin() + 2);
+                            }
+                            for (auto count = next(8); valid && count; --count) {
+                                key.unwritten.push_back(next());
+                                bool known = false;
+                                for (unsigned format = 0; format <= lastFormat; ++format)
+                                    known |= key.unwritten.back() == unsigned(colorVkFormat(ColorFormat(format)));
+                                valid &= known;
+                            }
+                            return valid && words.empty() ? std::optional(key) : std::nullopt;
+                        }
                 };
                 // A color attachment of a fused split pass. Pass i is output location i; the draw's
                 // own target comes last.
@@ -570,6 +798,7 @@ namespace Core::Gfx {
                                                         ? std::string{}
                                                         : PipelineBlobStore::defaultDirectory()};
                 std::uint64_t deviceSignature{};
+                std::shared_ptr<RecipeNotes> notes; // null: this session records nothing
                 VkDescriptorSetLayout depthQuantizeSetLayout{};
                 VkPipelineLayout depthQuantizeLayout{};
                 VkPipeline depthQuantizePipeline{};
@@ -729,6 +958,44 @@ namespace Core::Gfx {
                         {
                             for (const auto &target: targets)
                                 fused.push_back({{}, {}, target.format, target.channelMask, target.blend});
+                            copy(source);
+                        }
+                        // The state a key was made from. `translated`: the vertex shader is the guest's.
+                        PipelineState(const PipelineKey &key, bool translated)
+                        {
+                            const auto blendOf = [](const auto *word) {
+                                RasterDraw::Blend blend{bool(word[0]), word[1], word[2], word[3], word[4], word[5], word[6]};
+                                for (unsigned i = 0; i < 4; ++i)
+                                    blend.constant[i] = std::uint8_t(word[7 + i]);
+                                return blend;
+                            };
+                            for (const auto &target: key.fused)
+                                fused.push_back({{}, {}, ColorFormat(target[0]), target[1], blendOf(target.data() + 2)});
+                            RasterDraw source{noShader(), {}, {}, {}, {}};
+                            source.channelMask = key.channelMask;
+                            source.blend = blendOf(key.blend.data());
+                            source.depth.format = key.depth[0] ? DepthFormat(key.depth[0] - 1) : DepthFormat::Float32;
+                            source.depth.test = key.depth[1];
+                            source.depth.write = key.depth[2];
+                            source.depth.compare = key.depth[3];
+                            source.depth.clamp = key.depth[4];
+                            source.depth.stencil.control = key.depth[5];
+                            source.depth.stencil.masks = {key.depth[6], key.depth[7]};
+                            source.depth.stencil.test = key.depth[5];
+                            source.topology = RasterDraw::Topology(key.topology);
+                            source.colorFormat = ColorFormat(key.colorFormat);
+                            source.vertexStage.shader = translated ? std::make_shared<const Latte::VertexShader>() : nullptr;
+                            source.vertexStage.attributeStride = key.attributeStride;
+                            source.cullFront = key.cull & 1;
+                            source.cullBack = key.cull & 2;
+                            source.frontFaceClockwise = key.cull & 4;
+                            source.depthBias.enabled = key.depthBias;
+                            copy(source);
+                        }
+
+                    private:
+                        void copy(const RasterDraw &source)
+                        {
                             static const auto anyVertexShader = std::make_shared<const Latte::VertexShader>();
                             draw.width = source.width;
                             draw.height = source.height;
@@ -989,6 +1256,8 @@ namespace Core::Gfx {
                     for (auto module: modules)
                         vkDestroyShaderModule(device, module, nullptr);
                     ++pipelineCreations;
+                    if (notes && shaders[0] == &vertex)
+                        notes->pipeline(vertex.id, fragment.id, key.stateWords());
                     return created;
                 }
                 void destroyPipelines() noexcept
@@ -1406,33 +1675,42 @@ void main() {
                     m_slots.push_back(slot);
                     return slot;
                 }
+                VkPipeline createPipeline(const SpirvModule &module)
+                {
+                    const auto device = m_context->device;
+                    struct Module {
+                            VkDevice device;
+                            VkShaderModule value{};
+                            ~Module()
+                            {
+                                if (value)
+                                    vkDestroyShaderModule(device, value, nullptr);
+                            }
+                    } shader{device};
+                    VkShaderModuleCreateInfo code{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                    code.codeSize = module.words.size() * 4;
+                    code.pCode = module.words.data();
+                    check(vkCreateShaderModule(device, &code, nullptr, &shader.value), "create stream output shader");
+                    VkComputePipelineCreateInfo create{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                    create.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                    create.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                    create.stage.module = shader.value;
+                    create.stage.pName = "main";
+                    create.layout = m_layout;
+                    VkPipeline value{};
+                    check(vkCreateComputePipelines(device, m_context->pipelineCache, 1, &create, nullptr, &value), "create stream output pipeline");
+                    return value;
+                }
                 std::shared_ptr<StreamOutReadback> run(const StreamOutDraw &draw, const SpirvModule &module)
                 {
                     const auto device = m_context->device;
                     auto pipeline = m_pipelines.find(module.id);
                     if (pipeline == m_pipelines.end()) {
-                        struct Module {
-                                VkDevice device;
-                                VkShaderModule value{};
-                                ~Module()
-                                {
-                                    if (value)
-                                        vkDestroyShaderModule(device, value, nullptr);
-                                }
-                        } shader{device};
-                        VkShaderModuleCreateInfo code{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-                        code.codeSize = module.words.size() * 4;
-                        code.pCode = module.words.data();
-                        check(vkCreateShaderModule(device, &code, nullptr, &shader.value), "create stream output shader");
-                        VkComputePipelineCreateInfo create{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-                        create.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-                        create.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-                        create.stage.module = shader.value;
-                        create.stage.pName = "main";
-                        create.layout = m_layout;
-                        VkPipeline value{};
-                        check(vkCreateComputePipelines(device, m_context->pipelineCache, 1, &create, nullptr, &value),
-                              "create stream output pipeline");
+                        const auto value = createPipeline(module);
+                        if (m_context->notes && draw.shader.recipe) {
+                            m_context->notes->module(module.id, {ShaderStage::Compute, draw.shader.recipe, {}});
+                            m_context->notes->pipeline(module.id, 0, {});
+                        }
                         if (m_pipelines.size() >= 128) {
                             for (const auto &slot: m_slots)
                                 m_context->wait(slot->fence);
@@ -3436,6 +3714,18 @@ void main() {
                 VkRenderPass pipelinePass(const RasterDraw &draw, const std::vector<VkFormat> &formats)
                 {
                     return renderPass(formats, draw.depth.test ? directDepthFormat(draw.depth.format) : VK_FORMAT_UNDEFINED);
+                }
+                // The pass prefetchPipeline() would use for a draw with this state.
+                VkRenderPass recipePass(const RasterDraw &draw, std::span<const Context::FusedTarget> fused, std::span<const unsigned> unwritten)
+                {
+                    std::vector<VkFormat> formats;
+                    for (const auto &target: fused)
+                        formats.push_back(colorVkFormat(target.format));
+                    if (!depthOnly(draw))
+                        formats.push_back(colorVkFormat(draw.colorFormat));
+                    for (const auto format: unwritten)
+                        formats.push_back(VkFormat(format));
+                    return pipelinePass(draw, formats);
                 }
                 static unsigned cullKey(const RasterDraw &draw)
                 {
@@ -5723,8 +6013,24 @@ void main() {{
                     }
                     auto operator<=>(const ResourceKey &) const = default;
             };
-            SpirvCompiler compiler{SpirvCompiler::defaultCacheDirectory()};
+            SpirvCompiler compiler{SpirvCompiler::defaultCacheDirectory()}; // creates the directory `notes` writes to
+            std::shared_ptr<RecipeNotes> notes = sessionExecutable().empty() ? nullptr : std::make_shared<RecipeNotes>(sessionExecutable());
             std::shared_ptr<Context> context;
+            Context &readyContext()
+            {
+                if (!context) {
+                    auto created = std::make_shared<Context>();
+                    created->initialize();
+                    created->notes = notes;
+                    context = std::move(created);
+                }
+                return *context;
+            }
+            static std::string &sessionExecutable()
+            {
+                static std::string path;
+                return path;
+            }
             std::shared_ptr<DirectRenderer> direct; // destroyed before the context it shares
             // Records direct draws off the replay thread (WEMU_NATIVE_RECORD_THREAD=0 records inline).
             std::shared_ptr<RecordQueue> recorder;
@@ -5786,6 +6092,116 @@ void main() {{
         m_impl->directDraws = directDraws;
     }
     VulkanRasterBackend::~VulkanRasterBackend() = default;
+    void VulkanRasterBackend::recordRecipesOf(const std::string &executable) { Impl::sessionExecutable() = executable; }
+
+    VulkanRasterBackend::Prepared VulkanRasterBackend::prepare(const ShaderRecipes &recipes, unsigned threads,
+                                                               const std::function<bool(std::size_t, std::size_t)> &progress)
+    {
+        auto &context = m_impl->readyContext();
+        if (!m_impl->direct)
+            m_impl->direct = std::make_shared<DirectRenderer>(m_impl->context);
+        if (!m_impl->streamOutput) {
+            auto resources = std::make_unique<StreamOutResources>(m_impl->context);
+            resources->initialize();
+            m_impl->streamOutput = std::move(resources);
+        }
+        // Pipelines share shaders: the first thread that needs one lowers it, the others wait for it.
+        struct Module {
+                const ModuleRecipe *recipe{};
+                std::once_flag once;
+                std::shared_ptr<const SpirvModule> spirv; // null: this build does not translate it
+                std::vector<std::uint32_t> bindings; // of its textures
+        };
+        std::unordered_map<std::uint64_t, Module> modules;
+        for (const auto &[name, recipe]: recipes.modules())
+            modules[name].recipe = &recipe;
+        const auto moduleOf = [&](std::uint64_t name) -> const Module * {
+            const auto found = modules.find(name);
+            if (found == modules.end())
+                return nullptr;
+            auto &module = found->second;
+            std::call_once(module.once, [&] {
+                std::string patched;
+                std::string_view source = assembledVertexSource;
+                Latte::FragmentShader shader;
+                if (module.recipe->lowering) {
+                    shader = Latte::lowerAgain(*module.recipe->lowering);
+                    if (!shader)
+                        return;
+                    for (const auto &texture: shader.textures)
+                        module.bindings.push_back(texture.binding + (module.recipe->stage == ShaderStage::Vertex ? 17 : 0));
+                    source = module.recipe->stage == ShaderStage::Fragment ? variantSource(shader, module.recipe->variant, patched)
+                             : module.recipe->stage == ShaderStage::Vertex ? samplerSource(shader, patched)
+                                                                           : std::string_view(shader.source);
+                }
+                if (source.empty())
+                    return;
+                if (auto spirv = m_impl->compiler.compile(module.recipe->stage, source); *spirv)
+                    module.spirv = std::move(spirv);
+            });
+            return module.spirv ? &module : nullptr;
+        };
+        const auto build = [&](const PipelineRecipe &recipe) {
+            const auto *vertex = moduleOf(recipe.vertex);
+            if (!vertex)
+                return false;
+            if (vertex->recipe->stage == ShaderStage::Compute) {
+                vkDestroyPipeline(context.device, m_impl->streamOutput->createPipeline(*vertex->spirv), nullptr);
+                return true;
+            }
+            const auto *fragment = moduleOf(recipe.fragment);
+            auto key = Context::PipelineKey::fromStateWords(recipe.state);
+            if (!fragment || !key)
+                return false;
+            key->vertex = vertex->spirv->id;
+            key->fragment = fragment->spirv->id;
+            // The recipe may come from a build that translated these shaders with other textures.
+            auto bindings = fragment->bindings;
+            bindings.insert(bindings.end(), vertex->bindings.begin(), vertex->bindings.end());
+            if (!std::ranges::is_permutation(bindings, key->bindings))
+                key->bindings = std::move(bindings);
+            const Context::PipelineState state(*key, vertex->recipe->lowering != nullptr);
+            context.destroyBundle(context.buildPipeline(*key, *vertex->spirv, *fragment->spirv, state.draw, key->bindings,
+                                                        m_impl->direct->recipePass(state.draw, state.fused, key->unwritten), state.fused));
+            return true;
+        };
+        const auto &pipelines = recipes.pipelines();
+        std::atomic<std::size_t> next{}, done{}, failed{};
+        std::atomic<bool> stopping{};
+        std::mutex mutex;
+        std::condition_variable advanced;
+        unsigned running = std::clamp(threads, 1u, 64u);
+        std::vector<std::thread> workers;
+        for (unsigned i = running; i; --i)
+            workers.emplace_back([&] {
+                while (!stopping) {
+                    const auto index = next.fetch_add(1);
+                    if (index >= pipelines.size())
+                        break;
+                    bool built = false;
+                    try {
+                        built = build(pipelines[index]);
+                    } catch (const std::exception &error) {
+                        Utils::Log::error("[PREPARE] pipeline {}: {}", index, error.what());
+                    }
+                    failed += !built;
+                    ++done;
+                }
+                const std::lock_guard lock(mutex);
+                --running;
+                advanced.notify_all();
+            });
+        for (std::unique_lock lock(mutex); running;) {
+            advanced.wait_for(lock, std::chrono::milliseconds(100));
+            lock.unlock();
+            if (!progress(done, pipelines.size()))
+                stopping = true;
+            lock.lock();
+        }
+        for (auto &worker: workers)
+            worker.join();
+        return {pipelines.size(), done, failed, std::size_t(context.storedPipelineHits)};
+    }
     const std::string &VulkanRasterBackend::lastError() const noexcept { return m_impl->error; }
     std::uint64_t VulkanRasterBackend::completedDraws() const noexcept { return m_impl->completed; }
     std::uint64_t VulkanRasterBackend::reusedDraws() const noexcept { return m_impl->resourceHits; }
@@ -5961,11 +6377,7 @@ void main() {{
         const auto module = m_impl->compiler.compile(ShaderStage::Compute, draw.shader.source);
         if (!*module)
             return reject(module->error);
-        if (!m_impl->context) {
-            auto context = std::make_shared<Context>();
-            context->initialize();
-            m_impl->context = std::move(context);
-        }
+        m_impl->readyContext();
         if (!m_impl->context->computeQueue)
             return reject("Graphics queue does not support compute");
         VkPhysicalDeviceProperties properties{};
@@ -6233,52 +6645,6 @@ void main() {{
             if (privateBytes > (128ull << 20) || textureBytes > (256ull << 20))
                 return reject("Texture upload budget exceeded");
         }
-        static constexpr auto vertexSource = R"(#version 450
-layout(location=0) in vec2 position;
-layout(location=1) in vec4 attributes[16];
-layout(location=17) in vec2 depthAndW;
-layout(location=0) out vec4 fragmentInput0;
-layout(location=1) out vec4 fragmentInput1;
-layout(location=2) out vec4 fragmentInput2;
-layout(location=3) out vec4 fragmentInput3;
-layout(location=4) out vec4 fragmentInput4;
-layout(location=5) out vec4 fragmentInput5;
-layout(location=6) out vec4 fragmentInput6;
-layout(location=7) out vec4 fragmentInput7;
-layout(location=8) out vec4 fragmentInput8;
-layout(location=9) out vec4 fragmentInput9;
-layout(location=10) out vec4 fragmentInput10;
-layout(location=11) out vec4 fragmentInput11;
-layout(location=12) out vec4 fragmentInput12;
-layout(location=13) out vec4 fragmentInput13;
-layout(location=14) out vec4 fragmentInput14;
-layout(location=15) out vec4 fragmentInput15;
-layout(location=16) noperspective out float windowDepth;
-invariant gl_Position; precise gl_Position;
-layout(push_constant) uniform Viewport { vec2 scale; float depthEnabled; } viewport;
-void main() {
-    gl_PointSize=1.0;
-    float w=1.0/depthAndW.y;
-    gl_Position=vec4((position*viewport.scale-vec2(1.0))*w,viewport.depthEnabled!=0.0?depthAndW.x*w:0.0,w);
-    fragmentInput0=attributes[0];
-    fragmentInput1=attributes[1];
-    fragmentInput2=attributes[2];
-    fragmentInput3=attributes[3];
-    fragmentInput4=attributes[4];
-    fragmentInput5=attributes[5];
-    fragmentInput6=attributes[6];
-    fragmentInput7=attributes[7];
-    fragmentInput8=attributes[8];
-    fragmentInput9=attributes[9];
-    fragmentInput10=attributes[10];
-    fragmentInput11=attributes[11];
-    fragmentInput12=attributes[12];
-    fragmentInput13=attributes[13];
-    fragmentInput14=attributes[14];
-    fragmentInput15=attributes[15];
-    windowDepth=depthAndW.x;
-}
-)";
         static const bool timing = [] {
             const auto *value = std::getenv("WEMU_NATIVE_TIMING");
             return value && value[0] == '1';
@@ -6334,20 +6700,14 @@ void main() {
         // outcome is the same either way: only the modules cache fills in a different order.
         const auto vertexKey = vertexShader ? vertexShader->sourceHash ? mixKey(0x5653, vertexShader->sourceHash) : 0 : 0x5650;
         const auto buildVertex = [&]() -> std::shared_ptr<const SpirvModule> {
-            if (!vertexShader)
-                return m_impl->compiler.compileDeferred(ShaderStage::Vertex, vertexSource);
-            if (vertexShader->textures.empty())
-                return m_impl->compiler.compileDeferred(ShaderStage::Vertex, vertexShader->source);
-            // Vertex samplers follow the 16 pixel bindings.
-            auto patched = vertexShader->source;
-            for (const auto &binding: vertexShader->textures) {
-                const auto old = "binding=" + std::to_string(binding.binding) + ")";
-                const auto pos = patched.find(old);
-                if (pos == std::string::npos)
-                    return nullptr;
-                patched.replace(pos, old.size(), "binding=" + std::to_string(binding.binding + 17) + ")");
-            }
-            return m_impl->compiler.compileDeferred(ShaderStage::Vertex, patched);
+            std::string patched;
+            const auto source = vertexShader ? samplerSource(*vertexShader, patched) : assembledVertexSource;
+            if (source.empty())
+                return nullptr;
+            const auto module = m_impl->compiler.compileDeferred(ShaderStage::Vertex, source);
+            if (m_impl->notes && *module && (!vertexShader || vertexShader->recipe))
+                m_impl->notes->module(module->id, {ShaderStage::Vertex, vertexShader ? vertexShader->recipe : nullptr, {}});
+            return module;
         };
         std::shared_ptr<const SpirvModule> vertex;
         if (const auto found = vertexKey ? m_impl->modules.find(vertexKey) : m_impl->modules.end(); found != m_impl->modules.end())
@@ -6363,82 +6723,23 @@ void main() {
         // Few draws bind a border the host sampler cannot express. The others compile without
         // that path, instead of testing for it at every texture sample.
         const bool programmableBorder = std::any_of(shaderBorder.begin(), shaderBorder.begin() + 18, [](bool used) { return used; });
-        const auto fragmentVariant = unsigned(biasedDepth) | (quantizedDepth ? draw.depth.format == DepthFormat::UNorm16 ? 2u : 4u : 0u) |
-                                     (alphaTested ? (draw.alphaTest.function + 1) << 3 : 0u) | (programmableBorder ? 1u << 7 : 0u);
-        const auto alphaKey = alphaTested ? std::bit_cast<std::uint32_t>(draw.alphaTest.reference) : 0u;
+        const FragmentVariant variant{.biasedDepth = biasedDepth,
+                                      .fixedDepthBits = !quantizedDepth                             ? 0u
+                                                        : draw.depth.format == DepthFormat::UNorm16 ? 16u
+                                                                                                    : 24u,
+                                      .alphaFunction = alphaTested ? draw.alphaTest.function : 7u,
+                                      .alphaReference = alphaTested ? std::bit_cast<std::uint32_t>(draw.alphaTest.reference) : 0u,
+                                      .programmableBorder = programmableBorder};
+        const auto fragmentVariant = unsigned(biasedDepth) | variant.fixedDepthBits << 2 | variant.alphaFunction << 8 | unsigned(programmableBorder) << 1;
         const auto buildFragment = [&](const Latte::FragmentShader &shader) {
-            std::string_view fragmentView = shader.source;
-            std::string fragmentSource;
-            if (alphaTested) {
-                // The fixed-function alpha test runs on the exported color before any write.
-                constexpr const char *compare[]{"false", "<", "==", "<=", ">", "!=", ">="};
-                const auto reference = std::format("uintBitsToFloat({}u)", std::bit_cast<std::uint32_t>(draw.alphaTest.reference));
-                const auto test = draw.alphaTest.function == 0
-                                          ? std::string("if(wroteOutput) discard;\n")
-                                          : std::format("if(wroteOutput&&!(exportAlpha{}{})) discard;\n", compare[draw.alphaTest.function], reference);
-                fragmentSource = shader.source;
-                if (const auto end = fragmentSource.rfind("if(!wroteOutput||killed) discard;"); end != std::string::npos)
-                    fragmentSource.insert(end, test);
-                fragmentView = fragmentSource;
-            }
-            if (!programmableBorder && std::ranges::any_of(shader.textures, &Latte::TextureBinding::borderSample)) {
-                if (fragmentSource.empty())
-                    fragmentSource = shader.source;
-                for (const auto &texture: shader.textures) {
-                    const auto test = std::format("if(u.sampling[{}].w<0.0)", texture.binding - 1);
-                    for (auto at = fragmentSource.find(test); at != std::string::npos; at = fragmentSource.find(test, at))
-                        fragmentSource.replace(at, test.size(), "if(false)");
-                }
-                fragmentView = fragmentSource;
-            }
-            if (biasedDepth) {
-                if (fragmentSource.empty())
-                    fragmentSource = shader.source;
-                fragmentSource.insert(fragmentSource.find('\n') + 1,
-                                      "layout(push_constant) uniform Bias { layout(offset=112) vec4 value; } bias;\n"
-                                      "float biasedDepth() { float slope=max(abs(dFdx(gl_FragCoord.z)),abs(dFdy(gl_FragCoord.z))); "
-                                      "float b=bias.value.x+bias.value.y*slope; "
-                                      "if(bias.value.z>0.0) b=min(b,bias.value.z); else if(bias.value.z<0.0) b=max(b,bias.value.z); "
-                                      "return clamp(gl_FragCoord.z+b,0.0,1.0); }\n");
-                const auto initial = fragmentSource.find("gl_FragDepth=gl_FragCoord.z;");
-                if (initial != std::string::npos)
-                    fragmentSource.replace(initial, std::string("gl_FragDepth=gl_FragCoord.z;").size(), "gl_FragDepth=biasedDepth();");
-                else
-                    fragmentSource.insert(fragmentSource.find("void main() {") + std::string("void main() {").size(),
-                                          "\ngl_FragDepth=biasedDepth();\n");
-                fragmentView = fragmentSource;
-            }
-            if (quantizedDepth) {
-                // Direct draws store fixed-point depth from the fragment shader instead of the bundle
-                // quantization pass (three full-surface copies per draw). Rounding matches that pass;
-                // the depth test then compares quantized incoming values, as fixed-point hardware does.
-                if (fragmentSource.empty())
-                    fragmentSource = shader.source;
-                const bool writesDepth = fragmentSource.find("gl_FragDepth=") != std::string::npos;
-                const auto maximum = draw.depth.format == DepthFormat::UNorm16 ? "65535u" : "16777215u";
-                fragmentSource.insert(fragmentSource.find('\n') + 1, std::format(R"(float wemuQuantizedDepth(float depth) {{
-    const uint maximum={0};
-    float value=clamp(depth,0.0,1.0);
-    float scaled=value*float(maximum+1u);
-    uint integer=uint(int(scaled)+int(floor(fract(scaled)-value+0.5)));
-    if(integer==0u) return 0.0;
-    if(integer>=maximum) return 1.0;
-    uint leading=uint(findMSB(integer));
-    uint t=integer<<(23u-leading);
-    uint significand=t+(maximum==65535u ? (t+32767u)/65535u : 1u);
-    uint exponent=leading+(maximum==65535u ? 111u : 103u);
-    return uintBitsToFloat((exponent<<23)|(significand&0x7fffffu));
-}}
-)",
-                                                                                 maximum));
-                fragmentSource.insert(fragmentSource.rfind('}'),
-                                      std::format("gl_FragDepth=wemuQuantizedDepth({});\n", writesDepth ? "gl_FragDepth" : "gl_FragCoord.z"));
-                fragmentView = fragmentSource;
-            }
-            return m_impl->compiler.compileDeferred(ShaderStage::Fragment, fragmentView);
+            std::string patched;
+            const auto module = m_impl->compiler.compileDeferred(ShaderStage::Fragment, variantSource(shader, variant, patched));
+            if (m_impl->notes && *module)
+                m_impl->notes->module(module->id, {ShaderStage::Fragment, shader.recipe, variant});
+            return module;
         };
         const auto fragmentModule = [&](const Latte::FragmentShader &shader) {
-            return cachedModule(shader.sourceHash ? mixKey(mixKey(mixKey(0x4653, shader.sourceHash), fragmentVariant), alphaKey) : 0,
+            return cachedModule(shader.sourceHash ? mixKey(mixKey(mixKey(0x4653, shader.sourceHash), fragmentVariant), variant.alphaReference) : 0,
                                 [&] { return buildFragment(shader); });
         };
         const auto fragment = fragmentModule(draw.shader);
@@ -6466,11 +6767,7 @@ void main() {
             return std::nullopt;
         }
         const auto t1 = std::chrono::steady_clock::now();
-        if (!m_impl->context) {
-            auto context = std::make_shared<Context>();
-            context->initialize();
-            m_impl->context = std::move(context);
-        }
+        m_impl->readyContext();
         const auto t2 = std::chrono::steady_clock::now();
         if (draw.depthBias.enabled &&
             (!std::isfinite(draw.depthBias.constant) || !std::isfinite(draw.depthBias.slope) || !std::isfinite(draw.depthBias.clamp) ||

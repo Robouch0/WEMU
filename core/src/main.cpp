@@ -27,6 +27,8 @@
 #include "cpu/interpreter/Interpreter.hpp"
 #include "cpu/memory/Memory.hpp"
 #include "gfx/PipelineBlobStore.hpp"
+#include "gfx/ShaderPreparation.hpp"
+#include "gfx/VulkanRasterBackend.hpp"
 #ifdef __APPLE__
     #include "gfx/PipelineCacheStore.hpp"
 #endif
@@ -106,9 +108,12 @@ int main(const int ac, char const *const *av)
     // Before any thread or Vulkan instance exists: the driver reads it once, and setenv is not
     // safe while other threads read the environment.
     Core::Gfx::PipelineBlobStore::configureDriverCache();
+    if (ac >= 3 && std::string_view(av[1]) == "--shader-states")
+        return Core::Gfx::ShaderPreparation::printStates(ac - 2, av + 2);
+    const bool preparation = ac == 3 && std::string_view(av[1]) == "--prepare-shaders";
     const bool guiSession = (ac == 3 || ac == 5) && std::string(av[1]) == "--gui-session";
     const bool windowChannel = guiSession && ac == 5 && std::string(av[3]) == "--window-channel";
-    if (ac != 2 && (!guiSession || (ac == 5 && !windowChannel))) {
+    if (ac != 2 && !preparation && (!guiSession || (ac == 5 && !windowChannel))) {
         std::cerr << "Invalid arguments." << std::endl;
         return ERROR_VALUE;
     }
@@ -124,10 +129,14 @@ int main(const int ac, char const *const *av)
         if (windowChannel)
             throw std::runtime_error("This core was built without the Qt desktop transport");
 #endif
-        const char *executable = av[guiSession ? 2 : 1];
+        const char *executable = av[guiSession || preparation ? 2 : 1];
+        const auto canonicalExecutable = std::filesystem::weakly_canonical(executable).string();
 #ifdef __APPLE__
-        Core::Gfx::PipelineCacheStore::selectExecutable(std::filesystem::weakly_canonical(executable).string());
+        Core::Gfx::PipelineCacheStore::selectExecutable(canonicalExecutable);
 #endif
+        if (preparation)
+            return Core::Gfx::ShaderPreparation::prepare(canonicalExecutable);
+        Core::Gfx::VulkanRasterBackend::recordRecipesOf(canonicalExecutable);
         Core::Loader loader(executable);
         const auto codeAddressRange = loader.codeAddressRange;
         const auto dataAddressRange = loader.dataAddressRange;

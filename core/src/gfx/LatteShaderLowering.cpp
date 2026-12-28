@@ -1782,11 +1782,29 @@ vec3 cubeDirectionReference(vec3 coord) {
             result.sourceHash = std::hash<std::string_view>{}(result.source) | 1u;
         return result;
     }
+    namespace {
+        // Notes on a lowered shader what produced it.
+        FragmentShader described(FragmentShader shader, LoweringRecipe recipe, const Program &program, std::span<const TextureType> resourceTypes)
+        {
+            if (shader) {
+                recipe.words = program.words;
+                recipe.resourceTypes.assign(resourceTypes.begin(), resourceTypes.end());
+                shader.recipe = std::make_shared<const LoweringRecipe>(std::move(recipe));
+            }
+            return shader;
+        }
+    } // namespace
     FragmentShader lowerFragmentShader(const Program &program, std::span<const TextureType> resourceTypes, bool onlyColorZero, unsigned colorExport,
                                        unsigned positionRegister, unsigned frontFace, unsigned linearInputs)
     {
-        return lowerShader(program, resourceTypes, false, onlyColorZero, colorExport, 0, {}, nullptr, positionRegister, false, {}, frontFace,
-                           linearInputs);
+        LoweringRecipe recipe{.kind = LoweringRecipe::Kind::Fragment, .onlyColorZero = onlyColorZero};
+        recipe.colorExport = colorExport;
+        recipe.positionRegister = positionRegister;
+        recipe.frontFace = frontFace;
+        recipe.linearInputs = linearInputs;
+        return described(lowerShader(program, resourceTypes, false, onlyColorZero, colorExport, 0, {}, nullptr, positionRegister, false, {},
+                                     frontFace, linearInputs),
+                         std::move(recipe), program, resourceTypes);
     }
     FragmentShader lowerReferenceColor(const Program &program, std::span<const TextureType> resourceTypes, unsigned colorExport,
                                        unsigned positionRegister, unsigned frontFace, unsigned linearInputs)
@@ -1794,12 +1812,26 @@ vec3 cubeDirectionReference(vec3 coord) {
         // The CPU interpreter executes ALU clauses on active lanes and samples
         // implicit textures at base LOD. Retain all other validation, including
         // the prohibition on whole-quad mask updates and divergent LOD queries.
-        return lowerShader(program, resourceTypes, false, true, colorExport, 0, {}, nullptr, positionRegister, true, {}, frontFace, linearInputs);
+        LoweringRecipe recipe{.kind = LoweringRecipe::Kind::ReferenceColor};
+        recipe.colorExport = colorExport;
+        recipe.positionRegister = positionRegister;
+        recipe.frontFace = frontFace;
+        recipe.linearInputs = linearInputs;
+        return described(
+                lowerShader(program, resourceTypes, false, true, colorExport, 0, {}, nullptr, positionRegister, true, {}, frontFace, linearInputs),
+                std::move(recipe), program, resourceTypes);
     }
     FragmentShader lowerColorExports(const Program &program, std::span<const TextureType> resourceTypes, std::span<const unsigned> slots,
                                      unsigned positionRegister, bool scalarReference, unsigned frontFace, unsigned linearInputs)
     {
-        return lowerShader(program, resourceTypes, false, true, 0, 0, {}, nullptr, positionRegister, scalarReference, slots, frontFace, linearInputs);
+        LoweringRecipe recipe{.kind = LoweringRecipe::Kind::ColorExports, .scalarReference = scalarReference};
+        recipe.positionRegister = positionRegister;
+        recipe.frontFace = frontFace;
+        recipe.linearInputs = linearInputs;
+        recipe.slots.assign(slots.begin(), slots.end());
+        return described(
+                lowerShader(program, resourceTypes, false, true, 0, 0, {}, nullptr, positionRegister, scalarReference, slots, frontFace, linearInputs),
+                std::move(recipe), program, resourceTypes);
     }
     VertexShader withVertexIndexAttribute(const VertexShader &shader, unsigned slot)
     {
@@ -1821,11 +1853,39 @@ vec3 cubeDirectionReference(vec3 coord) {
             return result;
         }
         result.sourceHash = std::hash<std::string_view>{}(result.source) | 1u;
+        if (shader.recipe) {
+            auto recipe = *shader.recipe;
+            recipe.vertexIndexSlot = slot;
+            result.recipe = std::make_shared<const LoweringRecipe>(std::move(recipe));
+        }
         return result;
     }
     FragmentShader lowerStreamOutShader(const Program &program, const std::array<unsigned, 4> &strides, const UniformBufferWindows &bufferWindows)
     {
-        return lowerShader(program, {}, true, false, 0, 0, bufferWindows, &strides);
+        return described(lowerShader(program, {}, true, false, 0, 0, bufferWindows, &strides),
+                         {.kind = LoweringRecipe::Kind::StreamOut, .bufferWindows = bufferWindows, .strides = strides}, program, {});
+    }
+    FragmentShader lowerAgain(const LoweringRecipe &recipe)
+    {
+        const auto program = decodeProgram(recipe.words);
+        switch (recipe.kind) {
+            case LoweringRecipe::Kind::Fragment:
+                return lowerFragmentShader(*program, recipe.resourceTypes, recipe.onlyColorZero, recipe.colorExport, recipe.positionRegister,
+                                           recipe.frontFace, recipe.linearInputs);
+            case LoweringRecipe::Kind::ReferenceColor:
+                return lowerReferenceColor(*program, recipe.resourceTypes, recipe.colorExport, recipe.positionRegister, recipe.frontFace,
+                                           recipe.linearInputs);
+            case LoweringRecipe::Kind::ColorExports:
+                return lowerColorExports(*program, recipe.resourceTypes, recipe.slots, recipe.positionRegister, recipe.scalarReference,
+                                         recipe.frontFace, recipe.linearInputs);
+            case LoweringRecipe::Kind::Vertex: {
+                auto shader = lowerVertexShader(*program, recipe.resourceTypes, recipe.bufferWindow, recipe.bufferWindows);
+                return shader && recipe.vertexIndexSlot ? withVertexIndexAttribute(shader, *recipe.vertexIndexSlot) : shader;
+            }
+            case LoweringRecipe::Kind::StreamOut:
+                return lowerStreamOutShader(*program, recipe.strides, recipe.bufferWindows);
+        }
+        return {};
     }
     bool FragmentShaderCache::hasUnconditionalColorOnlyEffects(const std::vector<std::uint32_t> &words)
     {
@@ -1879,7 +1939,10 @@ vec3 cubeDirectionReference(vec3 coord) {
                                    const UniformBufferWindows &bufferWindows)
     {
         VertexShader shader;
-        static_cast<FragmentShader &>(shader) = lowerShader(program, resourceTypes, true, false, 0, bufferWindow, bufferWindows);
+        static_cast<FragmentShader &>(shader) =
+                described(lowerShader(program, resourceTypes, true, false, 0, bufferWindow, bufferWindows),
+                          {.kind = LoweringRecipe::Kind::Vertex, .bufferWindow = bufferWindow, .bufferWindows = bufferWindows}, program,
+                          resourceTypes);
         return shader;
     }
     std::shared_ptr<const VertexShader> VertexShaderCache::get(const std::vector<std::uint32_t> &words, unsigned bufferWindow,

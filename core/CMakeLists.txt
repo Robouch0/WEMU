@@ -133,6 +133,8 @@ add_library(core STATIC
         src/gfx/SpirvCompiler.cpp
         src/gfx/PipelineBlobStore.cpp
         src/gfx/PipelineCacheStore.cpp
+        src/gfx/ShaderRecipes.cpp
+        src/gfx/ShaderPreparation.cpp
         src/gfx/VulkanRasterBackend.cpp
         src/gfx/RasterWorkers.cpp
         src/hle/Fs.hpp
@@ -183,6 +185,18 @@ target_compile_features(core PUBLIC cxx_std_23)
 # Log level: 0=Trace 1=Debug 2=Info 3=Warning 4=Error 5=None (default: 4)
 set(WEMU_LOG_LEVEL "4" CACHE STRING "Compile-time log level (0=Trace, 1=Debug, 2=Info, 3=Warning, 4=Error, 5=None)")
 target_compile_definitions(core PUBLIC WEMU_LOG_LEVEL=${WEMU_LOG_LEVEL})
+
+# Names the code that turns guest shaders into host ones: shaders prepared by another version are
+# compiled again (see ShaderPreparation).
+set(shader_identity "")
+foreach(shader_source IN ITEMS LatteProgram.cpp LatteProgram.hpp LatteShaderLowering.cpp LatteShaderLowering.hpp SpirvCompiler.cpp
+        VulkanRasterBackend.cpp ShaderRecipes.cpp)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/${shader_source}")
+    file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/${shader_source}" shader_hash)
+    string(APPEND shader_identity "${shader_hash}")
+endforeach()
+string(SHA256 shader_fingerprint "${shader_identity}")
+set_property(SOURCE src/gfx/ShaderPreparation.cpp APPEND PROPERTY COMPILE_DEFINITIONS "WEMU_SHADER_FINGERPRINT=\"${shader_fingerprint}\"")
 
 if(ENABLE_COVERAGE)
     target_compile_options(core PRIVATE --coverage -O0 -g)

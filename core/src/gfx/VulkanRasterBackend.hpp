@@ -1,11 +1,15 @@
 #pragma once
 
+#include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 
 #include "gfx/RasterBackend.hpp"
 
 namespace Core::Gfx {
+    class ShaderRecipes;
+
     // Initial synchronous native path. Unsupported state returns to software.
     // Owns a headless Vulkan device; no presentation or game-specific behavior.
     class VulkanRasterBackend final : public RasterBackend {
@@ -14,6 +18,17 @@ namespace Core::Gfx {
             // DirectRenderer); false keeps every draw on the per-shape bundle path.
             explicit VulkanRasterBackend(bool retainTextures = true, bool lazyReadback = false, bool directDraws = true);
             ~VulkanRasterBackend() override;
+            // Backends created from now on note what they compile in the ShaderRecipes of this game.
+            // Called once at startup, with the canonical path of its executable.
+            static void recordRecipesOf(const std::string &executable);
+            struct Prepared {
+                    std::size_t total{}, done{}, failed{}; // pipelines; done counts the failed ones
+                    std::size_t stored{}; // whose shaders an earlier run had already compiled
+            };
+            // Compiles every pipeline of the recipes, so that a session finds them in the caches.
+            // `progress` is called about ten times a second with the pipelines done and their
+            // number; returning false stops once those being compiled are finished.
+            Prepared prepare(const ShaderRecipes &recipes, unsigned threads, const std::function<bool(std::size_t, std::size_t)> &progress);
             std::optional<RasterResult> render(const RasterDraw &draw) override;
             std::optional<RasterResult> renderDeferred(const RasterDraw &draw) override;
             bool supportsRenderedTextures() const override { return true; }
