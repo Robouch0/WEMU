@@ -538,23 +538,46 @@ namespace Core::Jit::Arm64 {
             if (updating)
                 storeGpr(1, i.ra);
         } else {
-            // Lane by lane, as the interpreter writes them; a code write in the first lane
-            // replays the whole instruction in the interpreter.
-            loadFpr(0, fpr(i.frt));
-            fcvtSFromD(0, 0);
-            fmovWFromS(0, 0);
-            const auto updateBase = [this, i] { storeGpr(1, i.ra); };
-            store(4, updating && i.psW ? std::function<void()>{updateBase} : std::function<void()>{}, true);
-            if (!i.psW) {
-                addImm12(false, 1, 1, 4);
-                loadFpr(0, ps1(i.frt));
+            const auto single = [this](const std::int32_t lane) {
+                loadFpr(0, lane);
                 fcvtSFromD(0, 0);
                 fmovWFromS(0, 0);
-                store(4, updating ? std::function<void()>{[this, i] {
-                          subImm12(false, 2, 1, 4);
-                          storeGpr(2, i.ra);
-                      }}
-                                  : std::function<void()>{});
+            };
+            const auto updateBase = [this, i] { storeGpr(1, i.ra); };
+            if (i.psW) {
+                single(fpr(i.frt));
+                store(4, updating ? std::function<void()>{updateBase} : std::function<void()>{}, true);
+            } else {
+                // Both lanes at once, ps0 in the high word.
+                Label &lanes = newLabel();
+                Label &stored = newLabel();
+                directPage(Reg::StorePages, lanes);
+                single(fpr(i.frt));
+                loadFpr(1, ps1(i.frt));
+                fcvtSFromD(1, 1);
+                fmovWFromS(5, 1);
+                orr(true, 0, 5, 0, Shift::LSL, 32);
+                storeAccess(8)(3, 1);
+                bind(stored);
+                if (updating)
+                    updateBase();
+                // Lane by lane, as the interpreter writes them, where stores are tracked; a code
+                // write in the first lane replays the whole instruction in the interpreter.
+                cold([this, &lanes, &stored, i, updating, single, index = m_index] {
+                    m_index = index;
+                    bind(lanes);
+                    single(fpr(i.frt));
+                    store(4, {}, true);
+                    addImm12(false, 1, 1, 4);
+                    single(ps1(i.frt));
+                    store(4, updating ? std::function<void()>{[this, i] {
+                              subImm12(false, 2, 1, 4);
+                              storeGpr(2, i.ra);
+                          }}
+                                      : std::function<void()>{});
+                    subImm12(false, 1, 1, 4);
+                    b(stored);
+                });
             }
         }
         rejoin(done);

@@ -146,12 +146,66 @@ TEST(MemoryTest, RejectsEmptyUnmappedAndOversizedHostRanges)
     EXPECT_EQ(std::as_const(memory).hostPtr(app, 16), memory.hostPtr(app, 16));
 }
 
+TEST(MemoryTest, DirectPagesLeadToTheSameBytesExceptAtRegionEnds)
+{
+    using Memory = Core::Memory;
+    constexpr unsigned page = 1u << Memory::kCodePageShift;
+    Memory memory(5 * page + 100);
+    const auto *loads = memory.directPages(), *stores = loads + Memory::kGuestPages;
+    ASSERT_NE(loads, nullptr);
+    const auto host = [](const auto *pages, std::uint32_t address) {
+        const auto bias = pages[address >> Memory::kCodePageShift].load();
+        return bias ? reinterpret_cast<const std::uint8_t *>(bias + address) : nullptr;
+    };
+    for (const auto &[base, pages]: {std::pair{app, 4u}, {Memory::STACK_BASE, Memory::STACK_SIZE / page - 1},
+                                     {Memory::OVERLAY_ARENA_BASE, Memory::OVERLAY_ARENA_SIZE / page - 1},
+                                     {Memory::LOCKED_CACHE_BASES[1], Memory::LOCKED_CACHE_SIZE / page - 1}}) {
+        SCOPED_TRACE(base);
+        for (const auto address: {base, base + 12, base + pages * page - 1}) {
+            EXPECT_EQ(host(loads, address), std::as_const(memory).hostPtr(address));
+            EXPECT_EQ(host(stores, address), std::as_const(memory).hostPtr(address));
+        }
+        // An access starting there may run past the region.
+        EXPECT_EQ(host(loads, base + pages * page), nullptr);
+        EXPECT_EQ(host(stores, base + pages * page), nullptr);
+        EXPECT_EQ(host(loads, base - 1), nullptr);
+    }
+}
+
+TEST(MemoryTest, DirectStoresAvoidCodeAndWatchedPages)
+{
+    using Memory = Core::Memory;
+    constexpr unsigned page = 1u << Memory::kCodePageShift;
+    Memory memory(200 * page);
+    memory.markCodePage(3 * page);
+    const auto *loads = memory.directPages(), *stores = loads + Memory::kGuestPages;
+    const auto refused = [&] {
+        std::vector<unsigned> pages;
+        for (unsigned p = 0; p < 199; ++p) {
+            EXPECT_NE(loads[(app >> Memory::kCodePageShift) + p].load(), 0u);
+            if (!stores[(app >> Memory::kCodePageShift) + p].load())
+                pages.push_back(p);
+        }
+        return pages;
+    };
+    // Each time with the page before, whose last bytes may start a store that runs into it.
+    EXPECT_EQ(refused(), (std::vector<unsigned>{2, 3}));
+    memory.markCodePage(0);
+    memory.markCodePage(64 * page);
+    memory.markCodePage(101 * page);
+    memory.watchWrites(app + 100 * page + 8, 4);
+    EXPECT_EQ(refused(), (std::vector<unsigned>{0, 2, 3, 63, 64, 99, 100, 101}));
+    memory.clearCodePages();
+    EXPECT_EQ(refused(), (std::vector<unsigned>{99, 100}));
+}
+
 // The replay thread starts watching pages while the CPU thread drops its decoded code.
 TEST(MemoryTest, WatchedPagesSurviveAConcurrentCodeReset)
 {
     using Memory = Core::Memory;
     constexpr unsigned page = 1u << Memory::kCodePageShift, pages = 256;
     Memory memory((pages + 2) * page);
+    const auto *stores = memory.directPages() + Memory::kGuestPages + (app >> Memory::kCodePageShift);
     for (unsigned p = 0; p < pages; ++p)
         memory.markCodePage(p * page);
     std::thread watcher([&] {
@@ -165,6 +219,7 @@ TEST(MemoryTest, WatchedPagesSurviveAConcurrentCodeReset)
     }
     watcher.join();
     for (unsigned p = 0; p < pages; p += 2) {
+        EXPECT_EQ(stores[p].load(), 0u) << p;
         const auto before = memory.writeGeneration(app + p * page, 1);
         memory.write<std::uint8_t>(app + p * page, 1);
         EXPECT_NE(memory.writeGeneration(app + p * page, 1), before) << p;

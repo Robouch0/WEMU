@@ -235,7 +235,11 @@ namespace Core::Jit {
                 const auto ramBias = reinterpret_cast<std::uintptr_t>(ram.data()) - Memory::ApplicationCode;
                 context.ramBias = reinterpret_cast<std::uint8_t *>(ramBias); // NOLINT(performance-no-int-to-ptr)
                 context.stackHost = cpu.m_memory.hostPtr(Memory::STACK_BASE, Memory::STACK_SIZE);
-                context.slowPages = cpu.m_memory.slowPages();
+                const auto *pages = cpu.m_memory.directPages();
+                if (!pages)
+                    return false;
+                context.loadPages = pages;
+                context.storePages = pages + Memory::kGuestPages;
                 context.lockedCache = cpu.m_memory.lockedCacheData();
                 context.overlayArena = cpu.m_memory.overlayArenaData();
                 layout.overlayArena = context.overlayArena != nullptr;

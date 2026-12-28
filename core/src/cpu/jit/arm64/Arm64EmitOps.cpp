@@ -620,35 +620,15 @@ namespace Core::Jit::Arm64 {
 
     void Emitter::multiple(const EncodedInstruction &i, const bool isStore)
     {
-        // lmw / stmw: registers RT..r31 from or to consecutive words. A range wholly in main RAM
-        // (and, for stores, outside code and watched pages) or on the stack moves inline; anything
-        // else runs the interpreter's handler, which also covers faults part-way through.
+        // lmw / stmw: registers RT..r31 from or to consecutive words, at most 128 bytes, so within a
+        // direct page or the start of the next one. Anything else runs the interpreter's handler,
+        // which also covers faults part-way through.
         const unsigned first = i.rt;
-        const unsigned bytes = (32 - first) * 4;
-        Label &body = newLabel();
-        Label &stack = newLabel();
         Label &handler = newLabel();
         Label &done = newLabel();
         effectiveAddress(i, false, false);
-        sub(false, 2, 1, Reg::App);
-        addImm12(true, 3, 2, bytes);
-        addImm12(true, 4, Reg::RamLimit, 8);
-        cmp(true, 3, 4);
-        b(HI, stack);
-        if (isStore) {
-            // At most 128 bytes: the first and last pages cover the range.
-            for (const unsigned end: {0u, bytes - 1}) {
-                addImm12(false, 3, 2, end);
-                lsr(false, 4, 3, Memory::kCodePageShift);
-                lsr(false, 5, 3, Memory::kCodePageShift + 6);
-                ldrX(3, 5, Reg::SlowPages, 5, true);
-                lsrv(true, 5, 5, 4);
-                tstImm(true, 5, 1);
-                b(NE, handler);
-            }
-        }
-        add(true, 8, Reg::Ram, 2);
-        bind(body);
+        directPage(isStore ? Reg::StorePages : Reg::LoadPages, handler);
+        addUxtw(8, 3, 1);
         for (unsigned r = first, offset = 0; r < 32; ++r, offset += 4) {
             if (isStore) {
                 loadGprMemory(0, r);
@@ -662,15 +642,7 @@ namespace Core::Jit::Arm64 {
             }
         }
         rejoin(done);
-        cold([this, &stack, &body, &handler, &done, bytes, instr = m_current, pc = m_pc, index = m_index] {
-            bind(stack);
-            mov32(3, Memory::STACK_BASE);
-            sub(false, 3, 1, 3);
-            addImm12(true, 4, 3, bytes);
-            cmpImm12(true, 4, Memory::STACK_SIZE >> 12, true);
-            b(HI, handler);
-            add(true, 8, Reg::Stack, 3);
-            b(body);
+        cold([this, &handler, &done, instr = m_current, pc = m_pc, index = m_index] {
             bind(handler);
             calloutCall(instr, pc, index);
             reload(done);

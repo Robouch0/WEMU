@@ -188,6 +188,7 @@ namespace Core {
                 if (page / 64 < m_codePages.size()) {
                     m_codePages[page / 64] |= std::uint64_t{1} << (page % 64);
                     m_slowPages[page / 64].fetch_or(std::uint64_t{1} << (page % 64), std::memory_order_relaxed);
+                    refuseDirectStores(page);
                 }
             }
             [[nodiscard]] bool isCodePage(const std::size_t offset) const noexcept
@@ -206,6 +207,8 @@ namespace Core {
                     // them watched before slow, so reading watchedPages last never loses one.
                     m_slowPages[i].fetch_and(~code, std::memory_order_seq_cst);
                     m_slowPages[i].fetch_or(m_tracking->watchedPages[i].load(std::memory_order_seq_cst), std::memory_order_seq_cst);
+                    for (auto bits = m_directPages ? code : 0; bits; bits &= bits - 1)
+                        allowDirectStores(i * 64 + static_cast<std::size_t>(std::countr_zero(bits)));
                 }
                 ++m_codeEpoch;
             }
@@ -224,6 +227,8 @@ namespace Core {
                     if ((m_tracking->watchedPages[word].load(std::memory_order_relaxed) & mask) != mask) {
                         m_tracking->watchedPages[word].fetch_or(mask, std::memory_order_seq_cst);
                         m_slowPages[word].fetch_or(mask, std::memory_order_seq_cst);
+                        for (auto bits = mask; bits; bits &= bits - 1)
+                            refuseDirectStores(word * 64 + static_cast<std::size_t>(std::countr_zero(bits)));
                     }
                 }
             }
@@ -265,6 +270,38 @@ namespace Core {
             // code bit is clear only needs its write counter advanced after the store.
             [[nodiscard]] const std::uint64_t *codePageBits() const noexcept { return m_codePages.data(); }
             [[nodiscard]] std::atomic<std::uint32_t> *pageWriteCounters() noexcept { return m_tracking->pageWrites.data(); }
+            // For generated code, one entry per 4 KiB page of the guest's address space: what to add to a
+            // guest address to get its host address, or 0 when the access must go through Memory. An
+            // entry also covers an access that runs into the next page. Loads use the first
+            // kGuestPages entries and stores the next ones, which are 0 as well on and just before slow
+            // pages. Built on first use, before the guest runs.
+            static constexpr std::size_t kGuestPages = std::size_t{1} << (32 - kCodePageShift);
+            [[nodiscard]] const std::atomic<std::uintptr_t> *directPages()
+            {
+                if (m_directPages)
+                    return m_directPages.get();
+                // Zeroed on demand: only the entries of mapped pages take memory.
+                m_directPages.reset(static_cast<std::atomic<std::uintptr_t> *>(std::calloc(2 * kGuestPages, sizeof(std::uintptr_t))));
+                if (!m_directPages)
+                    return nullptr;
+                const auto map = [this](const std::uint32_t base, const std::size_t bytes) {
+                    const auto *host = std::as_const(*this).hostPtr(base, bytes);
+                    // The last page is left out: an access running past the region must fault.
+                    for (std::size_t page = 0; host && (page + 2) << kCodePageShift <= bytes; ++page)
+                        for (const auto table: {std::size_t{0}, kGuestPages})
+                            m_directPages[table + (base >> kCodePageShift) + page].store(reinterpret_cast<std::uintptr_t>(host) - base,
+                                                                                         std::memory_order_relaxed);
+                };
+                map(m_virtAddress, m_memory.size());
+                map(STACK_BASE, m_stack.size());
+                map(OVERLAY_ARENA_BASE, OVERLAY_ARENA_SIZE);
+                for (const auto cache: LOCKED_CACHE_BASES)
+                    map(cache, LOCKED_CACHE_SIZE);
+                for (std::size_t page = 0; page << kCodePageShift < m_memory.size(); ++page)
+                    if (isSlow(page, std::memory_order_seq_cst))
+                        refuseDirectStores(page);
+                return m_directPages.get();
+            }
             // The cores' locked caches, LOCKED_CACHE_SIZE bytes each, back to back.
             [[nodiscard]] std::uint8_t *lockedCacheData() noexcept { return reinterpret_cast<std::uint8_t *>(m_lockedCache.data()); }
             // OVERLAY_ARENA_SIZE bytes no write tracking applies to; null when the host refused them.
@@ -390,11 +427,40 @@ namespace Core {
             [[nodiscard]] bool isSlowPage(const std::size_t offset) const noexcept
             {
                 const std::size_t page = offset >> kCodePageShift;
-                return m_slowPages[page / 64].load(std::memory_order_relaxed) >> (page % 64) & 1;
+                return isSlow(page, std::memory_order_relaxed);
+            }
+            [[nodiscard]] bool isSlow(const std::size_t page, const std::memory_order order) const noexcept
+            {
+                return m_slowPages[page / 64].load(order) >> (page % 64) & 1;
             }
             [[nodiscard]] bool isWatchedPage(const std::size_t page) const noexcept
             {
                 return m_tracking->watchedPages[page / 64].load(std::memory_order_relaxed) >> (page % 64) & 1;
+            }
+            // Stores starting on main-RAM page `page`, or running into it from the page before.
+            void refuseDirectStores(const std::size_t page) const noexcept
+            {
+                if (!m_directPages)
+                    return;
+                auto *entry = &m_directPages[kGuestPages + (m_virtAddress >> kCodePageShift) + page];
+                entry->store(0, std::memory_order_seq_cst);
+                if (page)
+                    entry[-1].store(0, std::memory_order_seq_cst);
+            }
+            // Undoes it for a page that no longer holds code, unless it or a neighbour is slow.
+            void allowDirectStores(const std::size_t page) const noexcept
+            {
+                const auto bias = reinterpret_cast<std::uintptr_t>(m_memory.data()) - m_virtAddress;
+                for (auto first = page ? page - 1 : page; first <= page; ++first) {
+                    const auto slow = [&] { return isSlow(first, std::memory_order_seq_cst) || isSlow(first + 1, std::memory_order_seq_cst); };
+                    if ((first + 2) << kCodePageShift > m_memory.size() || slow())
+                        continue;
+                    // Another thread may start watching the page meanwhile: check again after the store.
+                    auto &entry = m_directPages[kGuestPages + (m_virtAddress >> kCodePageShift) + first];
+                    entry.store(bias, std::memory_order_seq_cst);
+                    if (slow())
+                        entry.store(0, std::memory_order_seq_cst);
+                }
             }
             template<typename T>
             [[gnu::noinline]] T readOutsideRam(const std::uint32_t address) const
@@ -447,12 +513,13 @@ namespace Core {
             std::vector<char> m_dimport;
             std::vector<char> m_lockedCache;
             struct FreeDeleter {
-                    void operator()(char *ptr) const noexcept { std::free(ptr); }
+                    void operator()(void *ptr) const noexcept { std::free(ptr); }
             };
             std::unique_ptr<char, FreeDeleter> m_overlayArena;
             std::vector<std::uint64_t> m_codePages;
             std::unique_ptr<WriteTracking> m_tracking;
             std::atomic<std::uint64_t> *m_slowPages{};
+            std::unique_ptr<std::atomic<std::uintptr_t>[], FreeDeleter> m_directPages;
             bool m_codeWritten{false};
             std::uint64_t m_codeEpoch{1}; // blocks start at epoch 0, i.e. unvalidated
             std::size_t m_heapPtr = HEAP_BASE;

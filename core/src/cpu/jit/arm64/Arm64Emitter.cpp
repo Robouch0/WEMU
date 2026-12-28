@@ -340,9 +340,9 @@ namespace Core::Jit::Arm64 {
         ldrOffset(3, Reg::Ram, Reg::Ctx, CTX(ramBias));
         add(true, Reg::Ram, Reg::Ram, Reg::App); // host address of main RAM's first byte
         ldrOffset(3, Reg::Retired, Reg::Ctx, CTX(retired));
-        ldrOffset(3, Reg::SlowPages, Reg::Ctx, CTX(slowPages));
+        ldrOffset(3, Reg::StorePages, Reg::Ctx, CTX(storePages));
         mov64(Reg::Table, reinterpret_cast<std::uint64_t>(table));
-        ldrOffset(3, Reg::Stack, Reg::Ctx, CTX(stackHost));
+        ldrOffset(3, Reg::LoadPages, Reg::Ctx, CTX(loadPages));
         mov32(Reg::RamLimit, m_layout.ramBytes - 8);
         mov(false, 0, 1);
 
@@ -681,19 +681,15 @@ namespace Core::Jit::Arm64 {
         addImm12(true, 4, 3, bytes);
         cmpImm12(true, 4, Memory::STACK_SIZE >> 12, true);
         b(HI, miss);
-        access(Reg::Stack, 3);
+        ldrOffset(3, 4, Reg::Ctx, CTX(stackHost));
+        access(4, 3);
     }
 
-    void Emitter::stackFirst(const unsigned bytes, Label &done, const Access &access)
+    void Emitter::directPage(const A64::Reg pages, Label &miss)
     {
-        // Accesses based on r1 almost always hit the stack, which the main-RAM check sends out of
-        // line: test it first, inline.
-        if (!m_stackBased)
-            return;
-        Label &notStack = newLabel();
-        stackCheck(bytes, notStack, access);
-        b(done);
-        bind(notStack);
+        lsr(false, 3, 1, Memory::kCodePageShift);
+        ldrX(3, 3, pages, 3, true);
+        cbz(true, 3, miss);
     }
 
     void Emitter::overlayArena(const unsigned bytes, Label &miss, const Access &access)
@@ -835,6 +831,7 @@ namespace Core::Jit::Arm64 {
         Label done, notRam, notStack, notOverlay, helper;
         // A watched page without decoded code: store, then advance its write counter as
         // Memory::noteStore does. Code pages and page-crossing stores take the helper.
+        sub(false, 2, 1, Reg::App);
         cmp(false, 2, Reg::RamLimit);
         b(HI, notRam);
         lsr(false, 3, 2, pageShift);
@@ -883,11 +880,16 @@ namespace Core::Jit::Arm64 {
         Label &other = newLabel();
         Label &done = newLabel();
         const Access access = loadAccess(bytes, signExtend);
-        stackFirst(bytes, done, access);
-        sub(false, 2, 1, Reg::App);
-        cmp(false, 2, Reg::RamLimit);
-        b(HI, other);
-        access(Reg::Ram, 2);
+        if (m_stackBased) {
+            // The stack region or, for most threads, main RAM.
+            directPage(Reg::LoadPages, other);
+            access(3, 1);
+        } else {
+            sub(false, 2, 1, Reg::App);
+            cmp(false, 2, Reg::RamLimit);
+            b(HI, other);
+            access(Reg::Ram, 2);
+        }
         bind(done);
         cold([this, &other, &done, stub = m_stubs.load[loadStub(bytes, signExtend)], index = m_index] {
             bind(other);
@@ -899,28 +901,11 @@ namespace Core::Jit::Arm64 {
 
     void Emitter::store(const unsigned bytes, const std::function<void()> &tail, const bool replayOnCodeWrite)
     {
-        constexpr unsigned pageShift = Memory::kCodePageShift;
-        constexpr std::uint32_t pageMask = (1u << pageShift) - 1;
         Label &slow = newLabel();
         Label &done = newLabel();
-        const Access access = storeAccess(bytes);
-        stackFirst(bytes, done, access);
-        sub(false, 2, 1, Reg::App);
-        cmp(false, 2, Reg::RamLimit);
-        b(HI, slow);
-        // Code and watched pages need Memory's tracking; a store crossing a page takes the helper.
-        lsr(false, 3, 2, pageShift);
-        lsr(false, 4, 2, pageShift + 6);
-        ldrX(3, 4, Reg::SlowPages, 4, true);
-        lsrv(true, 4, 4, 3);
-        tstImm(true, 4, 1);
-        b(NE, slow); // TBNZ reaches only 32 KiB, the out-of-line code may be farther
-        if (bytes > 1) {
-            andImm(false, 4, 2, pageMask);
-            cmpImm12(false, 4, (1u << pageShift) - bytes);
-            b(HI, slow);
-        }
-        access(Reg::Ram, 2);
+        // Code and watched pages need Memory's tracking.
+        directPage(Reg::StorePages, slow);
+        storeAccess(bytes)(3, 1);
         bind(done);
         if (tail)
             tail();

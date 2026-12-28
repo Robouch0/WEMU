@@ -56,7 +56,7 @@ namespace Core::Jit::Arm64 {
             const std::uint8_t *exitBefore{}, *exitAfter{};
             // Accesses outside plain main RAM, reached by BL with the EA in w1, which they keep. Loads
             // (by width, then 16-bit sign-extended) leave the value in x0 and EQ, or NE when unmapped.
-            // Stores take x0 and w2 = EA - ApplicationCode and leave EQ, or NE with storeSlow's status in w0.
+            // Stores take x0 and leave EQ, or NE with storeSlow's status in w0.
             std::array<const std::uint8_t *, 5> load{};
             std::array<const std::uint8_t *, 4> store{};
     };
@@ -86,13 +86,14 @@ namespace Core::Jit::Arm64 {
     };
 
     // Register assignment while generated code runs (all callee-saved, kept across host calls):
-    //   x19 guest state (m_gpr - bias) x20 host address of main RAM   x21 retired - slice limit x22 slow-page bitmap
-    //   x23 Context*    x24 lookup table               x25 host address of the stack region
+    //   x19 guest state (m_gpr - bias) x20 host address of main RAM   x21 retired - slice limit
+    //   x22 Memory's direct pages for stores           x25 those for loads
+    //   x23 Context*    x24 lookup table
     //   x26 Memory::ApplicationCode                    x27 main RAM bytes - 8   x28 saved EA
     // w9 caches CR and w10-w15, w17 guest GPRs within a block (see GuestCache); w0-w8 and w16 are
     // scratch. x18 is reserved by the platform and never touched.
     namespace Reg {
-        constexpr A64::Reg State = 19, Ram = 20, Retired = 21, SlowPages = 22, Ctx = 23, Table = 24, Stack = 25, App = 26, RamLimit = 27,
+        constexpr A64::Reg State = 19, Ram = 20, Retired = 21, StorePages = 22, Ctx = 23, Table = 24, LoadPages = 25, App = 26, RamLimit = 27,
                            SavedEa = 28, Cr = 9, Tmp = 16;
     }
 
@@ -185,7 +186,7 @@ namespace Core::Jit::Arm64 {
             void load(unsigned bytes, bool signExtend);
             void store(unsigned bytes, const std::function<void()> &tail = {}, bool replayOnCodeWrite = false);
             void multiple(const EncodedInstruction &i, bool isStore);
-            void stackFirst(unsigned bytes, A64::Assembler::Label &done, const Access &access);
+            void directPage(A64::Reg pages, A64::Assembler::Label &miss); // x3 = host address - EA; clobbers nothing else
             void stackCheck(unsigned bytes, A64::Assembler::Label &miss, const Access &access); // w3 = stack offset
             void lockedCache(unsigned bytes, A64::Assembler::Label &miss, const Access &access);
             void overlayArena(unsigned bytes, A64::Assembler::Label &miss, const Access &access);

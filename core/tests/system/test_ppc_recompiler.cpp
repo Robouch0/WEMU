@@ -359,6 +359,46 @@ TEST_F(HostJitTest, RandomBlocksMatchInterpreter)
     }
 }
 
+TEST_F(HostJitTest, StoresIntoWatchedPagesAreCounted)
+{
+    // stw r3,0(r4); psq_st f1,8(r4),0,qr0; stfd f1,16(r4); stmw r30,24(r4); b +4
+    const std::array<std::uint32_t, 5> words{0x90640000, 0xF0240008, 0xD8240010, 0xBFC40018, 0x48000004};
+    if (!compile(words))
+        GTEST_SKIP();
+    constexpr unsigned page = 1u << Core::Memory::kCodePageShift, watched = app + 0x10 * page;
+    auto &memory = cpu->m_memory;
+    cpu->m_gqr[0] = 0;
+    cpu->m_gpr[3] = 0x12345678u;
+    cpu->m_fpr[1] = 1.5;
+    cpu->m_ps1[1] = -2.0;
+    memory.watchWrites(watched, page);
+    // On the page, then with each store in turn running into it from the page before.
+    for (const auto base: {watched, watched + 0x801, watched + page - 32, watched - 2, watched - 10, watched - 14, watched - 18, watched - 26, watched - 30}) {
+        SCOPED_TRACE(base);
+        const auto run = [&](bool interpreter) {
+            cpu->m_pc = 0;
+            cpu->m_gpr[4] = base;
+            for (unsigned i = 0; i < 32; ++i)
+                memory.write<std::uint8_t>(base + i, 0);
+            const auto before = *memory.writeGeneration(watched, page);
+            if (interpreter) {
+                EXPECT_EQ(cpu->runBlock(*block), words.size());
+            } else {
+                std::uint64_t retired = 0, lastStore = 0;
+                EXPECT_EQ(jit->run(retired, 1000, lastStore).reason, Core::Jit::ExitReason::LookupMiss);
+                EXPECT_EQ(retired, words.size());
+            }
+            EXPECT_NE(*memory.writeGeneration(watched, page), before);
+            std::vector<unsigned> bytes;
+            for (unsigned i = 0; i < 32; ++i)
+                bytes.push_back(memory.read<std::uint8_t>(base + i));
+            return bytes;
+        };
+        const auto expected = run(true);
+        EXPECT_EQ(run(false), expected);
+    }
+}
+
 TEST_F(HostJitTest, MemoryAccessesMatchInterpreterInEveryRegion)
 {
     using Memory = Core::Memory;
