@@ -72,6 +72,19 @@ The refresh-interval interpretation agrees with WUT's
 [60 FPS setup](https://github.com/devkitPro/wut/blob/master/libraries/libwhb/src/gfx.c)
 and Cemu's [GX2 interval state](https://github.com/cemu-project/Cemu/blob/main/src/Cafe/OS/libs/gx2/GX2_Misc.cpp).
 
+## The player's limit
+
+Some games advance a fixed step per rendered frame while asking for interval 1, so
+they run too fast on a host that renders more than they did on the console. The
+player may cap such a game at 30 or 60 FPS; nothing is capped by default and no
+title is recognized.
+
+The limit is a minimum swap interval (`HostPresenter::Action::MinimumSwapInterval`,
+2 for 30 FPS). A frame lasts `max(requested, minimum)` refreshes for the guest's
+clock and for the presentation alike, so timers and sound keep their speed. The
+guest still reads back the interval it asked for. The limit also holds when vertical
+sync is off.
+
 ## MK8 menu and projector follow-up
 
 Per-swap logging in the actual cup-selection/menu window, presents 1800–3240,

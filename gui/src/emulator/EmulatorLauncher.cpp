@@ -355,6 +355,7 @@ void EmulatorLauncher::readChannel()
                 m_connected = true;
                 sendCommand(quint32(Core::Gfx::HostPresenter::Action::AudioVolume), sessionVolume());
                 sendCommand(quint32(Core::Gfx::HostPresenter::Action::FrameLimit), m_frameLimit);
+                sendCommand(quint32(Core::Gfx::HostPresenter::Action::MinimumSwapInterval), m_minimumSwapInterval);
                 if (m_drcStreaming)
                     sendCommand(5, 1);
                 m_gamepadDirty = true;
@@ -588,6 +589,14 @@ void EmulatorLauncher::setFrameLimit(bool enabled)
         return;
     m_frameLimit = enabled;
     sendCommand(quint32(Core::Gfx::HostPresenter::Action::FrameLimit), enabled);
+}
+
+void EmulatorLauncher::setMinimumSwapInterval(quint32 refreshes)
+{
+    if (refreshes == m_minimumSwapInterval)
+        return;
+    m_minimumSwapInterval = refreshes;
+    sendCommand(quint32(Core::Gfx::HostPresenter::Action::MinimumSwapInterval), refreshes);
 }
 
 void EmulatorLauncher::sendButtons()

@@ -221,8 +221,9 @@ Session BotW 3 (28 décembre 2026, commits 013905a..2b5465f, comparée à 210223
 - leviers : lectures de texture « quad entier » traduites au lieu d'être refusées (20,4 → 23,2), code des
   écritures et de la pile réduit de 30 % par une table des pages (23,3 → 23,9) ;
 - vitesse de BotW : le jeu demande 60 Hz et avance ses minuteurs de 1/30 s par image. À 60 FPS il va donc
-  deux fois trop vite, et trop vite dès qu'il dépasse 30 FPS. Rien n'est corrigé : choix à faire par
-  l'utilisateur ;
+  deux fois trop vite, et trop vite dès qu'il dépasse 30 FPS. Le joueur peut limiter chaque jeu à 30 ou
+  60 FPS (fiche du jeu et menu pause, éteint par défaut) : à 30, BotW a la bonne vitesse. Des patchs de
+  vitesse externes ne viendront que quand BotW tiendra vraiment 60 FPS ;
 - goulots du village, en ms par image : CPU invité ~41 (un seul thread hôte pour les trois cœurs ; par cœur
   18,5 / 11,6 / 12,7), replay ~29 à 36 (profil plat, ~9 µs par draw, 3900 draws), GPU ~22 à 24. MoltenVK ne
   prend que ~3 ms, hors du chemin critique : un rendu Metal natif n'accélérerait rien aujourd'hui ;

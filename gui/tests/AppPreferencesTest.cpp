@@ -44,6 +44,26 @@ TEST(AppPreferencesTest, KeepsChangesAcrossInstances)
     EXPECT_FALSE(reloaded.gamePreviews());
 }
 
+TEST(AppPreferencesTest, FrameRateLimitsBelongToOneGame)
+{
+    QSettings().clear();
+    const QString game = "/games/The Game [Update] [0005000e]/code/U-King.rpx", other = "/games/other.rpx";
+    AppPreferences preferences;
+    EXPECT_EQ(preferences.frameRateLimit(game), 0);
+    preferences.cycleFrameRateLimit(game);
+    EXPECT_EQ(AppPreferences().frameRateLimit(game), 30);
+    EXPECT_EQ(preferences.frameRateLimit(other), 0);
+    preferences.cycleFrameRateLimit(game);
+    EXPECT_EQ(AppPreferences().frameRateLimit(game), 60);
+    preferences.cycleFrameRateLimit(game);
+    EXPECT_EQ(preferences.frameRateLimit(game), 0);
+    EXPECT_TRUE(preferences.frameRateLimits().isEmpty());
+    preferences.cycleFrameRateLimit({}); // no game selected
+    EXPECT_TRUE(preferences.frameRateLimits().isEmpty());
+    QSettings().setValue("display/frameRateLimits", QVariantMap{{game, 7}}); // edited by hand
+    EXPECT_EQ(preferences.frameRateLimit(game), 0);
+}
+
 TEST(AppPreferencesTest, ThemeDefaultsToLightBlue)
 {
     QSettings().clear();

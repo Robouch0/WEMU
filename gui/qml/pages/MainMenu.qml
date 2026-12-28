@@ -526,7 +526,7 @@ Rectangle {
                 soft: preparing
                 text: !preparing ? qsTr("Prepare shaders") : ShaderPreparer.stopping ? qsTr("Stopping…") : qsTr("Stop")
                 KeyNavigation.right: grid
-                KeyNavigation.down: logButton
+                KeyNavigation.down: limitButton
                 onClicked: {
                     if (preparing) ShaderPreparer.stop()
                     else ShaderPreparer.start(rpxPath)
@@ -568,6 +568,18 @@ Rectangle {
                 wrapMode: Text.WordWrap
             }
 
+            // For games that go too fast above the rate they were made for.
+            MenuButton {
+                id: limitButton
+                Layout.fillWidth: true
+                readonly property string rpxPath: page.selected ? page.selected.gameRpxPath : ""
+                text: qsTr("FPS limit: %1").arg(AppPreferences.frameRateLimits[rpxPath] ?? qsTr("None"))
+                KeyNavigation.right: grid
+                KeyNavigation.up: shaderButton
+                KeyNavigation.down: logButton
+                onClicked: AppPreferences.cycleFrameRateLimit(rpxPath)
+            }
+
             Text {
                 Layout.fillWidth: true
                 Layout.topMargin: Theme.space2
@@ -586,7 +598,7 @@ Rectangle {
                 visible: EmulatorLauncher.logPath !== ""
                 text: qsTr("Session log")
                 KeyNavigation.right: grid
-                KeyNavigation.up: shaderButton
+                KeyNavigation.up: limitButton
                 onClicked: EmulatorLauncher.openLog()
             }
 
@@ -661,7 +673,7 @@ Rectangle {
         Keys.onLeftPressed: {
             if (currentIndex % columns > 0) currentIndex--
             else if (shaderButton.enabled) shaderButton.forceActiveFocus()
-            else if (logButton.visible) logButton.forceActiveFocus()
+            else limitButton.forceActiveFocus()
         }
         Keys.onRightPressed: {
             if (currentIndex % columns < columns - 1 && currentIndex + 1 < count) currentIndex++

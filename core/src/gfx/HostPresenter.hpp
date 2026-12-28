@@ -32,7 +32,9 @@ namespace Core::Gfx {
     class HostPresenter {
         public:
             // FrameLimit 1 paces presents to the rate the guest asks for, 0 presents as fast as it can.
-            enum class Action : std::uint32_t { Pause = 1, Resume, Stop, Buttons, DrcStream, AudioVolume, FrameLimit };
+            // MinimumSwapInterval: 60 Hz refreshes each frame lasts at least, whatever the guest asks
+            // for and even without FrameLimit (2 caps it at 30 FPS). 0, the default, changes nothing.
+            enum class Action : std::uint32_t { Pause = 1, Resume, Stop, Buttons, DrcStream, AudioVolume, FrameLimit, MinimumSwapInterval };
             struct Command {
                     Action action{};
                     std::uint32_t value{};

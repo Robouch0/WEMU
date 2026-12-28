@@ -788,6 +788,8 @@ namespace {
     // present it through the Vulkan renderer, then start a fresh frame.
     void gx2_swap(Core::Interpreter &cpu)
     {
+        if (cpu.m_renderer)
+            cpu.m_scheduler.setMinimumSwapInterval(cpu.m_renderer->minimumSwapInterval());
         recordCmd(cpu, Core::Gfx::Gx2Cmd::SwapScanBuffers);
         auto &frameHost = hostReplayState();
         static const bool asyncReplay = [] {
@@ -1168,7 +1170,7 @@ namespace {
             if (drcShown && !drc.empty())
                 cpu.m_renderer->flip_drc(drc.data(), Core::Gfx::Gx2Replayer::kDrcWidth, Core::Gfx::Gx2Replayer::kDrcHeight);
             if (cpu.m_renderer)
-                cpu.m_renderer->flip_tv(tv.data(), Core::Gfx::Gx2Replayer::kWidth, Core::Gfx::Gx2Replayer::kHeight, cpu.m_scheduler.swapInterval());
+                cpu.m_renderer->flip_tv(tv.data(), Core::Gfx::Gx2Replayer::kWidth, Core::Gfx::Gx2Replayer::kHeight, cpu.m_scheduler.frameInterval());
         };
         // The previous frame is presented after this one is handed to the replay thread, which
         // then renders while the presentation sends it.

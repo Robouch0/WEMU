@@ -16,6 +16,8 @@ refreshes; it does not replace the saved folder.
 - **Resume**, **O**, **Escape**, **Menu** or a controller's **B** resumes the paused
   game. Each first cancels an open quit confirmation.
 - **Show FPS** enables or disables the display for the current game session.
+- **FPS limit for this game** (also in the library's game panel) caps this game at 30 or 60
+  FPS; the default is none. See [emulation-timing.md](emulation-timing.md#the-players-limit).
 - **Return to library** opens a confirmation. Cancel keeps the game paused;
   confirming stops the session and focuses the library carousel.
 

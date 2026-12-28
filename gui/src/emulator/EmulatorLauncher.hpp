@@ -24,6 +24,7 @@ class EmulatorLauncher : public QObject {
         Q_PROPERTY(double presentFps READ presentFps NOTIFY statisticsChanged)
         Q_PROPERTY(double movieFps READ movieFps NOTIFY statisticsChanged)
         Q_PROPERTY(QString gameTitle READ gameTitle NOTIFY sessionChanged)
+        Q_PROPERTY(QString gameRpxPath READ gameRpxPath NOTIFY sessionChanged)
         Q_PROPERTY(int audioVolume READ audioVolume WRITE setAudioVolume NOTIFY settingsChanged)
         Q_PROPERTY(int systemLanguage READ systemLanguage WRITE setSystemLanguage NOTIFY settingsChanged)
         Q_PROPERTY(int systemRegion READ systemRegion WRITE setSystemRegion NOTIFY settingsChanged)
@@ -72,6 +73,8 @@ class EmulatorLauncher : public QObject {
         void setDrcStreaming(bool enabled);
         // Whether the game runs at the rate it is made for, or as fast as it can.
         void setFrameLimit(bool enabled);
+        // The player's own limit for this game: 60 Hz refreshes a frame lasts at least, 0 for none.
+        void setMinimumSwapInterval(quint32 refreshes);
         // Host controllers, already mapped to VPAD bits and sticks by the active input profile: merged
         // with the keyboard and the phone. Buttons held when launching or pausing wait for a release.
         void setControllerInput(quint32 buttons, const std::array<float, 2> &leftStick, const std::array<float, 2> &rightStick);
@@ -131,6 +134,7 @@ class EmulatorLauncher : public QObject {
         PlayerControllers m_players{}, m_sentPlayers{};
         std::array<quint32, Core::Gfx::maxControllers> m_suppressedPlayerButtons{};
         bool m_gamepadDirty{}, m_drcStreaming{}, m_frameLimit{true};
+        quint32 m_minimumSwapInterval{};
         QTimer m_gamepadTimer;
         QSet<int> m_heldKeys, m_suppressedKeys;
         QString m_title, m_rpxPath;

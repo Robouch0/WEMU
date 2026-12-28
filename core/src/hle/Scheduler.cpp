@@ -350,8 +350,8 @@ namespace Core {
 
     void Scheduler::waitForSwap(Interpreter &cpu)
     {
-        if (m_swapInterval)
-            waitForFrame(cpu, Timing::swapTicks(m_swapInterval));
+        if (const auto interval = frameInterval())
+            waitForFrame(cpu, Timing::swapTicks(interval));
     }
 
     void Scheduler::advanceTicks(const std::uint64_t ticks)

@@ -46,6 +46,28 @@ void AppPreferences::setFrameGeneration(bool enabled)
     emit changed();
 }
 
+QVariantMap AppPreferences::frameRateLimits() const { return QSettings().value("display/frameRateLimits").toMap(); }
+
+int AppPreferences::frameRateLimit(const QString &rpxPath) const
+{
+    const int limit = frameRateLimits().value(rpxPath).toInt();
+    return limit == 30 || limit == 60 ? limit : 0;
+}
+
+void AppPreferences::cycleFrameRateLimit(const QString &rpxPath)
+{
+    if (rpxPath.isEmpty())
+        return;
+    auto limits = frameRateLimits();
+    switch (frameRateLimit(rpxPath)) {
+        case 0: limits.insert(rpxPath, 30); break;
+        case 30: limits.insert(rpxPath, 60); break;
+        default: limits.remove(rpxPath); break;
+    }
+    QSettings().setValue("display/frameRateLimits", limits);
+    emit changed();
+}
+
 QString AppPreferences::themeMode() const
 {
     const auto mode = QSettings().value("appearance/mode").toString();

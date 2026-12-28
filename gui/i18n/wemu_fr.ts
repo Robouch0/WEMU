@@ -40,6 +40,18 @@
 <context>
     <name>GameSessionView</name>
     <message>
+        <source>FPS limit for this game: %1</source>
+        <translation>Limite de FPS pour ce jeu : %1</translation>
+    </message>
+    <message>
+        <source>None</source>
+        <translation>Aucune</translation>
+    </message>
+    <message>
+        <source>Choose 30 for a game that runs too fast above 30 FPS. The other games keep their own setting.</source>
+        <translation>Choisissez 30 pour un jeu qui va trop vite au-dessus de 30 FPS. Les autres jeux gardent leur propre réglage.</translation>
+    </message>
+    <message>
         <location filename="../qml/pages/GameSessionView.qml" line="205"/>
         <source>GamePad connected · %1</source>
         <translation>GamePad connecté · %1</translation>
@@ -202,6 +214,14 @@
 </context>
 <context>
     <name>MainMenu</name>
+    <message>
+        <source>FPS limit: %1</source>
+        <translation>Limite de FPS : %1</translation>
+    </message>
+    <message>
+        <source>None</source>
+        <translation>Aucune</translation>
+    </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="43"/>
         <source>KB</source>

@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "cpu/interpreter/Registers.hpp"
+#include "utils/DisplayTiming.hpp"
 
 namespace Core {
     class Interpreter;
@@ -87,13 +89,15 @@ namespace Core {
             void waitForSwap(Interpreter &cpu);
             void setSwapInterval(std::uint32_t interval)
             {
-                if (interval < 20) {
-                    if (!m_swapInterval && interval)
-                        m_frameClockStarted = false;
-                    m_swapInterval = interval;
-                }
+                if (interval <= Timing::maximumSwapInterval)
+                    changeSwapIntervals(interval, m_minimumSwapInterval);
             }
             [[nodiscard]] std::uint32_t swapInterval() const { return m_swapInterval; }
+            // The player's frame rate limit: a frame lasts at least this many refreshes. The guest does
+            // not see it in swapInterval(), but its clock and the presentation both follow
+            // frameInterval(), so that timers and sound keep their speed.
+            void setMinimumSwapInterval(std::uint32_t interval) { changeSwapIntervals(m_swapInterval, interval); }
+            [[nodiscard]] std::uint32_t frameInterval() const { return std::max(m_swapInterval, m_minimumSwapInterval); }
 
             // OSMutex / OSFastMutex / spinlock backing: recursive, owner = OSThread handle, keyed
             // by the guest address of the lock object. mutexLock returns true when the lock is
@@ -165,7 +169,15 @@ namespace Core {
             std::uint64_t m_now{0};
             std::uint64_t m_lastFrameTick{0};
             bool m_frameClockStarted{false};
-            std::uint32_t m_swapInterval{1};
+            std::uint32_t m_swapInterval{1}, m_minimumSwapInterval{0};
+            void changeSwapIntervals(std::uint32_t requested, std::uint32_t minimum)
+            {
+                const bool waited = frameInterval() != 0;
+                m_swapInterval = requested;
+                m_minimumSwapInterval = minimum;
+                if (!waited && frameInterval())
+                    m_frameClockStarted = false;
+            }
             std::uint32_t m_mainHandle{0xEFF00000}; // synthetic handle for the implicit main thread
     };
 } // namespace Core

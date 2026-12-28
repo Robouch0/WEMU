@@ -1,6 +1,7 @@
 #pragma once
 #include <QObject>
 #include <QString>
+#include <QVariantMap>
 
 // Saved preferences for WEMU itself rather than for an emulated console.
 class AppPreferences : public QObject {
@@ -10,6 +11,8 @@ class AppPreferences : public QObject {
     Q_PROPERTY(bool verticalSync READ verticalSync WRITE setVerticalSync NOTIFY changed)
     Q_PROPERTY(bool upscaling READ upscaling WRITE setUpscaling NOTIFY changed)
     Q_PROPERTY(bool frameGeneration READ frameGeneration WRITE setFrameGeneration NOTIFY changed)
+    // Frame rate limit chosen for a game, by program path. Games without one are absent.
+    Q_PROPERTY(QVariantMap frameRateLimits READ frameRateLimits NOTIFY changed)
     Q_PROPERTY(QString themeMode READ themeMode WRITE setThemeMode NOTIFY changed)
     Q_PROPERTY(QString accentColor READ accentColor WRITE setAccentColor NOTIFY changed)
     Q_PROPERTY(bool rememberLastGame READ rememberLastGame WRITE setRememberLastGame NOTIFY changed)
@@ -30,6 +33,11 @@ public:
     void setUpscaling(bool enabled);
     [[nodiscard]] bool frameGeneration() const;
     void setFrameGeneration(bool enabled);
+    [[nodiscard]] QVariantMap frameRateLimits() const;
+    // FPS, or 0 for a game that keeps its own rate.
+    [[nodiscard]] int frameRateLimit(const QString &rpxPath) const;
+    // None, 30, 60, then none again.
+    Q_INVOKABLE void cycleFrameRateLimit(const QString &rpxPath);
     [[nodiscard]] QString themeMode() const;
     void setThemeMode(const QString &mode);
     [[nodiscard]] QString accentColor() const;

@@ -40,6 +40,18 @@
 <context>
     <name>GameSessionView</name>
     <message>
+        <source>FPS limit for this game: %1</source>
+        <translation>이 게임의 FPS 제한: %1</translation>
+    </message>
+    <message>
+        <source>None</source>
+        <translation>없음</translation>
+    </message>
+    <message>
+        <source>Choose 30 for a game that runs too fast above 30 FPS. The other games keep their own setting.</source>
+        <translation>30 FPS를 넘으면 너무 빨라지는 게임에는 30을 선택하세요. 다른 게임은 각자의 설정을 유지합니다.</translation>
+    </message>
+    <message>
         <location filename="../qml/pages/GameSessionView.qml" line="205"/>
         <source>GamePad connected · %1</source>
         <translation>GamePad 연결됨 · %1</translation>
@@ -202,6 +214,14 @@
 </context>
 <context>
     <name>MainMenu</name>
+    <message>
+        <source>FPS limit: %1</source>
+        <translation>FPS 제한: %1</translation>
+    </message>
+    <message>
+        <source>None</source>
+        <translation>없음</translation>
+    </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="43"/>
         <source>KB</source>

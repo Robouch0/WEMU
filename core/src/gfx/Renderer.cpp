@@ -245,9 +245,10 @@ void Renderer::pacePresentation(unsigned swapInterval)
     // Presents follow a fixed cadence: a frame that ran late lets the next ones present early
     // until they are back on schedule, so frames costing about one refresh each still average
     // the full rate. At most one refresh of delay is made up; longer stalls restart the cadence.
-    const auto target = std::chrono::duration_cast<Clock::duration>(Core::Timing::swapDuration(swapInterval));
+    const unsigned interval = std::max(m_frameLimit ? swapInterval : 0, m_minimumSwapInterval);
+    const auto target = std::chrono::duration_cast<Clock::duration>(Core::Timing::swapDuration(interval));
     const auto now = Clock::now();
-    if (unthrottled || !m_frameLimit || !m_pacingReady) {
+    if (unthrottled || !interval || !m_pacingReady) {
         m_lastFlip = now;
     } else {
         const auto deadline = m_lastFlip + target;
@@ -302,6 +303,9 @@ void Renderer::processHostCommands(std::chrono::milliseconds wait)
             case Action::FrameLimit:
                 m_frameLimit = command.value != 0;
                 Core::Audio::output().setFastForward(!m_frameLimit);
+                break;
+            case Action::MinimumSwapInterval:
+                m_minimumSwapInterval = std::min(command.value, Core::Timing::maximumSwapInterval);
                 break;
         }
     }

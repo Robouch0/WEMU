@@ -54,6 +54,8 @@ class Renderer {
         }
 
         void flip_tv(const std::uint8_t *rgbx, std::uint32_t w, std::uint32_t h, unsigned swapInterval = 1);
+        // See HostPresenter::Action::MinimumSwapInterval. The guest's clock has to follow it too.
+        [[nodiscard]] unsigned minimumSwapInterval() const { return m_minimumSwapInterval; }
         // GamePad screen. Forwarded only while the host streams it to a remote GamePad; never paces.
         void flip_drc(const std::uint8_t *rgbx, std::uint32_t w, std::uint32_t h);
         // True while a host consumer wants GamePad frames, so callers can skip building them.
@@ -301,6 +303,7 @@ class Renderer {
         std::uint32_t m_hostButtons{};
         bool m_drcWanted{};
         bool m_frameLimit{true};
+        unsigned m_minimumSwapInterval{};
         std::deque<std::uint32_t> m_hostButtonSamples;
         Core::UI::FrameRate m_presentRate, m_movieRate;
         std::vector<std::uint8_t> m_pauseBackground;

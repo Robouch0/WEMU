@@ -1304,6 +1304,33 @@ TEST_F(Gx2TimingTest, SwapIntervalUsesMatchingGuestAndHostFrameDurations)
     EXPECT_DOUBLE_EQ(Core::Timing::swapDuration(sch.swapInterval()).count(), 1.0 / 60);
 }
 
+TEST_F(Gx2TimingTest, APlayersLimitSlowsTheClockWithoutTheGuestSeeingIt)
+{
+    auto &sch = cpu->m_scheduler;
+    sch.waitForSwap(*cpu);
+    const auto step = [&] {
+        const auto before = sch.now();
+        sch.waitForSwap(*cpu);
+        return sch.now() - before;
+    };
+    sch.setMinimumSwapInterval(2);
+    EXPECT_EQ(step(), Core::Timing::swapTicks(2));
+    call("GX2GetSwapInterval");
+    EXPECT_EQ(cpu->m_gpr[3], 1u);
+    cpu->m_gpr[3] = 3; // slower than the limit already
+    call("GX2SetSwapInterval");
+    EXPECT_EQ(step(), Core::Timing::swapTicks(3));
+    sch.setMinimumSwapInterval(1);
+    cpu->m_gpr[3] = 1;
+    call("GX2SetSwapInterval");
+    EXPECT_EQ(step(), PERIOD);
+    cpu->m_gpr[3] = 0; // the guest does not wait: the limit still does
+    call("GX2SetSwapInterval");
+    EXPECT_EQ(step(), PERIOD);
+    sch.setMinimumSwapInterval(0);
+    EXPECT_EQ(step(), 0u);
+}
+
 TEST_F(Gx2TimingTest, DisabledSwapWaitDoesNotAdvanceClockAndReenablingReanchorsIt)
 {
     auto &sch = cpu->m_scheduler;

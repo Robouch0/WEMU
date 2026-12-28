@@ -32,6 +32,11 @@ Item {
                 text: qsTr("Vertical sync: %1").arg(onOff(AppPreferences.verticalSync)),
                 description: qsTr("Runs the game at its intended frame rate. Off, the frame rate is unlimited: a game may run faster than it should, and the image may tear."),
                 apply: () => AppPreferences.verticalSync = !AppPreferences.verticalSync
+            },
+            {
+                text: qsTr("FPS limit for this game: %1").arg(AppPreferences.frameRateLimits[EmulatorLauncher.gameRpxPath] ?? qsTr("None")),
+                description: qsTr("Choose 30 for a game that runs too fast above 30 FPS. The other games keep their own setting."),
+                apply: () => AppPreferences.cycleFrameRateLimit(EmulatorLauncher.gameRpxPath)
             }
         ]
         if (gameImage.upscalingAvailable)

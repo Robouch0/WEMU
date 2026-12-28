@@ -6,6 +6,7 @@
 namespace Core::Timing {
     inline constexpr std::uint64_t timeBaseHz = 248625000ull / 4;
     inline constexpr unsigned displayHz = 60;
+    inline constexpr std::uint32_t maximumSwapInterval = 19; // GX2SetSwapInterval ignores larger ones
 
     // GX2 interval counts display refreshes, not rendered frames. Zero disables
     // the swap wait; a 30 Hz title requests two refreshes per frame.

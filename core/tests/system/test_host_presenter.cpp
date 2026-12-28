@@ -75,7 +75,12 @@ TEST(HostPresenterTest, WithoutAFrameLimitPresentsDoNotWait)
     transport->commands = {{Action::FrameLimit, 0}};
     ASSERT_TRUE(renderer.poll_events());
     EXPECT_LT(elapsed(), std::chrono::milliseconds(40));
-    transport->commands = {{Action::FrameLimit, 1}};
+    // The player's own limit holds without the guest's.
+    transport->commands = {{Action::MinimumSwapInterval, 2}};
+    ASSERT_TRUE(renderer.poll_events());
+    EXPECT_EQ(renderer.minimumSwapInterval(), 2u);
+    EXPECT_GE(elapsed(), std::chrono::milliseconds(160));
+    transport->commands = {{Action::FrameLimit, 1}, {Action::MinimumSwapInterval, 0}};
     ASSERT_TRUE(renderer.poll_events());
     EXPECT_GE(elapsed(), std::chrono::milliseconds(80));
 }

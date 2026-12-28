@@ -152,8 +152,11 @@ int main(int argc, char *argv[])
     const auto applyFrameLimit = [&] {
         launcher.setFrameLimit(preferences.verticalSync());
         gameView->setFrameLimit(preferences.verticalSync());
+        const int limit = preferences.frameRateLimit(launcher.gameRpxPath());
+        launcher.setMinimumSwapInterval(limit ? quint32(60 / limit) : 0);
     };
     QObject::connect(&preferences, &AppPreferences::changed, gameView, applyFrameLimit);
+    QObject::connect(&launcher, &EmulatorLauncher::runningChanged, gameView, applyFrameLimit);
     applyFrameLimit();
     installSessionProbe(app, launcher, *gameView);
     const int result = app.exec();
