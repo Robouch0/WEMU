@@ -1843,7 +1843,9 @@ void main() {
                         vkFreeMemory(context->device, memory, nullptr);
                 }
         };
+        class DirectRenderer;
         struct NativeImage final : RasterImage {
+                enum class Aspect : std::uint8_t { Color, Depth, Stencil };
                 std::shared_ptr<ColorImage> storage;
                 std::uint64_t version;
                 unsigned pitch;
@@ -1852,6 +1854,23 @@ void main() {
                     storage(std::move(image)), version(storage->version), pitch(rowPitch), padding(std::move(rowPadding))
                 {
                 }
+                // An aspect of a direct image, which `owner` reads. `padding` holds that aspect's rows.
+                NativeImage(std::shared_ptr<DirectRenderer> owner, Aspect part, std::shared_ptr<ColorImage> image, unsigned rowPitch,
+                            std::shared_ptr<const std::vector<std::uint8_t>> rowPadding) :
+                    NativeImage(std::move(image), rowPitch, std::move(rowPadding))
+                {
+                    renderer = std::move(owner);
+                    aspect = part;
+                }
+                std::shared_ptr<DirectRenderer> renderer;
+                Aspect aspect{Aspect::Color};
+                [[nodiscard]] std::vector<std::uint8_t> read() const override;
+                [[nodiscard]] std::shared_ptr<StagedReadback> stage(bool encodeSrgb) const override;
+                [[nodiscard]] bool canScanOut() const override
+                {
+                    return renderer && aspect == Aspect::Color && storage->format == VK_FORMAT_R8G8B8A8_UNORM;
+                }
+                [[nodiscard]] std::vector<std::uint8_t> scanOut(const std::array<std::uint8_t, 256> *rgbTable) const override;
         };
 
         // The layers of a RenderedLayers list as direct draws use them: resident images at a fixed
@@ -1860,11 +1879,14 @@ void main() {
                 const Context *context{};
                 unsigned width{}, height{}, layers{}, pitch{};
                 VkFormat format{};
-                std::vector<std::shared_ptr<ColorImage>> images;
-                std::vector<std::uint64_t> versions;
-                std::vector<std::shared_ptr<const void>> owners; // images, or the readbacks holding `bytes`
-                std::vector<std::span<const std::uint8_t>> bytes;
-                std::vector<std::size_t> pitches; // of `bytes` rows
+                struct Entry {
+                        std::shared_ptr<ColorImage> image;
+                        std::uint64_t version{};
+                        std::shared_ptr<const void> owner; // the image, or the readback holding `bytes`
+                        std::span<const std::uint8_t> bytes;
+                        std::size_t pitch{}; // of `bytes` rows
+                };
+                std::vector<Entry> entries;
                 // Copies assembled from this set, one per view of it. Only used while recording.
                 struct Assembled {
                         VkComponentMapping components{};
@@ -1878,10 +1900,7 @@ void main() {
                 {
                     if (context != owner || width != w || height != h || layers != count || pitch != rowPitch || format != layerFormat)
                         return false;
-                    for (std::size_t i = 0; i < images.size(); ++i)
-                        if (images[i] && images[i]->version != versions[i])
-                            return false;
-                    return true;
+                    return std::ranges::none_of(entries, [](const Entry &entry) { return entry.image && entry.image->version != entry.version; });
                 }
         };
 
@@ -3587,6 +3606,7 @@ void main() {
         // upload buffer and descriptor sets from its pools. A segment is submitted every few dozen
         // draws, and always before bundle work or readbacks, so queue order follows replay order.
         class DirectRenderer : public std::enable_shared_from_this<DirectRenderer> {
+                friend NativeImage; // reads the images this renderer made
             public:
                 struct Inputs {
                         const RasterDraw &draw;
@@ -4186,12 +4206,9 @@ void main() {
                         if (draw.depth.write || draw.depth.stencil.test || draw.depth.stencil.clear || !depthInPlace) {
                             if (draw.depth.write || draw.depth.stencil.test || draw.depth.stencil.clear)
                                 ++depth->version;
-                            const auto padding = depthPadding(draw.depth);
                             result.depthReadback = std::make_shared<RasterReadback>(
-                                    draw.depth.target.size_bytes(),
-                                    [self = shared_from_this(), image = depth, width = draw.depth.width, height = draw.depth.height,
-                                     pitch = draw.depth.pitch, padding] { return self->read(image, true, width, height, pitch, padding); },
-                                    std::make_shared<NativeImage>(depth, draw.depth.pitch, padding));
+                                    draw.depth.target.size_bytes(), std::make_shared<NativeImage>(shared_from_this(), NativeImage::Aspect::Depth, depth,
+                                                                                                  draw.depth.pitch, depthPadding(draw.depth)));
                             if (stencilStorage(depth->format)) {
                                 auto stencilPadding = std::make_shared<std::vector<std::uint8_t>>();
                                 if (draw.depth.pitch > draw.depth.width && !draw.depth.stencil.target.empty())
@@ -4202,10 +4219,8 @@ void main() {
                                     }
                                 result.stencilReadback = std::make_shared<RasterReadback>(
                                         draw.depth.stencil.target.size(),
-                                        [self = shared_from_this(), image = depth, width = draw.depth.width, height = draw.depth.height,
-                                         pitch = draw.depth.pitch,
-                                         stencilPadding] { return self->read(image, true, width, height, pitch, stencilPadding, true); },
-                                        std::make_shared<NativeImage>(depth, draw.depth.pitch, nullptr));
+                                        std::make_shared<NativeImage>(shared_from_this(), NativeImage::Aspect::Stencil, depth, draw.depth.pitch,
+                                                                      std::move(stencilPadding)));
                             }
                         }
                     }
@@ -4227,7 +4242,7 @@ void main() {
                         ++image->version;
                         ++context.fusedColorPasses;
                         result.attachments.push_back(
-                                colorVersion(image, draw.width, draw.height, attachment.pitch, attachment.rendered->size(),
+                                colorVersion(image, attachment.pitch, attachment.rendered->size(),
                                              std::static_pointer_cast<const NativeImage>(attachment.rendered->image())->padding));
                     }
                     std::shared_ptr<const std::vector<std::uint8_t>> padding;
@@ -4242,28 +4257,15 @@ void main() {
                                         draw.target.data() + (std::size_t(y) * draw.pitch + draw.width) * elementBytes, rowBytes);
                         padding = std::move(snapshot);
                     }
-                    result.readback = colorVersion(color, draw.width, draw.height, draw.pitch, draw.target.size(), std::move(padding));
+                    result.readback = colorVersion(color, draw.pitch, draw.target.size(), std::move(padding));
                     return result;
                 }
                 // The ticket of a color image's current version.
-                std::shared_ptr<RasterReadback> colorVersion(const std::shared_ptr<ColorImage> &image, unsigned width, unsigned height,
-                                                             unsigned pitch, std::size_t bytes,
+                std::shared_ptr<RasterReadback> colorVersion(const std::shared_ptr<ColorImage> &image, unsigned pitch, std::size_t bytes,
                                                              std::shared_ptr<const std::vector<std::uint8_t>> padding)
                 {
-                    auto version = std::make_shared<RasterReadback>(
-                            bytes,
-                            [self = shared_from_this(), image, width, height, pitch, padding] {
-                                return self->read(image, false, width, height, pitch, padding);
-                            },
-                            std::make_shared<NativeImage>(image, pitch, padding));
-                    version->setStage([self = shared_from_this(), image, width, height, pitch](bool encodeSrgb) {
-                        return self->stage(image, width, height, pitch, encodeSrgb);
-                    });
-                    if (image->format == VK_FORMAT_R8G8B8A8_UNORM)
-                        version->setScanOut([self = shared_from_this(), image, width, height](const std::array<std::uint8_t, 256> *table) {
-                            return self->readScanOut(image, width, height, table);
-                        });
-                    return version;
+                    return std::make_shared<RasterReadback>(
+                            bytes, std::make_shared<NativeImage>(shared_from_this(), NativeImage::Aspect::Color, image, pitch, std::move(padding)));
                 }
 
                 void record(const QueuedDraw &queued)
@@ -4392,9 +4394,9 @@ void main() {
                         if (repeated)
                             continue;
                         bases[i] = takeAssembledBase(texture, assembled);
-                        for (std::size_t layer = 0; layer < texture.layerSet->bytes.size(); ++layer)
+                        for (std::size_t layer = 0; layer < texture.layerSet->entries.size(); ++layer)
                             if (!bases[i].keeps(layer))
-                                reserve(texture.layerSet->bytes[layer].size());
+                                reserve(texture.layerSet->entries[layer].bytes.size());
                     }
 
                     // A draw recording no transfer or layout change, into the attachments of the render
@@ -5038,6 +5040,7 @@ void main() {
                     for (auto &entry: targetImages)
                         if (entry.image.use_count() == 1 && entry.image->width == width && entry.image->height == height &&
                             entry.image->format == format) {
+                            std::atomic_thread_fence(std::memory_order_acquire); // after the last user, maybe on the record thread
                             // Segments retain every attachment until their completion fence has
                             // passed. Readback tickets and texture consumers also retain it, so an
                             // image owned only by this pool has no outstanding users.
@@ -5198,7 +5201,7 @@ void main() {
                 {
                     const auto *set = texture.layerSet.get();
                     const unsigned levels = set ? texture.renderedLevels : 1u;
-                    const unsigned layers = set ? unsigned(set->images.size()) / levels : 1u;
+                    const unsigned layers = set ? unsigned(set->entries.size()) / levels : 1u;
                     imageBarrier(command, scratch.image, VK_IMAGE_ASPECT_COLOR_BIT,
                                  base.image ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, layers);
@@ -5207,17 +5210,17 @@ void main() {
                             continue;
                         const unsigned level = entry / layers, layer = entry % layers;
                         const unsigned width = std::max(1u, texture.width >> level), height = std::max(1u, texture.height >> level);
-                        if (set && !set->images[entry]) {
-                            const auto [buffer, offset] = upload(set->bytes[entry]);
+                        if (set && !set->entries[entry].image) {
+                            const auto [buffer, offset] = upload(set->entries[entry].bytes);
                             VkBufferImageCopy copy{};
                             copy.bufferOffset = offset;
-                            copy.bufferRowLength = unsigned(set->pitches[entry] / imageElementBytes(texture.format));
+                            copy.bufferRowLength = unsigned(set->entries[entry].pitch / imageElementBytes(texture.format));
                             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
                             copy.imageExtent = {width, height, 1};
                             vkCmdCopyBufferToImage(command, buffer, scratch.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
                             continue;
                         }
-                        const auto &source = set ? *set->images[entry] : *texture.rendered;
+                        const auto &source = set ? *set->entries[entry].image : *texture.rendered;
                         if (nativeDepthFormat(source.format)) {
                             const VkDeviceSize bytes = VkDeviceSize(width) * height * sizeof(float);
                             if (scratchCapacity < bytes) {
@@ -5367,7 +5370,8 @@ void main() {
                     auto &entry = assembledTextures[assembledKey(texture)];
                     entry.sources.clear();
                     if (texture.layerSet)
-                        entry.sources.assign(texture.layerSet->owners.begin(), texture.layerSet->owners.end());
+                        for (const auto &layer: texture.layerSet->entries)
+                            entry.sources.push_back(layer.owner);
                     else
                         entry.sources.push_back(texture.rendered);
                     entry.image = image;
@@ -5381,7 +5385,7 @@ void main() {
                 AssembledBase takeAssembledBase(const DrawResources::Texture &texture, std::span<const std::shared_ptr<ScratchTexture>> inUse)
                 {
                     const auto key = assembledKey(texture);
-                    const auto count = texture.layerSet->images.size();
+                    const auto count = texture.layerSet->entries.size();
                     if (count < 2)
                         return {};
                     auto best = assembledTextures.end();
@@ -5429,8 +5433,8 @@ void main() {
                                                    unsigned(texture.components.r) | unsigned(texture.components.g) << 8 |
                                                            unsigned(texture.components.b) << 16 | std::uint64_t(texture.components.a) << 24};
                     if (const auto *set = texture.layerSet.get())
-                        for (std::size_t i = 0; i < set->owners.size(); ++i)
-                            key.insert(key.end(), {reinterpret_cast<std::uintptr_t>(set->owners[i].get()), set->versions[i]});
+                        for (const auto &layer: set->entries)
+                            key.insert(key.end(), {reinterpret_cast<std::uintptr_t>(layer.owner.get()), layer.version});
                     else
                         key.insert(key.end(), {reinterpret_cast<std::uintptr_t>(texture.rendered.get()), texture.renderedVersion});
                     return key;
@@ -5942,9 +5946,24 @@ void main() {{
     } // namespace
 
     namespace {
+        std::vector<std::uint8_t> NativeImage::read() const
+        {
+            if (!renderer)
+                return RasterImage::read();
+            return renderer->read(storage, aspect != Aspect::Color, storage->width, storage->height, pitch, padding, aspect == Aspect::Stencil);
+        }
+        std::shared_ptr<StagedReadback> NativeImage::stage(bool encodeSrgb) const
+        {
+            return renderer && aspect == Aspect::Color ? renderer->stage(storage, storage->width, storage->height, pitch, encodeSrgb) : nullptr;
+        }
+        std::vector<std::uint8_t> NativeImage::scanOut(const std::array<std::uint8_t, 256> *rgbTable) const
+        {
+            return renderer->readScanOut(storage, storage->width, storage->height, rgbTable);
+        }
+
         // Gives a queued direct draw ownership of every input its recording reads (see QueuedDraw):
         // owners that keep borrowed bytes alive and immutable are retained, other bytes are copied.
-        void keepInputs(QueuedDraw &queued, const RasterDraw &source, std::vector<DrawResources::Texture> textures)
+        void keepInputs(QueuedDraw &queued, std::span<const RasterDraw::Texture> inputs, std::vector<DrawResources::Texture> textures)
         {
             if (!queued.draw)
                 throw std::logic_error("queued direct draw without a draw");
@@ -5965,7 +5984,7 @@ void main() {{
             }
             for (std::size_t i = 0; i < textures.size(); ++i) {
                 auto &texture = textures[i];
-                const auto &input = source.textures[i];
+                const auto &input = inputs[i];
                 // Snapshot bytes belong to the input's owner, or to the readback tickets they were
                 // resolved from; shared uploads are keyed by their address, so they are never copied.
                 // Resident images and CPU layer versions are already held by the texture itself.
@@ -6484,7 +6503,7 @@ void main() {{
             return result;
         }
         std::uint64_t textureBytes = 0, privateBytes = 0;
-        std::set<unsigned> bindings;
+        std::uint64_t bindings = 0; // one bit each
         std::array<bool, 34> shaderBorder{};
         for (const auto &texture: draw.textures) {
             const auto &binding = texture.binding;
@@ -6495,9 +6514,10 @@ void main() {{
                        expected.sampler == binding.sampler && expected.type == binding.type;
             });
             if (!binding.binding || (binding.binding > 33 || binding.binding == 17 || (binding.binding > 16 && !draw.vertexStage.shader)) ||
-                !bindings.insert(binding.binding).second || found == expectedTextures.end() || !texture.texel || !texture.width || !texture.height ||
+                ((bindings >> binding.binding) & 1) || found == expectedTextures.end() || !texture.texel || !texture.width || !texture.height ||
                 texture.width > 4096 || texture.height > 4096)
                 return reject("Unsupported texture binding");
+            bindings |= std::uint64_t{1} << binding.binding;
             const bool cube = binding.type == Latte::TextureType::Cube;
             const bool array = binding.type == Latte::TextureType::TwoDArray || binding.type == Latte::TextureType::ThreeD || cube;
             const auto compressedFormat = blockVkFormat(texture.blockFormat);
@@ -6941,6 +6961,7 @@ void main() {{
                         set->layers = texture.layers;
                         set->pitch = texture.unorm8Pitch;
                         set->format = layerFormat;
+                        set->entries.reserve(texture.renderedLayers.size());
                         for (std::size_t entry = 0; entry < texture.renderedLayers.size(); ++entry) {
                             const auto &readback = texture.renderedLayers[entry];
                             const auto level = unsigned(entry / texture.layers);
@@ -6949,11 +6970,7 @@ void main() {{
                                 native->storage->width == std::max(1u, texture.width >> level) &&
                                 native->storage->height == std::max(1u, texture.height >> level) &&
                                 (texture.renderedDepth ? nativeDepthFormat(native->storage->format) : native->storage->format == layerFormat)) {
-                                set->images.push_back(native->storage);
-                                set->versions.push_back(native->version);
-                                set->owners.push_back(native->storage);
-                                set->bytes.emplace_back();
-                                set->pitches.emplace_back();
+                                set->entries.push_back({native->storage, native->version, native->storage, {}, {}});
                                 continue;
                             }
                             if (texture.renderedLevels > 1 && native)
@@ -6965,11 +6982,7 @@ void main() {{
                             const auto pitch = level ? bytes.size() / height : std::size_t(texture.unorm8Pitch) * elementBytes;
                             if (pitch < std::size_t(width) * elementBytes || pitch % elementBytes || pitch * height != bytes.size())
                                 return reject("Invalid rendered mip level");
-                            set->images.emplace_back();
-                            set->versions.emplace_back();
-                            set->owners.push_back(readback);
-                            set->bytes.push_back(bytes);
-                            set->pitches.push_back(pitch);
+                            set->entries.push_back({nullptr, 0, readback, bytes, pitch});
                         }
                         layerSet = set;
                         prepared = std::move(set);
@@ -7245,13 +7258,14 @@ void main() {{
         }
         if (direct) {
             const auto started = directProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            queued->draw.emplace(draw); // the inputs as finally resolved above
+            const auto boundTextures = draw.textures;
+            const auto shaderHash = draw.shader.sourceHash;
             queued->vertex = vertex;
             queued->fragment = fragment;
             queued->constantFloats = constantFloats;
             queued->vertexConstantFloats = vertexConstantFloats;
             queued->constantRegisters = draw.shader.constantRegisters;
-            queued->shaderHash = draw.shader.sourceHash;
+            queued->shaderHash = shaderHash;
             queued->targetSource = targetSource;
             queued->targetSnapshot = targetSnapshot;
             queued->depthSource = depthSource;
@@ -7260,7 +7274,8 @@ void main() {{
             queued->targetClear = targetClear;
             queued->fusedFragment = std::move(fusedFragment);
             queued->fused = std::move(attachments);
-            keepInputs(*queued, draw, std::move(textures));
+            queued->draw.emplace(std::move(draw)); // the inputs as finally resolved above
+            keepInputs(*queued, boundTextures, std::move(textures));
             auto result = m_impl->direct->queue(std::move(queued));
             if (directProfile) {
                 const auto end = std::chrono::steady_clock::now();
@@ -7268,7 +7283,7 @@ void main() {{
                 if (us(t0, end) >= 100)
                     Utils::Log::error("[NATIVE_BACKEND_PROFILE] ps={:016X} total_us={} modules_us={} context_us={} inputs_us={} direct_us={} "
                                       "depth_us={} target_us={} textures_us={} constants_us={}",
-                                      draw.shader.sourceHash, us(t0, end), us(t0, t1), us(t1, t2), us(t2, started), us(started, end),
+                                      shaderHash, us(t0, end), us(t0, t1), us(t1, t2), us(t2, started), us(started, end),
                                       us(t2, depthInputsEnd), us(depthInputsEnd, targetInputsEnd), us(targetInputsEnd, textureInputsEnd),
                                       us(textureInputsEnd, started));
             }

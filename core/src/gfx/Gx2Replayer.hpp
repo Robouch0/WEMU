@@ -808,6 +808,39 @@ namespace Core::Gfx {
             Latte::FragmentShaderCache m_fragmentShaderCache;
             std::array<std::vector<std::uint32_t>, 16> m_psBlocks{};
             std::vector<float> m_pixelUniformValues, m_vertexUniformValues; // the draw's gathered constants
+            // Lists a draw fills and empties again, kept so that the next one finds their storage. A draw
+            // borrows them: one replayed inside another starts from empty ones.
+            template<class T>
+            class Borrowed {
+                public:
+                    explicit Borrowed(std::vector<T> &home) : m_home(home), m_list(std::exchange(home, {})) {}
+                    Borrowed(const Borrowed &) = delete;
+                    Borrowed &operator=(const Borrowed &) = delete;
+                    ~Borrowed()
+                    {
+                        m_list.clear();
+                        m_home = std::move(m_list);
+                    }
+                    std::vector<T> &operator*() noexcept { return m_list; }
+
+                private:
+                    std::vector<T> &m_home, m_list;
+            };
+            struct DrawLists {
+                    std::vector<const Surface *> sampled;
+                    std::vector<std::pair<std::uint32_t, std::uint32_t>> directSources;
+                    std::vector<std::uint64_t> directVersions;
+                    std::vector<std::uint32_t> directLayout;
+                    std::vector<Latte::TextureType> resourceTypes;
+                    std::vector<Latte::TextureBinding> allBindings;
+                    std::vector<RasterDraw::Texture> textures;
+                    std::vector<std::vector<std::uint8_t>> ownedTextures;
+                    std::vector<std::vector<float>> ownedFloatTextures;
+                    std::vector<std::shared_ptr<ArraySnapshot>> arrays;
+                    std::vector<std::shared_ptr<DecodedTexture>> decodedTextures;
+                    std::vector<std::shared_ptr<MipSnapshot>> mipTextures;
+                    std::vector<std::pair<const Surface *, const std::vector<std::uint8_t> *>> texelSources;
+            } m_drawLists;
             std::array<Attrib, kAttribBuffers> m_attribs{};
             struct StreamOutBuffer {
                     std::uint32_t address{}, size{}, context{}, offset{};

@@ -3203,6 +3203,7 @@ namespace Core::Gfx {
         plan.valid = true;
         plan.firstVertex = instancing.firstVertex;
         plan.vertexSpan = instancing.vertexSpan;
+        plan.elements.reserve(m_fetchLayout.size() / 8);
         for (std::size_t i = 0; i + 7 < m_fetchLayout.size(); i += 8) {
             const auto location = m_fetchLayout[i], buffer = m_fetchLayout[i + 1];
             const auto format = m_fetchLayout[i + 3];
@@ -4355,7 +4356,8 @@ namespace Core::Gfx {
                 return a.imagePtr && b.imagePtr && std::uint64_t(a.imagePtr) < std::uint64_t(b.imagePtr) + b.imageSize &&
                        std::uint64_t(b.imagePtr) < std::uint64_t(a.imagePtr) + a.imageSize;
             };
-            std::vector<const Surface *> sampled;
+            Borrowed sampledList(m_drawLists.sampled);
+            auto &sampled = *sampledList;
             for (unsigned slot = 0; slot < 8 && independent; ++slot)
                 if (writableColors & (1u << slot)) {
                     const auto shader = fragmentShader({}, true, colorExportOf(slot));
@@ -6474,10 +6476,13 @@ namespace Core::Gfx {
         // Geometry is converted once per version: a draw whose indices, fetch state and guest vertex
         // bytes match a previous conversion reuses its arrays (and the backend its upload).
         std::uint64_t directKey = 0;
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> directSources;
-        std::vector<std::uint64_t> directVersions; // each source's snapshot version (0: read from guest memory)
+        Borrowed directSourcesList(m_drawLists.directSources);
+        auto &directSources = *directSourcesList;
+        Borrowed directVersionsList(m_drawLists.directVersions); // each source's snapshot version (0: read from guest memory)
+        auto &directVersions = *directVersionsList;
         std::uint64_t indexVersion = 0;
-        std::vector<std::uint32_t> directLayout; // per read element: its binding's state, source and offset in it
+        Borrowed directLayoutList(m_drawLists.directLayout); // per read element: its binding's state, source and offset in it
+        auto &directLayout = *directLayoutList;
         bool cacheDirect = false;
         if (directVertices && idx.size() >= 64) {
             const auto [low, high] = indexBounds();
@@ -6737,7 +6742,9 @@ namespace Core::Gfx {
         bool nativeCommitted = false;
         if (collectBackend && (!preparedTriangles.empty() || !preparedPoints.empty() || !directIndexView.empty())) {
             const auto prepareStart = (profile || nativeAudit) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            std::vector<Latte::TextureType> resourceTypes(m_pixelTextures.size(), Latte::TextureType::TwoD);
+            Borrowed resourceTypesList(m_drawLists.resourceTypes);
+            auto &resourceTypes = *resourceTypesList;
+            resourceTypes.assign(m_pixelTextures.size(), Latte::TextureType::TwoD);
             for (unsigned i = 0; i < m_pixelTextures.size(); ++i)
                 if (m_pixelTextures[i].dimension == 5)
                     resourceTypes[i] = Latte::TextureType::TwoDArray;
@@ -6760,13 +6767,21 @@ namespace Core::Gfx {
                     break;
                 }
             }
-            std::vector<RasterDraw::Texture> textures;
-            std::vector<std::vector<std::uint8_t>> ownedTextures;
-            std::vector<std::vector<float>> ownedFloatTextures;
-            std::vector<std::shared_ptr<ArraySnapshot>> arrays;
-            std::vector<std::shared_ptr<DecodedTexture>> decodedTextures;
-            std::vector<std::shared_ptr<MipSnapshot>> mipTextures;
-            auto allBindings = shader.textures;
+            Borrowed texturesList(m_drawLists.textures);
+            auto &textures = *texturesList;
+            Borrowed ownedTexturesList(m_drawLists.ownedTextures);
+            auto &ownedTextures = *ownedTexturesList;
+            Borrowed ownedFloatTexturesList(m_drawLists.ownedFloatTextures);
+            auto &ownedFloatTextures = *ownedFloatTexturesList;
+            Borrowed arraysList(m_drawLists.arrays);
+            auto &arrays = *arraysList;
+            Borrowed decodedTexturesList(m_drawLists.decodedTextures);
+            auto &decodedTextures = *decodedTexturesList;
+            Borrowed mipTexturesList(m_drawLists.mipTextures);
+            auto &mipTextures = *mipTexturesList;
+            Borrowed allBindingsList(m_drawLists.allBindings);
+            auto &allBindings = *allBindingsList;
+            allBindings.assign(shader.textures.begin(), shader.textures.end());
             if (nativeVertexShader)
                 for (auto binding: nativeVertexShader->textures) {
                     binding.binding += 17;
@@ -6776,7 +6791,8 @@ namespace Core::Gfx {
             ownedFloatTextures.reserve(allBindings.size());
             textures.reserve(allBindings.size());
             // What the texel readers refer to: two pointers fit std::function without an allocation.
-            std::vector<std::pair<const Surface *, const std::vector<std::uint8_t> *>> texelSources;
+            Borrowed texelSourcesList(m_drawLists.texelSources);
+            auto &texelSources = *texelSourcesList;
             texelSources.reserve(allBindings.size());
             // Reject derivative-dependent draws before resolving large texture
             // arrays. The backend checks the same constraints at submission.

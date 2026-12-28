@@ -21,9 +21,15 @@
 namespace Core::Gfx {
     enum class TextureBlockFormat { None, BC1, BC4, BC4Signed, BC5Signed, BC2, BC3, BC5 };
     class RasterReadback;
+    class StagedReadback;
     // Backend-specific, versioned image identity. Never exposes a borrowed handle.
     struct RasterImage {
             virtual ~RasterImage() = default;
+            // What a RasterReadback made from the image alone calls; see its functions of the same names.
+            [[nodiscard]] virtual std::vector<std::uint8_t> read() const { throw std::logic_error("Raster image without a readback"); }
+            [[nodiscard]] virtual std::shared_ptr<StagedReadback> stage(bool) const { return {}; }
+            [[nodiscard]] virtual bool canScanOut() const { return false; }
+            [[nodiscard]] virtual std::vector<std::uint8_t> scanOut(const std::array<std::uint8_t, 256> *) const { return {}; }
     };
     // A target cleared on the CPU side that nothing has drawn into since: a backend may clear its
     // image to `color` (the stored element, decoded) instead of uploading the resolved bytes.
@@ -285,35 +291,40 @@ namespace Core::Gfx {
                 if (!m_read)
                     throw std::invalid_argument("Missing raster readback operation");
             }
+            // A version its image reads: every draw makes a few, and this takes no closure.
+            RasterReadback(std::size_t bytes, std::shared_ptr<const RasterImage> image) : m_size(bytes), m_image(std::move(image)), m_imageReads(true)
+            {
+                if (!m_image)
+                    throw std::invalid_argument("Missing raster image");
+            }
             std::size_t size() const { return m_size; }
             const std::shared_ptr<const RasterImage> &image() const { return m_image; }
-            void setStage(std::function<std::shared_ptr<StagedReadback>(bool)> stage) { m_stage = std::move(stage); }
             // Starts copying the current version without waiting for it, or returns null when the
             // backend cannot or the bytes are already here. `encodeSrgb` asks for encoded colors: see
             // StagedReadback::encoded().
-            std::shared_ptr<StagedReadback> stage(bool encodeSrgb = false) const { return m_stage && m_read ? m_stage(encodeSrgb) : nullptr; }
+            std::shared_ptr<StagedReadback> stage(bool encodeSrgb = false) const { return m_imageReads ? m_image->stage(encodeSrgb) : nullptr; }
             // Scan-out of an RGBA8 target: its width x height pixels without padding, the RGB bytes
             // mapped through `rgbTable` when given, read directly from the backend image (the
             // version stays unresolved).
-            using ScanOut = std::function<std::vector<std::uint8_t>(const std::array<std::uint8_t, 256> *rgbTable)>;
-            void setScanOut(ScanOut scan) { m_scan = std::move(scan); }
-            bool canScanOut() const { return m_scan && !m_error && m_read; }
-            std::vector<std::uint8_t> scanOut(const std::array<std::uint8_t, 256> *rgbTable) const { return m_scan(rgbTable); }
+            bool canScanOut() const { return m_imageReads && m_image->canScanOut(); }
+            std::vector<std::uint8_t> scanOut(const std::array<std::uint8_t, 256> *rgbTable) const { return m_image->scanOut(rgbTable); }
             const std::vector<std::uint8_t> &resolve()
             {
                 if (m_error)
                     std::rethrow_exception(m_error);
                 try {
-                    if (m_read) {
-                        auto pixels = m_read();
+                    if (m_read || m_imageReads) {
+                        auto pixels = m_imageReads ? m_image->read() : m_read();
                         if (pixels.size() != m_size)
                             throw std::runtime_error("Raster readback returned an incomplete target");
                         m_pixels = std::move(pixels);
                         m_read = {};
+                        m_imageReads = false;
                     }
                 } catch (...) {
                     m_error = std::current_exception();
                     m_read = {};
+                    m_imageReads = false;
                     throw;
                 }
                 return m_pixels;
@@ -322,11 +333,10 @@ namespace Core::Gfx {
         private:
             std::size_t m_size;
             std::function<std::vector<std::uint8_t>()> m_read;
-            std::function<std::shared_ptr<StagedReadback>(bool)> m_stage;
-            ScanOut m_scan;
             std::vector<std::uint8_t> m_pixels;
             std::exception_ptr m_error;
             std::shared_ptr<const RasterImage> m_image;
+            bool m_imageReads{}; // still unresolved, and read by m_image
     };
 
     struct RasterResult {
