@@ -215,6 +215,34 @@ Réglages d'affichage en jeu (menu pause, 23 décembre 2026) :
   restait à 30 FPS (60 à l'écran) plusieurs secondes. Si la machine ou l'écran ne suit pas, la
   génération s'arrête 5 s, puis de plus en plus longtemps.
 
+Session BotW 3 (28 décembre 2026, commits 013905a..2b5465f, comparée à 2102232, sans limite, cache chaud) :
+- BotW, village, Link qui court (images 1220-1460) : 20,4 → 23,9 FPS, médiane 47,9 → 41,4 ms. MK8 conduit
+  ne change pas (~130 FPS). Point de départ des autres scènes : lac 30,3 FPS, sanctuaire 35,5 ;
+- leviers : lectures de texture « quad entier » traduites au lieu d'être refusées (20,4 → 23,2), code des
+  écritures et de la pile réduit de 30 % par une table des pages (23,3 → 23,9) ;
+- vitesse de BotW : le jeu demande 60 Hz et avance ses minuteurs de 1/30 s par image. À 60 FPS il va donc
+  deux fois trop vite, et trop vite dès qu'il dépasse 30 FPS. Rien n'est corrigé : choix à faire par
+  l'utilisateur ;
+- goulots du village, en ms par image : CPU invité ~41 (un seul thread hôte pour les trois cœurs ; par cœur
+  18,5 / 11,6 / 12,7), replay ~29 à 36 (profil plat, ~9 µs par draw, 3900 draws), GPU ~22 à 24. MoltenVK ne
+  prend que ~3 ms, hors du chemin critique : un rendu Metal natif n'accélérerait rien aujourd'hui ;
+- le code recompilé est plat lui aussi (1000 blocs pour 66 % du temps) et attend surtout les données et les
+  branchements : le raccourcir encore rapporte peu. Atteindre 60 FPS demande de vrais cœurs parallèles, pour
+  le CPU invité et pour le replay, plus ~8 ms de moins sur le GPU.
+
+Shaders préparés, niveau « Récents » (`docs/features/shader-preparation.md`) : tout premier lancement,
+shaders inconnus de macOS, un passage par mesure, recettes venues d'une partie du même scénario (meilleur cas) :
+
+| Session entière | images > 100 ms | temps perdu | pire image | préparation |
+|---|---|---|---|---|
+| MK8 conduit | 50 → 3 | 18,8 → 1,0 s | 5,9 → 0,7 s | 513 pipelines, 9,6 s, 69 Mo |
+| BotW, lac | 63 → 13 | 23,7 → 3,6 s | 1,8 → 0,4 s | 605 pipelines, 11,0 s, 72 Mo |
+
+Niveau « Tout » non écrit : les fichiers du jeu contiennent presque tous les programmes (MK8 464 sur 465,
+BotW 511 sur 512), mais le shader final dépend de l'état du draw. Avec une hypothèse par programme, on ne
+retrouve que 41 shaders de pixels sur 427 (MK8) et 106 sur 543 (BotW), et les 20 états de pipeline les plus
+courants ne couvrent que 40 % et 27 % des pipelines.
+
 Pièges de mesure :
 - le dossier `WEMU_SHADER_CACHE_DIR` doit être en droits 700, sinon le cache est
   ignoré sans message. Vérifier qu'un `vk-pipeline-*.cache` y est écrit en fin de
@@ -237,4 +265,11 @@ Pièges de mesure :
   manquent dans `frames.csv`. `shown.csv` donne l'heure de chaque image montrée, générées
   comprises. `captureEvery` arrête le jeu 0,8 s à chaque capture : jamais pendant une mesure ;
 - regarder aussi les FPS de chaque seconde sur toute la session, pas seulement la moyenne d'une plage
-  stable : la chute à 30 FPS de la génération d'images commençait à un à-coup, avant la plage mesurée.
+  stable : la chute à 30 FPS de la génération d'images commençait à un à-coup, avant la plage mesurée ;
+- `WEMU_FRAME_PROFILE=1` lit l'horloge à chaque appel système : ~10 % du thread du CPU invité dans le profil,
+  qui n'existent pas dans une partie normale ;
+- la course de MK8 conduite varie d'une partie à l'autre : une image longue isolée est presque toujours un
+  shader jamais rencontré. Comparer l'heure des nouveaux `.spv` du cache avant de l'attribuer à un changement ;
+- BotW suit deux ou trois trajectoires selon les parties : comparer les captures sur plusieurs parties de
+  chaque version, et seulement entre trajectoires égales ;
+- fenêtre recouverte : `frames.csv` s'arrête aussi, et `summary.json` compte une image mesurée de moins.
