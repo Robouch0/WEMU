@@ -1,7 +1,9 @@
 # Emulated cores on several host threads
 
-By default one host thread runs the guest threads of the three Espresso cores in turn. With
-`WEMU_PARALLEL_CORES=1`, a prototype that is off by default, each core gets a host thread:
+Each of the three Espresso cores gets a host thread when `WEMU_PARALLEL_CORES=1`. The desktop
+application sets it on Apple Silicon Macs; `WEMU_PARALLEL_CORES=0 ./build/gui/appgui` goes back to one
+host thread that runs the guest threads of the three cores in turn. On other hosts the application
+only passes `WEMU_PARALLEL_CORES=1` on when asked. With it:
 
 - the main core keeps the thread that created the window, which also handles window events, the
   pause, audio frames and alarms;
@@ -52,4 +54,5 @@ M5 Pro, no frame limit, warm caches, one session each:
 In the village the main core then spends half of its time waiting for the replay thread, which is
 95 % busy: the guest CPU no longer limits BotW, the replay does.
 
-Only run on macOS so far. The generic path is compiled, not run.
+Also run to the end without an error: 13000 frames of MK8 (menu movie, race, three pauses) and 5000
+frames of BotW from its introduction. Only run on macOS so far: the generic path is compiled, not run.

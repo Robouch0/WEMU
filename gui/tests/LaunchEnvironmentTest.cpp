@@ -4,8 +4,10 @@
 
 #if defined(__APPLE__) && defined(__aarch64__)
 static constexpr const char *kHostJit = "WEMU_ARM64_JIT";
+static constexpr bool kParallelCores = true;
 #else
 static constexpr const char *kHostJit = "WEMU_X64_JIT";
+static constexpr bool kParallelCores = false;
 #endif
 
 int main()
@@ -58,6 +60,14 @@ int main()
     if (reference.contains("WEMU_NATIVE_CPU") || reference.contains("WEMU_NATIVE_CACHE_DIR")) return 1;
     const auto x64 = desktopLaunchEnvironment(inherited, "/base", {}, true, "/ignored", 1, 4, 4, true);
     if (x64.value(kHostJit) != "1" || x64.contains("WEMU_NATIVE_CPU") || x64.contains("WEMU_NATIVE_CACHE_DIR")) return 1;
+    if (x64.contains("WEMU_PARALLEL_CORES") != kParallelCores || native.contains("WEMU_PARALLEL_CORES")) return 1;
+    for (const auto *choice : {"0", "1"}) {
+        auto cores = inherited;
+        cores.insert("WEMU_PARALLEL_CORES", choice);
+        const auto chosen = desktopLaunchEnvironment(cores, "/base", {}, true, {}, 1, 4, 4, true);
+        if ((chosen.value("WEMU_PARALLEL_CORES") == "1") != (QString(choice) == "1")) return 1;
+        if (desktopLaunchEnvironment(cores, "/base", {}).contains("WEMU_PARALLEL_CORES")) return 1;
+    }
     const auto disabled = desktopLaunchEnvironment(inherited, "/base", {}, false, "/ignored", 1, 4, 4, true);
     if (disabled.contains(kHostJit) || disabled.contains("WEMU_NATIVE_CPU") || disabled.contains("WEMU_NATIVE_CACHE_DIR")) return 1;
     if (environment.value("WEMU_SYSTEM_LANGUAGE") != "1" || environment.value("WEMU_SYSTEM_REGION") != "4"

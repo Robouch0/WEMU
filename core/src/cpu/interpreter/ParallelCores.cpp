@@ -122,7 +122,7 @@ namespace Core {
 
     void Interpreter::runParallelCores()
     {
-        Utils::Log::error("[EMU] experimental: one host thread per emulated core");
+        Utils::Log::error("[EMU] one host thread per emulated core");
         m_core = Scheduler::mainCore;
         m_scheduler.enableParallelCores(*this, IDLE_SENTINEL - Memory::ApplicationCode);
         m_parallel = true;

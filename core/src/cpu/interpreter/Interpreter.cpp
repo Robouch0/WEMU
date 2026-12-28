@@ -385,8 +385,8 @@ void Core::Interpreter::run()
         previousGeneration = m_blockGeneration;
         return block;
     };
-    // WEMU_PARALLEL_CORES=1, a prototype: each emulated core gets a host thread. The diagnostics of
-    // this loop observe one dispatch at a time, so they keep the single thread.
+    // WEMU_PARALLEL_CORES=1 (set by the GUI on Apple Silicon): each emulated core gets a host thread.
+    // The diagnostics of this loop observe one dispatch at a time, so they keep the single thread.
     const bool parallelCores = [&] {
         const char *e = std::getenv("WEMU_PARALLEL_CORES");
         return e && e[0] == '1' && jitFastPath && !havePcDiagnostics && !hotBlocks;

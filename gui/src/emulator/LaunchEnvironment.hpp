@@ -11,9 +11,10 @@ inline QProcessEnvironment desktopLaunchEnvironment(QProcessEnvironment environm
                                                     unsigned region = 4, unsigned titleRegion = 4, bool x64Cpu = false)
 {
     // Keep host display/audio configuration, but never inherit emulation experiments.
-    // WEMU_UNTHROTTLED=1 (no 60 Hz pacing, for measurements) is the one exception: the
-    // window reads it too, so both sides agree.
+    // Two exceptions: WEMU_UNTHROTTLED=1 (no 60 Hz pacing, for measurements), which the window
+    // reads too, so both sides agree; and WEMU_PARALLEL_CORES, to compare both ways to run the cores.
     const bool unthrottled = environment.value("WEMU_UNTHROTTLED") == "1";
+    const auto parallelCores = environment.value("WEMU_PARALLEL_CORES");
     for (const auto &key : environment.keys())
         if (key.startsWith("WEMU_")) environment.remove(key);
     if (unthrottled) environment.insert("WEMU_UNTHROTTLED", "1");
@@ -37,8 +38,12 @@ inline QProcessEnvironment desktopLaunchEnvironment(QProcessEnvironment environm
             // The core's chained block recompiler for this host.
 #if defined(__APPLE__) && defined(__aarch64__)
             environment.insert("WEMU_ARM64_JIT", "1");
+            // One host thread per emulated core, unless asked otherwise.
+            if (parallelCores != "0") environment.insert("WEMU_PARALLEL_CORES", "1");
 #else
             environment.insert("WEMU_X64_JIT", "1");
+            // Not tried on this host yet: only on request.
+            if (parallelCores == "1") environment.insert("WEMU_PARALLEL_CORES", "1");
 #endif
         } else {
             environment.insert("WEMU_NATIVE_CPU", "1");
