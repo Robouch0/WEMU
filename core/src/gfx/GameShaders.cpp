@@ -205,12 +205,14 @@ namespace Core::Gfx {
             }
         }
 
-        // GFD: a block with the structure, then one with the program, for the vertex then the pixel shader.
+        // GFD: a block with the structure, then one with the program, for each shader. A pixel shader goes
+        // with the vertex shader before it or, when all the vertex shaders come first, with that of its rank.
         std::size_t readGfd(Bytes data, Collection &out)
         {
             std::size_t at = word(data, 4);
             std::optional<std::size_t> header;
-            std::optional<std::uint32_t> vertex;
+            std::vector<std::optional<std::uint32_t>> vertex, pixel;
+            std::vector<std::size_t> before; // vertex shaders read when each pixel shader is
             while (at + 32 <= data.size() && magic(data, at, "BLK{") && word(data, at + 4) == 32) {
                 const std::size_t type = word(data, at + 16), size = word(data, at + 20), content = at + 32;
                 if (size > data.size() - content)
@@ -225,21 +227,25 @@ namespace Core::Gfx {
                                                             std::min<std::size_t>(size, word(data, *header + (isPixel ? kPixelSize : kVertexSize))),
                                                             isPixel))
                             added = out.add(isPixel, std::move(*shader));
-                    if (!isPixel)
-                        vertex = added;
-                    else if (vertex && added)
-                        out.pair(*vertex, *added);
+                    if (isPixel)
+                        before.push_back(vertex.size());
+                    (isPixel ? pixel : vertex).push_back(added);
                     header.reset();
                 }
                 at = content + size;
                 if (type == 1)
                     break;
             }
+            const bool ranked = vertex.size() == pixel.size();
+            for (std::size_t i = 0; i < pixel.size(); ++i)
+                if (const auto rank = ranked ? i : before[i] - 1; rank < vertex.size() && vertex[rank] && pixel[i])
+                    out.pair(*vertex[rank], *pixel[i]);
             return at;
         }
 
         // Shader archive: a name, then binaries, the vertex shader of each variation before its pixel
-        // shader. Everything is little-endian, the GX2 structures too.
+        // shader. Everything is little-endian, the GX2 structures too. Programs are named by their distance
+        // to the structure: it goes back to the first of identical ones.
         std::size_t readArchive(Bytes data, Collection &out)
         {
             const std::size_t length = word<true>(data, 8), name = word<true>(data, 20);
@@ -254,12 +260,12 @@ namespace Core::Gfx {
                 const std::size_t size = word<true>(data, at), type = word<true>(data, at + 4), header = at + 16;
                 if (size < 16 || size > length - at || type > 2)
                     break;
-                const auto binary = data.subspan(header, size - 16);
                 const bool isPixel = type == 1;
                 std::optional<std::uint32_t> added;
-                if (type != 2 && binary.size() > kVertexProgram + 4)
-                    if (auto shader = readShader<true>(binary, 0, word<true>(binary, isPixel ? kPixelProgram : kVertexProgram),
-                                                       word<true>(binary, isPixel ? kPixelSize : kVertexSize), isPixel))
+                if (type != 2 && size > 16 + (isPixel ? kPixelProgram : kVertexProgram) + 4)
+                    if (auto shader = readShader<true>(
+                                data, header, header + std::int32_t(word<true>(data, header + (isPixel ? kPixelProgram : kVertexProgram))),
+                                word<true>(data, header + (isPixel ? kPixelSize : kVertexSize)), isPixel))
                         added = out.add(isPixel, std::move(*shader));
                 if (type == 0)
                     vertex = added;

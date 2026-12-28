@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -65,7 +66,8 @@ namespace {
             put(data, data.size(), word, true);
     }
 
-    Bytes gfd(const Words &vertex, const Words &pixel)
+    // Every vertex shader, then every pixel shader.
+    Bytes gfdOf(const std::vector<Words> &vertices, const std::vector<Words> &pixels)
     {
         Bytes data(32);
         std::copy_n("Gfx2", 4, data.begin());
@@ -84,14 +86,19 @@ namespace {
             append(content, program);
             return content;
         };
-        block(3, vertexStructure(std::uint32_t(vertex.size() * 4), 0));
-        block(2, Bytes(12)); // padding
-        block(5, microcode(vertex));
-        block(6, pixelStructure(std::uint32_t(pixel.size() * 4), 0));
-        block(7, microcode(pixel));
+        for (const auto &vertex: vertices) {
+            block(3, vertexStructure(std::uint32_t(vertex.size() * 4), 0));
+            block(2, Bytes(12)); // padding
+            block(5, microcode(vertex));
+        }
+        for (const auto &pixel: pixels) {
+            block(6, pixelStructure(std::uint32_t(pixel.size() * 4), 0));
+            block(7, microcode(pixel));
+        }
         block(1, {});
         return data;
     }
+    Bytes gfd(const Words &vertex, const Words &pixel) { return gfdOf({vertex}, {pixel}); }
     Bytes fsha(const Words &vertex, const Words &pixel)
     {
         Bytes data(64);
@@ -112,18 +119,23 @@ namespace {
         put(data, 12, std::uint32_t(data.size()));
         return data;
     }
-    Bytes archive(const Words &vertex, const Words &pixel)
+    // `others`: pixel programs of more variations, whose vertex program is the first one again.
+    Bytes archive(const Words &vertex, const Words &pixel, const std::vector<Words> &others = {})
     {
         Bytes data(24 + 8);
         std::copy_n("BAHS", 4, data.begin());
         put(data, 20, 8, true); // a name of eight bytes
-        put(data, 36, 2, true); // two binaries
-        for (unsigned type = 0; type < 2; ++type) {
-            const auto &program = type ? pixel : vertex;
-            const auto size = std::uint32_t(program.size() * 4);
-            auto binary = type ? pixelStructure(size, 0xE8, true) : vertexStructure(size, 0x134, true);
-            append(binary, program);
+        put(data, 36, std::uint32_t(2 + 2 * others.size()), true); // binaries
+        const auto first = data.size() + 16 + 0x134; // the vertex program
+        for (std::size_t i = 0; i < 2 + 2 * others.size(); ++i) {
+            const unsigned type = i % 2;
             const auto at = data.size();
+            const auto &program = !type ? vertex : i == 1 ? pixel : others[i / 2 - 1];
+            const auto size = std::uint32_t(program.size() * 4);
+            const auto place = type || !i ? (type ? 0xE8 : 0x134) : std::uint32_t(first - (at + 16));
+            auto binary = type ? pixelStructure(size, place, true) : vertexStructure(size, place, true);
+            if (type || !i)
+                append(binary, program);
             put(data, at, std::uint32_t(binary.size()) + 16, true);
             put(data, at + 4, type, true);
             data.resize(at + 16);
@@ -169,6 +181,29 @@ TEST(GameShadersTest, ReadsTheThreeFormats)
     expectPair(findGameShaders(gfd(vertexProgram(), pixelProgram())), vertexProgram(), pixelProgram());
     expectPair(findGameShaders(fsha(vertexProgram(), pixelProgram())), vertexProgram(), pixelProgram());
     expectPair(findGameShaders(archive(vertexProgram(), pixelProgram())), vertexProgram(), pixelProgram());
+}
+
+TEST(GameShadersTest, PairsTheShadersOfEachVariation)
+{
+    using Pairs = std::set<std::pair<Words, Words>>;
+    const auto pairsOf = [](const GameShaders &found) {
+        Pairs pairs;
+        for (const auto &[vertex, pixel]: found.pairs)
+            pairs.emplace(*found.vertex[vertex].words, *found.pixel[pixel].words);
+        return pairs;
+    };
+    const Words vertices[]{vertexProgram(), vertexProgram(0x689u), vertexProgram(0x68Au)};
+    std::vector<Words> pixels;
+    for (const auto unused: {1u, 2u, 3u}) { // a word after the end of the program
+        pixels.push_back(pixelProgram());
+        pixels.back().insert(pixels.back().end(), {unused, 0u});
+    }
+    EXPECT_EQ(pairsOf(findGameShaders(gfdOf({vertices[0], vertices[1], vertices[2]}, pixels))),
+              (Pairs{{vertices[0], pixels[0]}, {vertices[1], pixels[1]}, {vertices[2], pixels[2]}}));
+    // Nothing tells which goes with which: each pixel shader is still paired once.
+    EXPECT_EQ(findGameShaders(gfdOf({vertices[0], vertices[1]}, pixels)).pairs.size(), 3u);
+    EXPECT_EQ(pairsOf(findGameShaders(archive(vertices[0], pixels[0], {pixels[1], pixels[2]}))),
+              (Pairs{{vertices[0], pixels[0]}, {vertices[0], pixels[1]}, {vertices[0], pixels[2]}}));
 }
 
 TEST(GameShadersTest, LooksInsideContainersAndKeepsEachProgramOnce)
