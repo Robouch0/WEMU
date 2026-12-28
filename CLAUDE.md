@@ -241,9 +241,25 @@ partie par mesure :
   le replay est occupé à 95 %. Aller plus loin demande de paralléliser le replay ;
 - vérifié : village, lac et pluie de BotW jusqu'à l'image ~1400, 5000 images depuis l'introduction, 13 000
   images de MK8 avec la vidéo du menu et trois pauses. Pas essayé sous Linux ;
-- l'application retire les variables `WEMU_*` avant de lancer le jeu, sauf `WEMU_UNTHROTTLED` et
-  `WEMU_PARALLEL_CORES` : une autre option posée devant `appgui` ne fait rien, sans message ;
+- l'application retire les variables `WEMU_*` avant de lancer le jeu, sauf `WEMU_UNTHROTTLED`,
+  `WEMU_PARALLEL_CORES` et `WEMU_PARALLEL_REPLAY` : une autre option posée devant `appgui` ne fait rien, sans message ;
 - mode coupé, les médianes de MK8 sont les mêmes qu'avant (7,1 / 7,5 / 7,2 contre 7,5 / 7,0 / 7,2 ms).
+
+Replay (28 décembre 2026, commits db62f43..59c8479, cœurs parallèles, sans limite, cache chaud, une partie
+par mesure) :
+- travail refait à chaque draw supprimé (index déjà décodés, constantes copiées par vecteur, écritures dans
+  l'arène overlay suivies, moins d'allocations, draws libérés par le thread d'enregistrement) : BotW, village
+  24,9 → 30,8 FPS, médiane 38,2 → 31,8 ms ;
+- `WEMU_PARALLEL_REPLAY=1` (éteint par défaut, `docs/features/parallel-replay.md`) : les particules de BotW,
+  30 à 40 passes de stream-out par image, sont calculées par quatre threads au plus. Village 32,0 → 30,6 ms,
+  lac 29,5 → 27,2 ms, MK8 conduit sans perte. Elles prenaient 17 % du thread de replay, 4 % maintenant ;
+- `WEMU_STREAMOUT_VERIFY_EVERY=1` recalcule chaque passe en série et compare les octets : 30 761 passes égales ;
+- essayé sans gain, retiré : copier les buffers d'une image pendant le replay de la précédente même quand le
+  jeu dessine dans des cibles linéaires ; suivre les écritures des textures 3D au lieu de les comparer ;
+- au village, le thread de replay reste occupé à 90 % et celui d'enregistrement à 60 %. Le plus gros bloc est
+  l'envoi des draws (`renderImpl`, ~26 %, ~8 ms) : le mettre sur son propre thread demande des résultats
+  différés, car chaque draw dépend de la version des images laissée par le précédent. Le GPU (22 à 24 ms)
+  limiterait alors le village à ~40-45 FPS.
 
 Shaders préparés, niveau « Récents » (`docs/features/shader-preparation.md`) : tout premier lancement,
 shaders inconnus de macOS, un passage par mesure, recettes venues d'une partie du même scénario (meilleur cas) :
@@ -286,5 +302,6 @@ Pièges de mesure :
 - la course de MK8 conduite varie d'une partie à l'autre : une image longue isolée est presque toujours un
   shader jamais rencontré. Comparer l'heure des nouveaux `.spv` du cache avant de l'attribuer à un changement ;
 - BotW suit deux ou trois trajectoires selon les parties : comparer les captures sur plusieurs parties de
-  chaque version, et seulement entre trajectoires égales ;
+  chaque version, et seulement entre trajectoires égales. Une version peut tomber plus souvent sur l'une
+  d'elles sans que le rendu soit en cause : une comparaison octet par octet dans le jeu tranche ;
 - fenêtre recouverte : `frames.csv` s'arrête aussi, et `summary.json` compte une image mesurée de moins.
