@@ -5,6 +5,17 @@
 #include <QDir>
 #include <QFileInfo>
 
+// Whether the core compiles pipelines with Metal 4: always on Apple silicon, unless WEMU_METAL4_PIPELINES=0.
+// The preparation of the shaders and the game must agree. The core does without it before macOS 26.
+inline bool metal4Pipelines(const QProcessEnvironment &environment)
+{
+#if defined(__APPLE__) && defined(__aarch64__)
+    return environment.value("WEMU_METAL4_PIPELINES") != "0";
+#else
+    return environment.value("WEMU_METAL4_PIPELINES") == "1";
+#endif
+}
+
 inline QProcessEnvironment desktopLaunchEnvironment(QProcessEnvironment environment, const QString &contentPath,
                                                     const QString &sharedFont, bool nativeCpu = false,
                                                     const QString &nativeCache = {}, unsigned language = 1,
@@ -13,17 +24,17 @@ inline QProcessEnvironment desktopLaunchEnvironment(QProcessEnvironment environm
     // Keep host display/audio configuration, but never inherit emulation experiments.
     // Four exceptions: WEMU_UNTHROTTLED=1 (no 60 Hz pacing, for measurements), which the window
     // reads too, so both sides agree; WEMU_PARALLEL_CORES, to compare both ways to run the cores;
-    // WEMU_PARALLEL_REPLAY=1, to try the parallel replay; and WEMU_METAL4_PIPELINES=1, to try the
-    // pipelines of Metal 4, which the preparation of the shaders reads too.
+    // WEMU_PARALLEL_REPLAY=1, to try the parallel replay; and WEMU_METAL4_PIPELINES, to compare
+    // both ways to compile pipelines.
     const bool unthrottled = environment.value("WEMU_UNTHROTTLED") == "1";
     const auto parallelCores = environment.value("WEMU_PARALLEL_CORES");
     const bool parallelReplay = environment.value("WEMU_PARALLEL_REPLAY") == "1";
-    const bool metal4Pipelines = environment.value("WEMU_METAL4_PIPELINES") == "1";
+    const bool metal4 = metal4Pipelines(environment);
     for (const auto &key : environment.keys())
         if (key.startsWith("WEMU_")) environment.remove(key);
     if (unthrottled) environment.insert("WEMU_UNTHROTTLED", "1");
     if (parallelReplay) environment.insert("WEMU_PARALLEL_REPLAY", "1");
-    if (metal4Pipelines) environment.insert("WEMU_METAL4_PIPELINES", "1");
+    if (metal4) environment.insert("WEMU_METAL4_PIPELINES", "1");
     environment.insert("WEMU_FRAME_CLOCK", "1");
     // Captured-command hashes do not cover live texture/vertex bytes. Replay
     // every frame and let the GPU caches reuse verified resources instead.

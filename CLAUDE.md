@@ -21,9 +21,9 @@ Cafe OS en HLE). Ces règles valent pour toute session d'optimisation.
 - Variables utiles : `WEMU_ARM64_JIT=1` (recompilateur AArch64, activé par défaut
   par la GUI sur Apple Silicon), `WEMU_UNTHROTTLED=1` (sans limite de 60 Hz, pour
   mesurer), `WEMU_SHADER_CACHE_DIR=<dossier vide>` (session à froid),
-  `WEMU_METAL4_PIPELINES=1` (pipelines Metal 4, macOS 26, éteints par défaut : à poser
-  pour la préparation des shaders et pour le jeu), `WEMU_LAG_LOG=0` (coupe le journal
-  des lags).
+  `WEMU_METAL4_PIPELINES=1` (pipelines Metal 4, macOS 26, allumés par l'application sur
+  Apple Silicon, `=0` les coupe ; avec le cœur seul, à poser pour la préparation des
+  shaders et pour le jeu), `WEMU_LAG_LOG=0` (coupe le journal des lags).
 - Journal des lags : `~/.cache/wemu/spirv/lags-*.txt`, un fichier par jeu, écrit à chaque
   partie. Chaque image en retard y est notée avec sa cause (`docs/features/lag-log.md`).
   C'est le premier endroit où regarder quand un joueur signale une saccade.

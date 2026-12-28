@@ -5,9 +5,11 @@
 #if defined(__APPLE__) && defined(__aarch64__)
 static constexpr const char *kHostJit = "WEMU_ARM64_JIT";
 static constexpr bool kParallelCores = true;
+static constexpr bool kMetal4Pipelines = true;
 #else
 static constexpr const char *kHostJit = "WEMU_X64_JIT";
 static constexpr bool kParallelCores = false;
+static constexpr bool kMetal4Pipelines = false;
 #endif
 
 int main()
@@ -50,7 +52,7 @@ int main()
     unthrottled.insert("WEMU_UNTHROTTLED", "0");
     if (desktopLaunchEnvironment(unthrottled, "/base", {}).contains("WEMU_UNTHROTTLED")) return 1;
     for (const auto *option : {"WEMU_PARALLEL_REPLAY", "WEMU_METAL4_PIPELINES"}) {
-        if (environment.contains(option)) return 1;
+        if (environment.contains(option) != (kMetal4Pipelines && QString(option) == "WEMU_METAL4_PIPELINES")) return 1;
         for (const auto *choice : {"0", "1"}) {
             auto asked = inherited;
             asked.insert(option, choice);

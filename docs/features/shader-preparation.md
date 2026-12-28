@@ -35,13 +35,14 @@ A program in a file does not tell how the game will draw with it. `expectedVerte
 Blending, formats and the like are not foreseen either: they belong to the pipeline, whose compilation is
 much shorter once both shaders exist.
 
-### Metal 4 pipelines (macOS 26, off by default)
+### Metal 4 pipelines (macOS 26, Apple silicon)
 
-With `WEMU_METAL4_PIPELINES=1`, `MetalPipelines` prepares the pipelines too. Metal 4 compiles a pair of
+With `WEMU_METAL4_PIPELINES=1`, which the application sets on Apple silicon unless it is started with
+`WEMU_METAL4_PIPELINES=0`, `MetalPipelines` prepares the pipelines too. Metal 4 compiles a pair of
 shaders once without the state of its color targets, then gives the pipeline of each number of targets,
 blending, format and mask in less than a millisecond, seven at worst. MoltenVK only knows the older calls,
-so the ones it makes are replaced, in a preparation and in a game prepared this way. The variable must be set
-for both.
+so the ones it makes are replaced, in a preparation and in a game prepared this way. With the core alone, the
+variable must be set for both.
 
 Every pair found in the files is prepared. Draws that only write depth, those of shadow maps above all, make
 pairs of their own, because MoltenVK writes other shaders for them: every vertex program goes with the empty

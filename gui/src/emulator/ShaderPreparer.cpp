@@ -3,17 +3,21 @@
 #include <QProcessEnvironment>
 
 #include "EmulatorLauncher.hpp"
+#include "LaunchEnvironment.hpp"
 #include "TitleScanner.hpp"
 
 namespace {
     // The core's settings come from the application, never from the environment it was started in,
-    // but for the switch that games are launched with too (see desktopLaunchEnvironment()).
+    // but for the switch that games are launched with too.
     QProcessEnvironment coreEnvironment()
     {
         auto environment = QProcessEnvironment::systemEnvironment();
+        const bool metal4 = metal4Pipelines(environment);
         for (const auto &key: environment.keys())
-            if (key.startsWith("WEMU_") && key != "WEMU_METAL4_PIPELINES")
+            if (key.startsWith("WEMU_"))
                 environment.remove(key);
+        if (metal4)
+            environment.insert("WEMU_METAL4_PIPELINES", "1");
         return environment;
     }
 } // namespace
