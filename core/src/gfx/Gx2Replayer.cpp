@@ -712,6 +712,24 @@ namespace Core::Gfx {
             }
             return {low, high};
         }
+
+        // The uniform-block constants a program reads, four floats each. Those past the bound data read zero.
+        template<class References, class Blocks>
+        void gatherUniforms(std::vector<float> &values, const References &references, const Blocks &blocks, unsigned bankBias = 0)
+        {
+            values.resize(references.size() * 4);
+            auto *out = values.data();
+            for (const auto &reference: references) {
+                const std::size_t bank = std::size_t(reference.bank) + bankBias, first = std::size_t(reference.index) * 4;
+                const std::size_t size = bank < blocks.size() ? blocks[bank].size() : 0;
+                if (first + 4 <= size)
+                    std::memcpy(out, blocks[bank].data() + first, 4 * sizeof(float));
+                else
+                    for (unsigned c = 0; c < 4; ++c)
+                        out[c] = first + c < size ? asFloat(blocks[bank][first + c]) : 0.f;
+                out += 4;
+            }
+        }
     } // namespace
 
     void Gx2Replayer::buildClearFrame(std::vector<std::uint8_t> &frame, const ClearColor &clear, unsigned coveredWidth, unsigned coveredHeight)
@@ -3883,10 +3901,7 @@ namespace Core::Gfx {
             if (shader) {
                 if (const auto inputs = streamOutInputs(fetch, first, count, instancing.firstInstance)) {
                     std::vector<float> uniforms;
-                    uniforms.reserve(shader.uniforms.size() * 4);
-                    for (const auto &ref: shader.uniforms)
-                        for (unsigned c = 0; c < 4; ++c)
-                            uniforms.push_back(constants(ref.bank, ref.index, c));
+                    gatherUniforms(uniforms, shader.uniforms, m_vsBlocks);
                     StreamOutDraw draw{shader, inputs->attributes, count, cmd.gpr[2], m_vertexInputCount, m_vsRegs, uniforms, {}, fetch.vertexSpan};
                     for (unsigned i = 0; i < 4; ++i)
                         draw.buffers[i] = pending[i];
@@ -7410,29 +7425,17 @@ namespace Core::Gfx {
                                 blendOf(m_colorTarget & 7)};
                 if (m_combinedPass)
                     draw.attachments = m_combinedPass->attachments;
-                std::vector<float> pixelUniforms;
-                pixelUniforms.reserve(shader.uniforms.size() * 4);
-                for (const auto &reference: shader.uniforms)
-                    for (unsigned c = 0; c < 4; ++c)
-                        pixelUniforms.push_back(pixelConstants(reference.bank, reference.index, c));
-                draw.uniforms = pixelUniforms;
-                std::vector<float> vertexUniforms;
+                gatherUniforms(m_pixelUniformValues, shader.uniforms, m_psBlocks);
+                draw.uniforms = m_pixelUniformValues;
                 if (nativeVertexShader) {
-                    vertexUniforms.reserve(nativeVertexShader->uniforms.size() * 4);
                     static const unsigned bias = [] {
                         const auto *v = std::getenv("WEMU_KCACHE_BIAS");
                         return v ? unsigned(std::atoi(v)) : 0u;
                     }();
-                    for (const auto &reference: nativeVertexShader->uniforms)
-                        for (unsigned c = 0; c < 4; ++c) {
-                            const auto bank = reference.bank + bias;
-                            const auto index = std::size_t(reference.index) * 4 + c;
-                            vertexUniforms.push_back(bank < m_vsBlocks.size() && index < m_vsBlocks[bank].size() ? asFloat(m_vsBlocks[bank][index])
-                                                                                                                 : 0.f);
-                        }
+                    gatherUniforms(m_vertexUniformValues, nativeVertexShader->uniforms, m_vsBlocks, bias);
                     draw.vertexStage.shader = nativeVertexShader;
                     draw.vertexStage.constants = m_vsRegs;
-                    draw.vertexStage.uniforms = vertexUniforms;
+                    draw.vertexStage.uniforms = m_vertexUniformValues;
                     std::copy_n(pixelInputParams.begin(), draw.vertexStage.inputParams.size(), draw.vertexStage.inputParams.begin());
                     draw.vertexStage.inputCount = m_pixelInputCount;
                     if (directVertices) {

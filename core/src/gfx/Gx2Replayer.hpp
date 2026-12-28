@@ -807,6 +807,7 @@ namespace Core::Gfx {
             std::map<std::pair<std::vector<std::uint32_t>, bool>, Latte::FragmentShader> m_nativeAuditCache;
             Latte::FragmentShaderCache m_fragmentShaderCache;
             std::array<std::vector<std::uint32_t>, 16> m_psBlocks{};
+            std::vector<float> m_pixelUniformValues, m_vertexUniformValues; // the draw's gathered constants
             std::array<Attrib, kAttribBuffers> m_attribs{};
             struct StreamOutBuffer {
                     std::uint32_t address{}, size{}, context{}, offset{};
