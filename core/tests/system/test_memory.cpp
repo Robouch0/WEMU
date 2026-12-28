@@ -294,11 +294,51 @@ TEST(MemoryTest, WriteGenerationsTrackStoresIntoWatchedPages)
     const auto straddled = memory.writeGeneration(texture, 0x1000);
     ASSERT_NE(memory.hostPtr(texture + 0x800, 8), nullptr);
     EXPECT_NE(memory.writeGeneration(texture, 0x1000), straddled);
-    // Unwatched pages, ranges outside main RAM and untracked stores report nothing.
+    // Unwatched pages, ranges outside main RAM and the overlay arena, and untracked stores report nothing.
     EXPECT_FALSE(memory.writeGeneration(texture, 0x2000));
     EXPECT_FALSE(memory.writeGeneration(Core::Memory::STACK_BASE, 16));
     memory.setUntrackedStores(true);
     EXPECT_FALSE(memory.writeGeneration(texture, 0x1000));
+}
+
+TEST(MemoryTest, WriteGenerationsTrackTheOverlayArena)
+{
+    using Core::Memory;
+    Memory memory(0x10000);
+    constexpr std::uint32_t texture = Memory::OVERLAY_ARENA_BASE + 0x5000, end = Memory::OVERLAY_ARENA_BASE + Memory::OVERLAY_ARENA_SIZE;
+    const auto *direct = memory.directPages() + Memory::kGuestPages;
+    const auto stores = [&](std::uint32_t address) { return direct[address >> Memory::kCodePageShift].load() != 0; };
+    EXPECT_FALSE(memory.writeGeneration(texture, 0x2000));
+    EXPECT_TRUE(stores(texture - 0x1000) && stores(texture) && stores(texture + 0x1000) && stores(texture + 0x2000));
+    memory.watchWrites(texture, 0x2000);
+    // Neither the watched pages nor the one before, whose last store may run into them, are written directly.
+    EXPECT_FALSE(stores(texture - 0x1000) || stores(texture) || stores(texture + 0x1000));
+    EXPECT_TRUE(stores(texture - 0x2000) && stores(texture + 0x2000));
+    auto last = memory.writeGeneration(texture, 0x2000);
+    ASSERT_TRUE(last);
+    const auto advanced = [&] { return std::exchange(last, memory.writeGeneration(texture, 0x2000)) != last; };
+    memory.write<std::uint32_t>(texture - 4, 1);
+    memory.write<std::uint32_t>(texture + 0x2000, 1);
+    memory.write<std::uint32_t>(0x02000000 + 0x5000, 1); // the same offset in main RAM
+    (void) std::as_const(memory).hostPtr(texture, 16);
+    EXPECT_FALSE(advanced());
+    memory.write<std::uint8_t>(texture + 0x1FFF, 2);
+    EXPECT_TRUE(advanced());
+    memory.write<std::uint32_t>(texture - 2, 3);
+    EXPECT_TRUE(advanced());
+    ASSERT_NE(memory.hostPtr(texture - 0x800, 0x1000), nullptr);
+    EXPECT_TRUE(advanced());
+    std::uint32_t expected = 0;
+    EXPECT_TRUE(memory.compareExchange<std::uint32_t>(texture + 0x40, expected, 7));
+    EXPECT_TRUE(advanced());
+    // The arena's last page; nothing past it.
+    memory.watchWrites(end - 16, 16);
+    EXPECT_TRUE(memory.writeGeneration(end - 16, 16));
+    EXPECT_FALSE(memory.writeGeneration(end - 16, 17));
+    // Pages watched before the direct table exists stay out of it.
+    Memory watchedFirst(0x10000);
+    watchedFirst.watchWrites(texture, 1);
+    EXPECT_EQ(watchedFirst.directPages()[Memory::kGuestPages + (texture >> Memory::kCodePageShift)].load(), 0u);
 }
 
 TEST(MemoryTest, WatchedRangesPreserveHolesAndExactBitmapWordBoundaries)

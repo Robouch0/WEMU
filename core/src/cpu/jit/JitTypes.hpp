@@ -39,6 +39,7 @@ namespace Core::Jit {
             const std::atomic<std::uint64_t> *codePages{}; // Memory's decoded-code page bits
             std::atomic<std::uint32_t> *pageWrites{}; // Memory's per-page write counters
             std::uint8_t *overlayArena{}; // host address of Memory::OVERLAY_ARENA_BASE, or null (AArch64)
+            std::atomic<std::uint32_t> *overlayWrites{}; // write counters of its 4 KiB pages
             const void *loadPages{}, *storePages{}; // Memory's direct pages (AArch64)
             std::uint64_t scratch{}; // spill slot of slow paths
             ExitReason reason{};

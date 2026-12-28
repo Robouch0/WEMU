@@ -242,6 +242,7 @@ namespace Core::Jit {
                 context.storePages = pages + Memory::kGuestPages;
                 context.lockedCache = cpu.m_memory.lockedCacheData();
                 context.overlayArena = cpu.m_memory.overlayArenaData();
+                context.overlayWrites = cpu.m_memory.overlayWriteCounters();
                 layout.overlayArena = context.overlayArena != nullptr;
                 context.codePages = cpu.m_memory.codePageBits();
                 context.pageWrites = cpu.m_memory.pageWriteCounters();

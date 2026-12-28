@@ -829,6 +829,12 @@ namespace Core::Jit::Arm64 {
         constexpr std::uint32_t pageMask = (1u << pageShift) - 1;
         const Access access = storeAccess(bytes);
         Label done, notRam, notStack, notOverlay, helper;
+        const auto countWrite = [this](const unsigned counters) { // of page w3: fetch_add(1, acq_rel)
+            ldrOffset(3, 4, Reg::Ctx, counters);
+            add(true, 4, 4, 3, Shift::LSL, 2);
+            movz(false, 6, 1);
+            ldaddal(6, 6, 4);
+        };
         // A watched page without decoded code: store, then advance its write counter as
         // Memory::noteStore does. Code pages and page-crossing stores take the helper.
         sub(false, 2, 1, Reg::App);
@@ -846,10 +852,7 @@ namespace Core::Jit::Arm64 {
         lsrv(true, 4, 4, 3);
         tbnz(4, 0, helper);
         access(Reg::Ram, 2);
-        ldrOffset(3, 4, Reg::Ctx, CTX(pageWrites));
-        add(true, 4, 4, 3, Shift::LSL, 2);
-        movz(false, 6, 1);
-        ldaddal(6, 6, 4); // fetch_add(1, acq_rel)
+        countWrite(CTX(pageWrites));
         bind(done);
         cmp(false, ZR, ZR); // EQ
         ret();
@@ -857,7 +860,17 @@ namespace Core::Jit::Arm64 {
         stackCheck(bytes, notStack, access);
         b(done);
         bind(notStack);
-        overlayArena(bytes, notOverlay, access);
+        // Unwatched pages of the overlay arena are stored into directly: this one is watched.
+        overlayArena(bytes, notOverlay, [&](const A64::Reg base, const A64::Reg offset) {
+            if (bytes > 1) {
+                andImm(false, 6, offset, pageMask);
+                cmpImm12(false, 6, (1u << pageShift) - bytes);
+                b(HI, helper);
+            }
+            access(base, offset);
+            lsr(false, 3, offset, pageShift);
+            countWrite(CTX(overlayWrites));
+        });
         b(done);
         bind(notOverlay);
         lockedCache(bytes, helper, access);

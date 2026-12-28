@@ -365,15 +365,20 @@ TEST_F(HostJitTest, StoresIntoWatchedPagesAreCounted)
     const std::array<std::uint32_t, 5> words{0x90640000, 0xF0240008, 0xD8240010, 0xBFC40018, 0x48000004};
     if (!compile(words))
         GTEST_SKIP();
-    constexpr unsigned page = 1u << Core::Memory::kCodePageShift, watched = app + 0x10 * page;
+    constexpr unsigned page = 1u << Core::Memory::kCodePageShift;
     auto &memory = cpu->m_memory;
     cpu->m_gqr[0] = 0;
     cpu->m_gpr[3] = 0x12345678u;
     cpu->m_fpr[1] = 1.5;
     cpu->m_ps1[1] = -2.0;
-    memory.watchWrites(watched, page);
-    // On the page, then with each store in turn running into it from the page before.
-    for (const auto base: {watched, watched + 0x801, watched + page - 32, watched - 2, watched - 10, watched - 14, watched - 18, watched - 26, watched - 30}) {
+    // On the page, then with each store in turn running into it from the page before; in main RAM and in
+    // the overlay arena.
+    constexpr std::array regions{app + 0x10 * page, Core::Memory::OVERLAY_ARENA_BASE + 0x10 * page};
+    constexpr std::array offsets{0, 0x801, int(page) - 32, -2, -10, -14, -18, -26, -30};
+    for (unsigned test = 0; test < regions.size() * offsets.size(); ++test) {
+        const std::uint32_t watched = regions[test / offsets.size()];
+        const std::uint32_t base = watched + std::uint32_t(offsets[test % offsets.size()]);
+        memory.watchWrites(watched, page);
         SCOPED_TRACE(base);
         const auto run = [&](bool interpreter) {
             cpu->m_pc = 0;

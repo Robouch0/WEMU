@@ -79,7 +79,10 @@ namespace Core {
                 // calloc hands out lazily zeroed pages for a block this large, so the arena costs
                 // nothing until a title touches it.
                 m_overlayArena.reset(static_cast<char *>(std::calloc(OVERLAY_ARENA_SIZE, 1)));
-                m_tracking = std::make_unique<WriteTracking>((size >> kCodePageShift) / 64 + 1, (size >> kCodePageShift) + 1);
+                // Main RAM's pages, then the overlay arena's.
+                m_overlayPages = ((size >> kCodePageShift) / 64 + 1) * 64;
+                const auto trackedPages = m_overlayPages + (OVERLAY_ARENA_SIZE >> kCodePageShift);
+                m_tracking = std::make_unique<WriteTracking>((trackedPages + 63) / 64, trackedPages);
                 m_slowPages = m_tracking->slowPages.data();
             }
 
@@ -141,7 +144,8 @@ namespace Core {
                     }
                     if (code)
                         m_tracking->codeEpoch.fetch_add(1, std::memory_order_acq_rel);
-                }
+                } else if (ptr && inOverlayArena(address))
+                    noteOverlayStore(address, bytes);
                 return ptr;
             }
 
@@ -211,13 +215,13 @@ namespace Core {
                 m_tracking->codeEpoch.fetch_add(1, std::memory_order_acq_rel);
             }
             // Write tracking for host caches of guest data (decoded textures, converted vertex
-            // arrays). watchWrites() arms the main-RAM pages of a range for good; every later store
-            // into them through write() or a writable hostPtr() advances writeGeneration(). Stores
+            // arrays), in main RAM and in the overlay arena, where some titles keep most of their
+            // graphics data. watchWrites() arms the pages of a range for good; every later store into them through write() or a writable hostPtr() advances writeGeneration(). Stores
             // that bypass Memory (native code) make it report nothing while setUntrackedStores is set,
             // so callers compare bytes instead.
             void watchWrites(const std::uint32_t address, const std::size_t bytes) const noexcept
             {
-                const auto pages = mainPages(address, bytes);
+                const auto pages = trackedPages(address, bytes);
                 if (!pages)
                     return;
                 for (auto word = pages->first / 64; word <= pages->second / 64; ++word) {
@@ -232,7 +236,7 @@ namespace Core {
             }
             [[nodiscard]] std::optional<std::uint64_t> writeGeneration(const std::uint32_t address, const std::size_t bytes) const noexcept
             {
-                const auto pages = mainPages(address, bytes);
+                const auto pages = trackedPages(address, bytes);
                 if (!pages || m_tracking->untracked.load(std::memory_order_relaxed))
                     return std::nullopt;
                 // Validate each bitmap word once, then sum the page counters. Large
@@ -254,20 +258,23 @@ namespace Core {
             {
                 if (!writeGeneration(address, bytes))
                     return false;
-                const auto pages = mainPages(address, bytes);
+                const auto pages = trackedPages(address, bytes);
                 stamps.resize(pages->second - pages->first + 1);
                 for (auto page = pages->first; page <= pages->second; ++page)
                     stamps[page - pages->first] = m_tracking->pageWrites[page].load(std::memory_order_acquire);
                 return true;
             }
             void setUntrackedStores(const bool untracked) noexcept { m_tracking->untracked.store(untracked, std::memory_order_relaxed); }
-            // One bit per main-RAM page holding decoded code or watched data. Generated code stores
+            // One bit per main-RAM page holding decoded code or watched data (the overlay arena's come
+            // after them). Generated code stores
             // directly only into clear pages and sends the others through write().
             [[nodiscard]] const std::atomic<std::uint64_t> *slowPages() const noexcept { return m_slowPages; }
             // For generated code that tracks stores itself (as noteStore does): a slow page whose
             // code bit is clear only needs its write counter advanced after the store.
             [[nodiscard]] const std::atomic<std::uint64_t> *codePageBits() const noexcept { return m_tracking->codePages.data(); }
             [[nodiscard]] std::atomic<std::uint32_t> *pageWriteCounters() noexcept { return m_tracking->pageWrites.data(); }
+            // The same for the overlay arena, whose pages never have a code bit.
+            [[nodiscard]] std::atomic<std::uint32_t> *overlayWriteCounters() noexcept { return m_tracking->pageWrites.data() + m_overlayPages; }
             // For generated code, one entry per 4 KiB page of the guest's address space: what to add to a
             // guest address to get its host address, or 0 when the access must go through Memory. An
             // entry also covers an access that runs into the next page. Loads use the first
@@ -295,14 +302,15 @@ namespace Core {
                 map(OVERLAY_ARENA_BASE, OVERLAY_ARENA_SIZE);
                 for (const auto cache: LOCKED_CACHE_BASES)
                     map(cache, LOCKED_CACHE_SIZE);
-                for (std::size_t page = 0; page << kCodePageShift < m_memory.size(); ++page)
+                for (std::size_t page = 0; page < m_tracking->pageWrites.size(); ++page)
                     if (isSlow(page, std::memory_order_seq_cst))
                         refuseDirectStores(page);
                 return m_directPages.get();
             }
             // The cores' locked caches, LOCKED_CACHE_SIZE bytes each, back to back.
             [[nodiscard]] std::uint8_t *lockedCacheData() noexcept { return reinterpret_cast<std::uint8_t *>(m_lockedCache.data()); }
-            // OVERLAY_ARENA_SIZE bytes no write tracking applies to; null when the host refused them.
+            // OVERLAY_ARENA_SIZE bytes; null when the host refused them. Stores into a page without a
+            // direct entry (see directPages) must advance its counter in overlayWriteCounters().
             [[nodiscard]] std::uint8_t *overlayArenaData() noexcept { return reinterpret_cast<std::uint8_t *>(m_overlayArena.get()); }
             // With several host threads, a core may miss this flag when another one clears it: it then
             // leaves its block later, at the next codeEpoch() check, as PowerPC code expects without icbi.
@@ -329,8 +337,11 @@ namespace Core {
                         __atomic_compare_exchange_n(reinterpret_cast<T *>(ptr), &held, std::byteswap(desired), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
                 expected = std::byteswap(held);
                 const std::size_t offset = static_cast<std::size_t>(address) - m_virtAddress;
-                if (stored && address >= m_virtAddress && offset < m_memory.size() && isSlowPage(offset))
-                    noteStore(offset, sizeof(T));
+                if (stored && address >= m_virtAddress && offset < m_memory.size()) {
+                    if (isSlowPage(offset))
+                        noteStore(offset, sizeof(T));
+                } else if (stored && inOverlayArena(address))
+                    noteOverlayStore(address, sizeof(T));
                 return stored;
             }
             // Applies `change` to the guest value at `address` atomically and returns the previous one.
@@ -480,12 +491,14 @@ namespace Core {
             {
                 return m_tracking->watchedPages[page / 64].load(std::memory_order_relaxed) >> (page % 64) & 1;
             }
-            // Stores starting on main-RAM page `page`, or running into it from the page before.
+            // Stores starting on tracked page `page`, or running into it from the page before.
             void refuseDirectStores(const std::size_t page) const noexcept
             {
                 if (!m_directPages)
                     return;
-                auto *entry = &m_directPages[kGuestPages + (m_virtAddress >> kCodePageShift) + page];
+                const auto guestPage = page < m_overlayPages ? (m_virtAddress >> kCodePageShift) + page
+                                                             : (OVERLAY_ARENA_BASE >> kCodePageShift) + (page - m_overlayPages);
+                auto *entry = &m_directPages[kGuestPages + guestPage];
                 entry->store(0, std::memory_order_seq_cst);
                 if (page)
                     entry[-1].store(0, std::memory_order_seq_cst);
@@ -530,6 +543,20 @@ namespace Core {
                 if (ptr == nullptr)
                     throw MemoryException(std::format("Unmapped write<{}> @ 0x{:08X}", sizeof(T), address));
                 std::memcpy(ptr, &swapped, sizeof(T));
+                if (inOverlayArena(address))
+                    noteOverlayStore(address, sizeof(T));
+            }
+            [[nodiscard]] static bool inOverlayArena(const std::uint32_t address) noexcept
+            {
+                return address >= OVERLAY_ARENA_BASE && address - OVERLAY_ARENA_BASE < OVERLAY_ARENA_SIZE;
+            }
+            // A store that fits in the overlay arena. Its pages never hold tracked code.
+            void noteOverlayStore(const std::uint32_t address, const std::size_t bytes) noexcept
+            {
+                const std::size_t offset = address - OVERLAY_ARENA_BASE;
+                for (std::size_t page = offset >> kCodePageShift, last = (offset + bytes - 1) >> kCodePageShift; page <= last; ++page)
+                    if (isWatchedPage(m_overlayPages + page))
+                        m_tracking->pageWrites[m_overlayPages + page].fetch_add(1, std::memory_order_acq_rel);
             }
             void noteStore(const std::size_t offset, const std::size_t bytes) noexcept
             {
@@ -542,13 +569,19 @@ namespace Core {
                         m_tracking->pageWrites[page].fetch_add(1, std::memory_order_acq_rel);
                 }
             }
-            [[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>> mainPages(const std::uint32_t address,
-                                                                                       const std::size_t bytes) const noexcept
+            // First and last tracked page of a range that fits in main RAM or in the overlay arena.
+            [[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>> trackedPages(const std::uint32_t address,
+                                                                                          const std::size_t bytes) const noexcept
             {
-                const std::size_t offset = static_cast<std::size_t>(address) - m_virtAddress;
-                if (!bytes || address < m_virtAddress || offset >= m_memory.size() || bytes > m_memory.size() - offset)
+                if (!bytes)
                     return std::nullopt;
-                return std::pair{offset >> kCodePageShift, (offset + bytes - 1) >> kCodePageShift};
+                const std::size_t offset = static_cast<std::size_t>(address) - m_virtAddress;
+                if (address >= m_virtAddress && offset < m_memory.size() && bytes <= m_memory.size() - offset)
+                    return std::pair{offset >> kCodePageShift, (offset + bytes - 1) >> kCodePageShift};
+                const std::size_t overlay = static_cast<std::size_t>(address) - OVERLAY_ARENA_BASE;
+                if (m_overlayArena && inOverlayArena(address) && bytes <= OVERLAY_ARENA_SIZE - overlay)
+                    return std::pair{m_overlayPages + (overlay >> kCodePageShift), m_overlayPages + ((overlay + bytes - 1) >> kCodePageShift)};
+                return std::nullopt;
             }
 
             std::vector<char> m_memory;
@@ -559,6 +592,7 @@ namespace Core {
                     void operator()(void *ptr) const noexcept { std::free(ptr); }
             };
             std::unique_ptr<char, FreeDeleter> m_overlayArena;
+            std::size_t m_overlayPages{}; // tracked page of the overlay arena's first one
             std::unique_ptr<WriteTracking> m_tracking;
             std::atomic<std::uint64_t> *m_slowPages{};
             std::unique_ptr<std::atomic<std::uintptr_t>[], FreeDeleter> m_directPages;
