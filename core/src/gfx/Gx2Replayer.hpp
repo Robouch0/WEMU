@@ -215,6 +215,7 @@ namespace Core::Gfx {
             struct DepthBacking {
                     std::vector<float> pixels;
                     std::shared_ptr<RasterReadback> pending;
+                    std::shared_ptr<RasterReadback> copied; // the pending version readDepth() copied to pixels
                     // A clear not yet written to pixels: most cleared depth surfaces are only
                     // rendered on the GPU, so filling the host copy is deferred to its first use.
                     std::optional<float> clear;
@@ -253,6 +254,9 @@ namespace Core::Gfx {
             mutable std::uint64_t m_depthAliases{}; // advances when liveDepthBacking() may answer differently
             [[nodiscard]] bool liveDepthBacking(const SurfaceKey &key) const;
             DepthBacking *depthBacking(const Surface &s, bool resolve = true, bool applyClear = true) const;
+            // Pixels for the CPU to read. A version on the GPU stays the current one: BotW's particles read
+            // the depth of every picture, which went back to the GPU for each target of the next draw.
+            const std::vector<float> *readDepth(const Surface &s) const;
             // Current versions of an array view's layers when at least one was rendered as its own
             // surface (a pending GPU version); layers never rendered come from guest memory.
             std::vector<std::shared_ptr<RasterReadback>> renderedArrayLayers(const Surface &surface, bool &depthLayers);

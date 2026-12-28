@@ -875,6 +875,22 @@ namespace Core::Gfx {
         return &backing;
     }
 
+    const std::vector<float> *Gx2Replayer::readDepth(const Surface &s) const
+    {
+        auto *backing = depthBacking(s, false);
+        if (!backing)
+            return nullptr;
+        if (backing->pending && backing->copied != backing->pending) {
+            const auto &bytes = backing->pending->resolve();
+            if (bytes.size() != backing->pixels.size() * sizeof(float))
+                throw std::runtime_error("Depth backend returned an incomplete surface");
+            std::memcpy(backing->pixels.data(), bytes.data(), bytes.size());
+            backing->changed();
+            backing->copied = backing->pending;
+        }
+        return &backing->pixels;
+    }
+
     void Gx2Replayer::clearDepthSurface(const Surface &original, float depth, unsigned flags, unsigned stencil)
     {
         const auto s = attachmentSurface(original);
@@ -2372,8 +2388,7 @@ namespace Core::Gfx {
         depthKey.format = s.format;
         const std::vector<float> *depthPixels = depthFeedback;
         if (!depthPixels && liveDepthBacking(depthKey))
-            if (const auto *backing = depthBacking(s))
-                depthPixels = &backing->pixels;
+            depthPixels = readDepth(s);
         TexelSource source;
         source.memory = m_mem;
         if (feedback) {
@@ -4449,18 +4464,23 @@ namespace Core::Gfx {
                     std::vector<unsigned> &slots;
                     ~SplitScope() { slots.clear(); }
                 } splitScope{m_splitSlots};
-                for (const auto mask: {writableColors & ~feedbackMask, writableColors & feedbackMask})
-                    for (auto rest = mask; rest; rest &= rest - 1)
-                        m_splitSlots.push_back(unsigned(std::countr_zero(rest)));
+                const auto listSlots = [&](unsigned last) {
+                    m_splitSlots.clear();
+                    for (const auto mask: {writableColors & ~last, writableColors & last})
+                        for (auto rest = mask; rest; rest &= rest - 1)
+                            m_splitSlots.push_back(unsigned(std::countr_zero(rest)));
+                };
+                listSlots(0);
                 // Once with every target attached, when they are all on the GPU already: preparing the
                 // draw again for each target was half of the replay in BotW's G-buffer. A target it
-                // samples too is read before any is written, as below.
+                // samples too is copied before any is written, so their order, which the shader depends
+                // on, is always the same.
                 static const bool combineTargets = [] {
                     const auto *value = std::getenv("WEMU_NATIVE_COMBINE_TARGETS");
                     return (!value || value[0] != '0') && !std::getenv("WEMU_NATIVE_VERIFY_EVERY");
                 }();
                 const bool combinable = combineTargets && !m_nativeVerifyEvery && deferredReadback() &&
-                                        (!m_depthTest || !m_depth.imagePtr || (depth ? bool(depth->pending) : !writesDepth)) &&
+                                        (!m_depthTest || !m_depth.imagePtr || (depth ? depth->pending || depth->clear : !writesDepth)) &&
                                         std::ranges::all_of(m_splitSlots, [&](unsigned slot) { return combinableTarget(m_colorBuffers[slot]); });
                 // Targets no draw has written yet go to the GPU first. Rendering that first draw one
                 // target at a time took a host shader for each, used once.
@@ -4496,6 +4516,7 @@ namespace Core::Gfx {
                     }
                     --m_stats.draws;
                 }
+                listSlots(feedbackMask);
                 m_splitIndex = 0;
                 for (auto remaining = writableColors; remaining; ++m_splitIndex) {
                     const auto slot = m_splitSlots[m_splitIndex];

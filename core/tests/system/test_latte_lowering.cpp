@@ -6023,7 +6023,8 @@ TEST(VulkanDepthTest, SplitColorPassesFuseWithoutChangingTheirImages)
                 vertices[v].inputs[1] = v < 3 ? std::array{0.f, .125f * float(index), 0.f, .5f} : std::array{1.f, 1.f, 1.f, 1.f};
                 vertices[v].inputs[2] = {vertices[v].x / float(size), vertices[v].y / float(size), 0, 0};
             }
-            const auto inputDepth = depthTarget;
+            const bool cleared = index == 2; // the depth starts again from a clear not done yet
+            const auto inputDepth = cleared ? nullptr : depthTarget;
             const auto sampled = targets[1];
             bool separated = false;
             // Combined: the last pass brings the first one's target along.
@@ -6047,6 +6048,8 @@ TEST(VulkanDepthTest, SplitColorPassesFuseWithoutChangingTheirImages)
                 draw.supersedesTarget = true;
                 draw.depth = {true, true, 3, DepthFormat::Float32, depth, size, size, size, inputDepth};
                 draw.depth.preserveInput = pass == 0;
+                if (cleared)
+                    draw.depth.clear = 1.f;
                 if (fuse)
                     draw.split = {both, pass, 2};
                 if (mode == Mode::Combined && pass == 1 && !separated) {
@@ -6110,8 +6113,8 @@ TEST(VulkanDepthTest, SplitColorPassesFuseWithoutChangingTheirImages)
         for (const bool interrupt: {false, true}) {
             SCOPED_TRACE(interrupt);
             const auto fused = run(*program, Mode::Fused, interrupt);
-            // The first draw uploads its attachments, so it stays split.
-            EXPECT_EQ(fused.fused, interrupt ? 4u : 5u);
+            // The first draw uploads its attachments and the third clears its depth, so they stay split.
+            EXPECT_EQ(fused.fused, interrupt ? 3u : 4u);
             EXPECT_EQ(fused.colors, separate.colors);
             EXPECT_EQ(fused.depth, separate.depth);
             const auto combined = run(*program, Mode::Combined, interrupt);

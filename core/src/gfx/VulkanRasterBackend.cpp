@@ -7075,12 +7075,14 @@ void main() {{
         }
         std::vector<Context::FusedTarget> attachments;
         if (!draw.attachments.empty()) {
-            // Everything stays in place: any other case needs the copies of separate passes.
+            // Everything stays in place, but for a depth buffer that starts from a clear: any other case
+            // needs the copies of separate passes.
             const auto inPlace = [](const auto &image) { return image && image->direct && image->initialized; };
             const auto &context = *m_impl->context;
             const auto &limits = context.deviceProperties.limits;
             if (!direct || !fusedFragment || !draw.supersedesTarget || !draw.channelMask || !inPlace(targetSource) ||
-                (draw.depth.test && (!inPlace(depthSource) || draw.depth.preserveInput || draw.depth.stencil.test || draw.depth.stencil.clear)) ||
+                (draw.depth.test && (!(depthSource ? inPlace(depthSource) : bool(draw.depth.clear)) || draw.depth.preserveInput ||
+                                     draw.depth.stencil.test || draw.depth.stencil.clear)) ||
                 draw.attachments.size() >= std::min(limits.maxColorAttachments, limits.maxFragmentOutputAttachments))
                 return reject("Color attachments need separate passes");
             unsigned bytes = colorElementBytes(draw.colorFormat);
