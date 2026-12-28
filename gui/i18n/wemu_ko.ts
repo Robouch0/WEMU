@@ -385,8 +385,8 @@
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="560"/>
-        <source>Shaders: none known yet. Play once, and those the game used can be prepared.</source>
-        <translation>셰이더: 아직 알려진 것이 없습니다. 한 번 플레이하면 게임이 사용한 셰이더를 준비할 수 있습니다.</translation>
+        <source>Reading the game&apos;s files…</source>
+        <translation>게임 파일을 읽는 중…</translation>
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="561"/>
@@ -395,8 +395,8 @@
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="562"/>
-        <source>Shaders ready (%1 from your sessions). New places may need others.</source>
-        <translation>셰이더 준비 완료(플레이에서 확인된 %1개). 새로운 장소에서는 다른 셰이더가 필요할 수 있습니다.</translation>
+        <source>Shaders ready (%1). A few may still be compiled while you play.</source>
+        <translation>셰이더 준비 완료(%1개). 일부는 플레이 중에 컴파일될 수 있습니다.</translation>
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="563"/>
@@ -410,8 +410,8 @@
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="565"/>
-        <source>Shaders: never prepared (%1 from your sessions).</source>
-        <translation>셰이더: 준비한 적 없음(플레이에서 확인된 %1개).</translation>
+        <source>Shaders: never prepared. It takes a few minutes, once.</source>
+        <translation>셰이더: 준비한 적 없음. 몇 분이 걸리며 한 번만 하면 됩니다.</translation>
     </message>
 </context>
 <context>

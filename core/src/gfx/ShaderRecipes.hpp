@@ -51,6 +51,7 @@ namespace Core::Gfx {
     class ShaderRecipes {
         public:
             // Reads the file. With `record`, also locks it and appends what the add functions are given.
+            // Without a directory, holds what it is given in memory only.
             ShaderRecipes(const std::string &directory, const std::string &executable, bool record);
             ~ShaderRecipes();
             ShaderRecipes(const ShaderRecipes &) = delete;

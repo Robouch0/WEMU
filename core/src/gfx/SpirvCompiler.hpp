@@ -61,6 +61,8 @@ namespace Core::Gfx {
                 const std::lock_guard lock(m_mutex);
                 return cachedModulesLocked();
             }
+            // Deletes the stored modules used longest ago beyond this size: those of earlier builds.
+            void trim(std::uint64_t capacityBytes) const;
             std::uint64_t diskHits() const noexcept { return m_diskHits.load(std::memory_order_relaxed); }
 
         private:

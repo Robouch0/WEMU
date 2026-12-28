@@ -2,12 +2,13 @@
 ** EPITECH PROJECT, 2026
 ** core
 ** File description:
-** ShaderPreparation -- compiles a game's known shaders without running it
+** ShaderPreparation -- compiles a game's shaders without running it
 */
 
 #include "gfx/ShaderPreparation.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -25,6 +26,7 @@
     #include <sys/sysctl.h>
 #endif
 
+#include "gfx/GameShaders.hpp"
 #include "gfx/PipelineBlobStore.hpp"
 #include "gfx/ShaderRecipes.hpp"
 #include "gfx/VulkanPortability.hpp"
@@ -124,8 +126,9 @@ namespace Core::Gfx::ShaderPreparation {
             std::istringstream text(readState(stateFile(executable)));
             std::string stamp;
             std::size_t prepared{}, failed{}, total{};
-            if (!(text >> stamp >> prepared >> failed >> total) || !state.known)
+            if (!(text >> stamp >> prepared >> failed >> total))
                 return state;
+            state.known = std::max(state.known, total); // with those of the game's files
             state.prepared = prepared;
             state.failed = failed;
             // Pipelines noted since then were compiled by the session that met them.
@@ -133,6 +136,108 @@ namespace Core::Gfx::ShaderPreparation {
                          : prepared + failed < total ? State::Kind::Partial
                                                      : State::Kind::Ready;
             return state;
+        }
+
+        // The pipelines sessions noted: their number, and that of damaged records.
+        std::pair<std::size_t, unsigned> addPlayed(ShaderRecipes &recipes, const std::string &executable)
+        {
+            const ShaderRecipes noted(SpirvCompiler::defaultCacheDirectory(), executable, false);
+            for (const auto &[name, module]: noted.modules())
+                recipes.addModule(module);
+            for (const auto &pipeline: noted.pipelines())
+                recipes.addPipeline(pipeline);
+            return {recipes.pipelines().size(), noted.damagedRecords()};
+        }
+
+        // Folders the game reads: its content, over that of the title it updates.
+        std::vector<std::filesystem::path> contentFolders(const std::string &executable)
+        {
+            std::vector<std::filesystem::path> folders{std::filesystem::path(executable).parent_path().parent_path() / "content"};
+            const char *layers = std::getenv("WEMU_CONTENT_LAYER");
+            std::istringstream list(layers ? layers : "");
+            for (std::string folder; std::getline(list, folder, ':');)
+                if (std::error_code error; !folder.empty() && !std::filesystem::equivalent(folder, folders.front(), error))
+                    folders.emplace_back(folder);
+            return folders;
+        }
+
+        // Pipelines covering every program of the game's files that no session has met yet, each
+        // shader compiled once: with the program the files pair it with when that one is still
+        // missing too, else with any. The likeliest shaders of all programs come first.
+        void addExpected(ShaderRecipes &recipes, const std::string &executable, unsigned threads)
+        {
+            const auto shaders = findGameShaders(contentFolders(executable), threads, [](auto, auto) { return !g_stop; });
+            std::vector<std::vector<ModuleRecipe>> vertex(shaders.vertex.size()), pixel(shaders.pixel.size());
+            std::atomic<std::size_t> next{};
+            std::vector<std::thread> workers;
+            for (unsigned i = 0; i < std::max(threads, 1u); ++i)
+                workers.emplace_back([&] {
+                    for (std::size_t index; !g_stop && (index = next.fetch_add(1)) < vertex.size() + pixel.size();)
+                        if (index < vertex.size())
+                            vertex[index] = expectedVertexShaders(shaders.vertex[index]);
+                        else
+                            pixel[index - vertex.size()] = expectedPixelShaders(shaders.pixel[index - vertex.size()]);
+                });
+            for (auto &worker: workers)
+                worker.join();
+            if (g_stop)
+                return;
+            // The other stage of a pipeline that is only there for one of its shaders.
+            struct Stage {
+                    std::uint64_t name{};
+                    unsigned attributes{}, targets{};
+            };
+            const auto name = [&](const ModuleRecipe &recipe) {
+                const auto known = recipes.modules().size();
+                const auto added = recipes.addModule(recipe);
+                return std::pair(added, recipes.modules().size() > known);
+            };
+            const auto attributes = [&](std::size_t index, const ModuleRecipe &recipe) {
+                return shaders.vertex[index].inputs + (recipe.lowering->vertexIndexSlot ? 1 : 0);
+            };
+            const auto targets = [](const ModuleRecipe &recipe) { return std::max<unsigned>(1, unsigned(recipe.lowering->slots.size())); };
+            Stage anyVertex, anyPixel;
+            for (std::size_t i = 0; !anyVertex.name && i < vertex.size(); ++i)
+                if (!vertex[i].empty())
+                    anyVertex = {recipes.addModule(vertex[i].front()), attributes(i, vertex[i].front()), 0};
+            for (std::size_t i = 0; !anyPixel.name && i < pixel.size(); ++i)
+                if (!pixel[i].empty())
+                    anyPixel = {recipes.addModule(pixel[i].front()), 0, targets(pixel[i].front())};
+            if (!anyVertex.name || !anyPixel.name)
+                return;
+            const auto add = [&](const Stage &first, const Stage &second) {
+                recipes.addPipeline({first.name, second.name, VulkanRasterBackend::plainState(first.attributes, second.targets)});
+            };
+            add(anyVertex, anyPixel);
+            std::vector<std::vector<std::uint32_t>> partners(pixel.size());
+            for (const auto &[first, second]: shaders.pairs)
+                partners[second].push_back(first);
+            for (std::size_t rank = 0, left = 1; left; ++rank) {
+                left = 0;
+                for (std::size_t i = 0; i < pixel.size(); ++i) {
+                    if (pixel[i].size() <= rank)
+                        continue;
+                    ++left;
+                    const auto [second, added] = name(pixel[i][rank]);
+                    if (!added)
+                        continue;
+                    Stage partner = anyVertex;
+                    for (const auto candidate: partners[i])
+                        if (vertex[candidate].size() > rank)
+                            if (const auto [first, missing] = name(vertex[candidate][rank]); missing) {
+                                partner = {first, attributes(candidate, vertex[candidate][rank]), 0};
+                                break;
+                            }
+                    add(partner, {second, 0, targets(pixel[i][rank])});
+                }
+                for (std::size_t i = 0; i < vertex.size(); ++i) {
+                    if (vertex[i].size() <= rank)
+                        continue;
+                    ++left;
+                    if (const auto [first, added] = name(vertex[i][rank]); added)
+                        add({first, attributes(i, vertex[i][rank]), 0}, anyPixel);
+                }
+            }
         }
     } // namespace
 
@@ -165,16 +270,18 @@ namespace Core::Gfx::ShaderPreparation {
         ::sigaction(SIGINT, &action, nullptr);
         const auto parent = ::getppid();
         const auto start = std::chrono::steady_clock::now();
-        const ShaderRecipes recipes(SpirvCompiler::defaultCacheDirectory(), executable, false);
+        // The system's compiler works in other processes: leave it, and the desktop, some cores.
+        auto threads = std::max(2u, std::thread::hardware_concurrency() * 3 / 4);
+        if (const char *configured = std::getenv("WEMU_PREPARE_THREADS"))
+            threads = unsigned(std::strtoul(configured, nullptr, 10));
+        ShaderRecipes recipes({}, executable, false);
+        const auto [played, damaged] = addPlayed(recipes, executable);
+        addExpected(recipes, executable, threads);
         VulkanRasterBackend::Prepared result;
         if (!recipes.pipelines().empty()) {
-            // The system's compiler works in other processes: leave it, and the desktop, some cores.
-            auto threads = std::max(2u, std::thread::hardware_concurrency() * 3 / 4);
-            if (const char *configured = std::getenv("WEMU_PREPARE_THREADS"))
-                threads = unsigned(std::strtoul(configured, nullptr, 10));
             VulkanRasterBackend backend;
             std::size_t shown = ~std::size_t{};
-            result = backend.prepare(recipes, threads, [&](std::size_t done, std::size_t total) {
+            result = backend.prepare(recipes, played, threads, [&](std::size_t done, std::size_t total) {
                 if (done != shown) {
                     std::printf("progress %zu %zu\n", done, total);
                     std::fflush(stdout);
@@ -184,11 +291,14 @@ namespace Core::Gfx::ShaderPreparation {
             });
         } // the backend stores its caches here
         const auto prepared = result.done - result.failed;
+        // Room for a dozen games, and for one earlier build of a few.
+        if (result.total && !g_stop)
+            SpirvCompiler(SpirvCompiler::defaultCacheDirectory()).trim(std::uint64_t{2} << 30);
         if (result.total)
             writeState(stateFile(executable), std::format("{} {} {} {}\n", environment(), prepared, result.failed, result.total));
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
-        std::printf("result %zu %zu %zu %.1f stored=%zu modules=%zu damaged=%u\n", prepared, result.failed, result.total, elapsed.count(),
-                    result.stored, recipes.modules().size(), recipes.damagedRecords());
+        std::printf("result %zu %zu %zu %.1f stored=%zu modules=%zu damaged=%u played=%zu\n", prepared, result.failed, result.total,
+                    elapsed.count(), result.stored, recipes.modules().size(), damaged, played);
         std::fflush(stdout);
         return 0;
     }

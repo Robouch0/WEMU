@@ -515,14 +515,14 @@ Rectangle {
                 onClicked: page.launchCurrent()
             }
 
-            // Compiles the game's known shaders now rather than in the middle of a game.
+            // Compiles the game's shaders now rather than in the middle of a game.
             MenuButton {
                 id: shaderButton
                 Layout.fillWidth: true
                 readonly property string rpxPath: page.selected ? page.selected.gameRpxPath : ""
                 readonly property var shaders: ShaderPreparer.revision, ShaderPreparer.state(rpxPath)
                 readonly property bool preparing: ShaderPreparer.current !== "" && ShaderPreparer.current === rpxPath
-                enabled: preparing || ShaderPreparer.current === "" && shaders.known > 0
+                enabled: preparing || ShaderPreparer.current === "" && shaders.kind !== ""
                 soft: preparing
                 text: !preparing ? qsTr("Prepare shaders") : ShaderPreparer.stopping ? qsTr("Stopping…") : qsTr("Stop")
                 KeyNavigation.right: grid
@@ -552,15 +552,15 @@ Rectangle {
                 Layout.fillWidth: true
                 text: {
                     const shaders = shaderButton.shaders
+                    if (shaderButton.preparing && ShaderPreparer.total === 0) return qsTr("Reading the game's files…")
                     if (shaderButton.preparing) return qsTr("%1 of %2 shaders").arg(ShaderPreparer.done).arg(ShaderPreparer.total)
                     if (shaders.error) return qsTr("The preparation stopped unexpectedly. Try again.")
                     if (shaders.kind === "") return ""
-                    if (shaders.known === 0) return qsTr("Shaders: none known yet. Play once, and those the game used can be prepared.")
                     const failed = shaders.failed > 0 ? " " + qsTr("%1 could not be compiled.").arg(shaders.failed) : ""
-                    if (shaders.kind === "ready") return qsTr("Shaders ready (%1 from your sessions). New places may need others.").arg(shaders.prepared) + failed
+                    if (shaders.kind === "ready") return qsTr("Shaders ready (%1). A few may still be compiled while you play.").arg(shaders.prepared) + failed
                     if (shaders.kind === "partial") return qsTr("Shaders: %1 of %2 prepared.").arg(shaders.prepared).arg(shaders.known) + failed
                     if (shaders.kind === "outdated") return qsTr("Shaders: to prepare again after an update.")
-                    return qsTr("Shaders: never prepared (%1 from your sessions).").arg(shaders.known)
+                    return qsTr("Shaders: never prepared. It takes a few minutes, once.")
                 }
                 visible: text !== ""
                 font.pixelSize: Theme.fontCaption

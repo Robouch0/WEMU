@@ -138,6 +138,7 @@ add_library(core STATIC
         src/gfx/SpirvCompiler.cpp
         src/gfx/PipelineBlobStore.cpp
         src/gfx/PipelineCacheStore.cpp
+        src/gfx/GameShaders.cpp
         src/gfx/ShaderRecipes.cpp
         src/gfx/ShaderPreparation.cpp
         src/gfx/VulkanRasterBackend.cpp
@@ -195,7 +196,7 @@ target_compile_definitions(core PUBLIC WEMU_LOG_LEVEL=${WEMU_LOG_LEVEL})
 # compiled again (see ShaderPreparation).
 set(shader_identity "")
 foreach(shader_source IN ITEMS LatteProgram.cpp LatteProgram.hpp LatteShaderLowering.cpp LatteShaderLowering.hpp SpirvCompiler.cpp
-        VulkanRasterBackend.cpp ShaderRecipes.cpp)
+        VulkanRasterBackend.cpp ShaderRecipes.cpp GameShaders.cpp)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/${shader_source}")
     file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/${shader_source}" shader_hash)
     string(APPEND shader_identity "${shader_hash}")

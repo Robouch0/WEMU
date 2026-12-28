@@ -385,8 +385,8 @@
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="560"/>
-        <source>Shaders: none known yet. Play once, and those the game used can be prepared.</source>
-        <translation>Shaders : aucun connu pour l&apos;instant. Jouez une fois, et ceux que le jeu a utilisés pourront être préparés.</translation>
+        <source>Reading the game&apos;s files…</source>
+        <translation>Lecture des fichiers du jeu…</translation>
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="561"/>
@@ -395,8 +395,8 @@
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="562"/>
-        <source>Shaders ready (%1 from your sessions). New places may need others.</source>
-        <translation>Shaders prêts (%1 vus dans vos parties). De nouveaux lieux peuvent en demander d&apos;autres.</translation>
+        <source>Shaders ready (%1). A few may still be compiled while you play.</source>
+        <translation>Shaders prêts (%1). Quelques-uns peuvent encore être compilés pendant la partie.</translation>
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="563"/>
@@ -410,8 +410,8 @@
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="565"/>
-        <source>Shaders: never prepared (%1 from your sessions).</source>
-        <translation>Shaders : jamais préparés (%1 vus dans vos parties).</translation>
+        <source>Shaders: never prepared. It takes a few minutes, once.</source>
+        <translation>Shaders : jamais préparés. Cela prend quelques minutes, une seule fois.</translation>
     </message>
 </context>
 <context>

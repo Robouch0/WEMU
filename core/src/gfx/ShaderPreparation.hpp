@@ -2,7 +2,7 @@
 ** EPITECH PROJECT, 2026
 ** core
 ** File description:
-** ShaderPreparation -- compiles a game's known shaders without running it
+** ShaderPreparation -- compiles a game's shaders without running it
 */
 
 #pragma once
@@ -17,7 +17,7 @@ namespace Core::Gfx::ShaderPreparation {
     struct State {
             enum class Kind { Never, Partial, Ready, Outdated };
             Kind kind{Kind::Never};
-            std::size_t known{}; // pipelines the recipes describe
+            std::size_t known{}; // pipelines the recipes describe, or those of the last preparation
             std::size_t prepared{}, failed{}; // by the last preparation, failed ones not counted in prepared
             std::uint64_t recipeBytes{};
     };
@@ -26,7 +26,8 @@ namespace Core::Gfx::ShaderPreparation {
     // `executable` is the canonical path of the game's RPX, as given to recordRecipesOf().
     State stateOf(const std::string &executable);
 
-    // Command line `wemu --prepare-shaders <rpx>`: writes "progress <done> <total>" lines, then
+    // Command line `wemu --prepare-shaders <rpx>`: compiles the pipelines sessions noted, then the
+    // shaders found in the game's files (its content folder, over those of WEMU_CONTENT_LAYER). Writes "progress <done> <total>" lines, then
     // "result <prepared> <failed> <total> <seconds>". SIGTERM and SIGINT stop it cleanly: what is
     // compiled is kept and the next preparation goes through it quickly.
     int prepare(const std::string &executable);

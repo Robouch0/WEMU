@@ -73,20 +73,21 @@ TEST(ShaderPreparerTest, ReadsTheCoresLinesAndNothingElse)
 
 TEST(ShaderPreparerTest, PreparesAGameAndReadsItsNewState)
 {
-    writeStates("never 2 0 0 100\n");
-    writeCore("echo 'ready 2 2 0 100' > \"$here/fake-states\"\necho progress 1 2\necho progress 2 2\necho result 2 0 2 0.1\n");
+    writeStates("never 0 0 0 0\n"); // never played: its files are read
+    writeCore("[ -d \"$WEMU_CONTENT_LAYER\" ] || exit 1\necho 'ready 2 2 0 100' > \"$here/fake-states\"\necho progress 1 2\necho progress 2 2\necho result 2 0 2 0.1\n");
     Library library;
     ShaderPreparer preparer(library.scanner, library.launcher);
     EXPECT_EQ(preparer.state(library.rpx)["kind"], "");
-    preparer.start(library.rpx); // nothing is known about it yet
+    preparer.start(library.rpx); // its state is not known yet
     EXPECT_FALSE(preparer.running());
     ASSERT_TRUE(waitUntil(preparer, [&] { return preparer.state(library.rpx)["kind"] == "never"; }));
     preparer.start(library.rpx);
     EXPECT_EQ(preparer.current(), library.rpx);
-    EXPECT_EQ(preparer.total(), 2);
+    EXPECT_EQ(preparer.total(), 0);
     ASSERT_TRUE(waitUntil(preparer, [&] { return preparer.state(library.rpx)["kind"] == "ready"; }));
     EXPECT_FALSE(preparer.running());
     EXPECT_EQ(preparer.done(), 2);
+    EXPECT_EQ(preparer.total(), 2);
     EXPECT_FALSE(preparer.state(library.rpx)["error"].toBool());
 }
 

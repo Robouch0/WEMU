@@ -1,5 +1,6 @@
 #include "gfx/SpirvCompiler.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -7,6 +8,8 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -16,6 +19,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <zlib.h>
 
 #ifdef WEMU_EMBEDDED_GLSLANG
     #include <SPIRV/GlslangToSpv.h>
@@ -224,7 +228,9 @@ namespace Core::Gfx {
 #endif
 
     namespace {
-        constexpr char kCacheMagic[8]{'W', 'E', 'M', 'U', 'S', 'P', 'V', '1'};
+        constexpr char kCacheMagic[8]{'W', 'E', 'M', 'U', 'S', 'P', 'V', '2'};
+        // Magic, stage, then the sizes of the source, the module and both compressed together.
+        constexpr std::uint64_t kCacheHeaderBytes = sizeof(kCacheMagic) + sizeof(std::uint32_t) + 3 * sizeof(std::uint64_t);
         constexpr std::uint64_t kMaxCachedWords = std::uint64_t{4} * 1024 * 1024;
 
         std::atomic<std::uint64_t> g_nextModuleId{1};
@@ -326,21 +332,27 @@ namespace Core::Gfx {
             return nullptr;
         char magic[sizeof(kCacheMagic)]{};
         std::uint32_t storedStage{};
-        std::uint64_t sourceBytes{}, wordCount{};
+        std::uint64_t sourceBytes{}, wordCount{}, packedBytes{};
         if (!readAll(file.fd, magic, sizeof(magic)) || !std::equal(std::begin(magic), std::end(magic), kCacheMagic) ||
             !readAll(file.fd, &storedStage, sizeof(storedStage)) || storedStage != std::uint32_t(stage) ||
             !readAll(file.fd, &sourceBytes, sizeof(sourceBytes)) || sourceBytes != source.size() ||
             !readAll(file.fd, &wordCount, sizeof(wordCount)) || wordCount < 5 || wordCount > kMaxCachedWords ||
-            std::uint64_t(info.st_size) !=
-                    sizeof(magic) + sizeof(storedStage) + sizeof(sourceBytes) + sizeof(wordCount) + sourceBytes + wordCount * 4)
+            !readAll(file.fd, &packedBytes, sizeof(packedBytes)) || packedBytes > ::compressBound(sourceBytes + wordCount * 4) ||
+            std::uint64_t(info.st_size) != kCacheHeaderBytes + packedBytes)
             return nullptr;
-        std::string stored(sourceBytes, '\0');
-        if (!readAll(file.fd, stored.data(), stored.size()) || stored != source)
+        std::vector<Bytef> packed(packedBytes), content(sourceBytes + wordCount * 4);
+        auto contentBytes = uLongf(content.size());
+        if (!readAll(file.fd, packed.data(), packed.size()) || ::uncompress(content.data(), &contentBytes, packed.data(), packed.size()) != Z_OK ||
+            contentBytes != content.size() || std::memcmp(content.data(), source.data(), source.size()) != 0)
             return nullptr;
         auto module = std::make_shared<SpirvModule>();
         module->words.resize(wordCount);
-        if (!readAll(file.fd, module->words.data(), wordCount * 4) || module->words[0] != 0x07230203u)
+        std::memcpy(module->words.data(), content.data() + sourceBytes, wordCount * 4);
+        if (module->words[0] != 0x07230203u)
             return nullptr;
+        // Tells trim() that it still serves.
+        if (std::time(nullptr) - info.st_mtime > 24 * 3600)
+            ::futimens(file.fd, nullptr);
         module->id = g_nextModuleId++;
         return module;
     }
@@ -356,11 +368,53 @@ namespace Core::Gfx {
             return;
         const std::uint32_t storedStage = std::uint32_t(stage);
         const std::uint64_t sourceBytes = source.size(), wordCount = module.words.size();
-        const bool written = writeAll(file.fd, kCacheMagic, sizeof(kCacheMagic)) && writeAll(file.fd, &storedStage, sizeof(storedStage)) &&
+        // The text and the module shrink to a third, in less time than writing the rest takes.
+        std::vector<Bytef> content(sourceBytes + wordCount * 4), packed(::compressBound(content.size()));
+        std::memcpy(content.data(), source.data(), source.size());
+        std::memcpy(content.data() + sourceBytes, module.words.data(), wordCount * 4);
+        auto packedSize = uLongf(packed.size());
+        const bool compressed = ::compress2(packed.data(), &packedSize, content.data(), content.size(), Z_BEST_SPEED) == Z_OK;
+        const std::uint64_t packedBytes = packedSize;
+        const bool written = compressed && writeAll(file.fd, kCacheMagic, sizeof(kCacheMagic)) &&
+                             writeAll(file.fd, &storedStage, sizeof(storedStage)) &&
                              writeAll(file.fd, &sourceBytes, sizeof(sourceBytes)) && writeAll(file.fd, &wordCount, sizeof(wordCount)) &&
-                             writeAll(file.fd, source.data(), source.size()) && writeAll(file.fd, module.words.data(), module.words.size() * 4);
+                             writeAll(file.fd, &packedBytes, sizeof(packedBytes)) && writeAll(file.fd, packed.data(), packedBytes);
         if (!written || ::renameat(m_directory, temporary.c_str(), m_directory, cacheFilename(stage, source).c_str()))
             ::unlinkat(m_directory, temporary.c_str(), 0);
+    }
+
+    void SpirvCompiler::trim(std::uint64_t capacityBytes) const
+    {
+        const auto listing = m_directory < 0 ? -1 : ::openat(m_directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        DIR *directory = listing < 0 ? nullptr : ::fdopendir(listing);
+        if (!directory) {
+            if (listing >= 0)
+                ::close(listing);
+            return;
+        }
+        struct Entry {
+                std::time_t used;
+                std::uint64_t bytes;
+                std::string name;
+        };
+        std::vector<Entry> entries;
+        std::uint64_t total = 0;
+        while (const auto *entry = ::readdir(directory)) {
+            const std::string_view name(entry->d_name);
+            struct stat info{};
+            if (!name.ends_with(".spv") || ::fstatat(m_directory, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) || !S_ISREG(info.st_mode))
+                continue;
+            entries.push_back({info.st_mtime, std::uint64_t(info.st_size), std::string(name)});
+            total += entries.back().bytes;
+        }
+        ::closedir(directory);
+        std::ranges::sort(entries, {}, &Entry::used);
+        for (const auto &entry: entries) {
+            if (total <= capacityBytes)
+                break;
+            if (!::unlinkat(m_directory, entry.name.c_str(), 0))
+                total -= entry.bytes;
+        }
     }
 
     bool SpirvCompiler::available() noexcept

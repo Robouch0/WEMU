@@ -143,6 +143,9 @@ namespace Core::Gfx::Latte {
                                                    unsigned frontFace = 0, unsigned linearInputs = 0);
     // Pixel textures 0 to 31 a program samples: the types of the others do not matter to its shader.
     [[nodiscard]] std::uint32_t sampledResources(const std::vector<std::uint32_t> &words);
+    // The types of the textures a program samples, told by its microcode alone: what a draw is expected
+    // to bind. Holds no more than the last one that is not 2D.
+    [[nodiscard]] std::vector<TextureType> expectedTypes(const std::vector<std::uint32_t> &words);
     struct VertexShader : FragmentShader {};
     // Compute form of an unmasked, uniform-buffer-only vertex stream-output pass.
     // Strides are bytes; partial component writes preserve the supplied output bytes.

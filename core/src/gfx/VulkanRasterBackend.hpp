@@ -25,18 +25,22 @@ namespace Core::Gfx {
                     std::size_t total{}, done{}, failed{}; // pipelines; done counts the failed ones
                     std::size_t stored{}; // whose shaders an earlier run had already compiled
             };
-            // Compiles every pipeline of the recipes, so that a session finds them in the caches.
+            // State words of a PipelineRecipe whose draws are not known: opaque triangles in plain formats.
+            static std::vector<std::uint32_t> plainState(unsigned attributes, unsigned targets);
+            // Compiles every pipeline of the recipes, so that a session finds them in the caches. Those
+            // after the first `played` ones are not added to the pipeline cache, which each session
+            // reads whole: only their shaders and the driver's own cache are left for it.
             // `progress` is called about ten times a second with the pipelines done and their
             // number; returning false stops once those being compiled are finished.
-            Prepared prepare(const ShaderRecipes &recipes, unsigned threads, const std::function<bool(std::size_t, std::size_t)> &progress);
+            Prepared prepare(const ShaderRecipes &recipes, std::size_t played, unsigned threads, const std::function<bool(std::size_t, std::size_t)> &progress);
             std::optional<RasterResult> render(const RasterDraw &draw) override;
             std::optional<RasterResult> renderDeferred(const RasterDraw &draw) override;
+            std::shared_ptr<RasterReadback> residentTarget(std::span<const std::uint8_t> pixels, unsigned width, unsigned height, unsigned pitch,
+                                                           ColorFormat format, const ClearedImage *cleared = nullptr) override;
             bool supportsRenderedTextures() const override { return true; }
             bool supportsRenderedTargets() const override { return true; }
             bool supportsDepth() const override { return true; }
             bool supportsStencil() const override { return true; }
-            std::shared_ptr<RasterReadback> residentTarget(std::span<const std::uint8_t> pixels, unsigned width, unsigned height, unsigned pitch,
-                                                           ColorFormat format, const ClearedImage *cleared = nullptr) override;
             bool supportsPoints() const override { return true; }
             bool supportsFloatTargets() const override { return true; }
             bool supportsVertexStage() const override { return true; }

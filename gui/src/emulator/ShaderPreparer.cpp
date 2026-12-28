@@ -115,7 +115,7 @@ QVariantMap ShaderPreparer::state(const QString &rpxPath) const
 
 void ShaderPreparer::start(const QString &rpxPath)
 {
-    if (running() || m_game.running() || m_states.value(rpxPath).known == 0)
+    if (running() || m_game.running() || m_states.value(rpxPath).kind.isEmpty())
         return;
     const auto core = EmulatorLauncher::coreBinary();
     m_states[rpxPath].error = core.isEmpty();
@@ -123,10 +123,16 @@ void ShaderPreparer::start(const QString &rpxPath)
         return touch();
     m_current = rpxPath;
     m_done = 0;
-    m_total = m_states.value(rpxPath).known;
+    m_total = 0;
     m_stopping = false;
     touch();
     emit runningChanged(true);
+    // An update only holds the files it changes: the others are in the base game's folder.
+    auto environment = coreEnvironment();
+    for (int row = 0; row < m_library.rowCount({}); ++row)
+        if (const auto index = m_library.index(row); m_library.data(index, TitleScanner::RpxPathRole).toString() == rpxPath)
+            environment.insert("WEMU_CONTENT_LAYER", m_library.data(index, TitleScanner::ContentPathRole).toString());
+    m_process.setProcessEnvironment(environment);
     m_process.start(core, {"--prepare-shaders", rpxPath});
 }
 

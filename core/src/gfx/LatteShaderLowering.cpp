@@ -763,6 +763,36 @@ namespace Core::Gfx::Latte {
             return layered & ~other;
         }
     } // namespace
+    std::vector<TextureType> expectedTypes(const std::vector<std::uint32_t> &words)
+    {
+        // Cube coordinates come from the CUBE instruction, which puts the face in the last component.
+        bool cubes = false;
+        for (std::size_t cf = 0; cf + 1 < words.size(); cf += 2) {
+            const auto w0 = words[cf], w1 = words[cf + 1];
+            if (isAluClause(w1)) {
+                const auto first = std::size_t(w0 & 0x3FFFFF) * 2, count = std::size_t((w1 >> 18) & 127) + 1;
+                for (auto at = first; at < first + count * 2 && at + 1 < words.size(); at += 2)
+                    cubes |= !((words[at + 1] >> 15) & 7) && ((words[at + 1] >> 7) & 0x7FF) == OP2_CUBE;
+            } else if (cfEop(w1))
+                break;
+        }
+        std::vector<TextureType> types;
+        const auto layered = layeredResources(words);
+        visitSamples(words, [&](unsigned resource, std::span<const std::uint32_t> instruction) {
+            const auto z = instruction[2] >> 26 & 7;
+            TextureType type = TextureType::TwoD;
+            if (layered[resource])
+                type = TextureType::TwoDArray;
+            else if (instruction[1] >> 30 & 1 && z < 4)
+                type = (instruction[0] & 31) != 0x10 || (cubes && z == 3) ? TextureType::Cube : TextureType::ThreeD;
+            if (type == TextureType::TwoD)
+                return;
+            if (types.size() <= resource)
+                types.resize(resource + 1);
+            types[resource] = type;
+        });
+        return types;
+    }
     std::uint32_t sampledResources(const std::vector<std::uint32_t> &words)
     {
         std::uint32_t mask = 0;

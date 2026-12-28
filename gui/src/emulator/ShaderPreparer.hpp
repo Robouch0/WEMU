@@ -9,7 +9,8 @@
 class EmulatorLauncher;
 class TitleScanner;
 
-// Compiles the shaders a game is known to use before it is played, in a core process of its own
+// Compiles the shaders of a game before it is played: those its sessions used, then those found in
+// its files. In a core process of its own
 // (see ShaderPreparation in the core). One game at a time, and never while one is being played.
 class ShaderPreparer : public QObject {
         Q_OBJECT
@@ -18,6 +19,7 @@ class ShaderPreparer : public QObject {
         // Program of the game being prepared, empty when there is none.
         Q_PROPERTY(QString current READ current NOTIFY changed)
         Q_PROPERTY(int done READ done NOTIFY changed)
+        // 0 while the game's files are being read.
         Q_PROPERTY(int total READ total NOTIFY changed)
         Q_PROPERTY(bool stopping READ stopping NOTIFY changed)
 

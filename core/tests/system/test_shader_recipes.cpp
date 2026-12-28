@@ -226,10 +226,10 @@ TEST(ShaderRecipesTest, PreparesWhatASessionDrew)
     ASSERT_EQ(recipes.pipelines().size(), 2u); // the blended draw was drawn twice
     {
         VulkanRasterBackend backend;
-        const auto stopped = backend.prepare(recipes, 1, [](std::size_t, std::size_t) { return false; });
+        const auto stopped = backend.prepare(recipes, recipes.pipelines().size(), 1, [](std::size_t, std::size_t) { return false; });
         EXPECT_EQ(stopped.total, 2u);
         std::size_t shown = 0;
-        const auto prepared = backend.prepare(recipes, 4, [&](std::size_t done, std::size_t total) {
+        const auto prepared = backend.prepare(recipes, recipes.pipelines().size(), 4, [&](std::size_t done, std::size_t total) {
             EXPECT_GE(done, shown);
             EXPECT_EQ(total, 2u);
             shown = done;

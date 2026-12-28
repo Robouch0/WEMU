@@ -926,8 +926,10 @@ void main() {
                 // Creates the pipeline through a cache seeded with its stored driver binary, and
                 // stores the binary the driver produced when it differs (first run, new driver).
                 VkResult createStoredPipeline(const VkGraphicsPipelineCreateInfo &info, const SpirvModule &fragment, std::uint64_t blobKey,
-                                              VkPipeline &pipeline)
+                                              bool keep, VkPipeline &pipeline)
                 {
+                    if (!keep)
+                        return vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
                     if (!pipelineBlobs.enabled())
                         return createPipeline(info, fragment, pipeline);
                     const auto stored = pipelineBlobs.load(blobKey);
@@ -1108,8 +1110,10 @@ void main() {
                     for (const auto &future: pending)
                         future.wait();
                 }
+                // Without `keep`, the pipeline cache of the next sessions is not told of it.
                 PipelineBundle buildPipeline(const PipelineKey &key, const SpirvModule &vertex, const SpirvModule &fragment, const RasterDraw &draw,
-                                             const std::vector<unsigned> &textureBindings, VkRenderPass pass, std::span<const FusedTarget> fused)
+                                             const std::vector<unsigned> &textureBindings, VkRenderPass pass, std::span<const FusedTarget> fused,
+                                             bool keep = true)
                 {
                     const SpirvModule *shaders[]{&vertex, &fragment};
                     if (!vertex.validated() || !fragment.validated()) {
@@ -1267,7 +1271,7 @@ void main() {
                     gp.pDepthStencilState = &depthState;
                     gp.layout = created.layout;
                     gp.renderPass = pass;
-                    check(createStoredPipeline(gp, *shaders[1], pipelineBlobKey(key, *shaders[0], *shaders[1]), created.pipeline), "create pipeline");
+                    check(createStoredPipeline(gp, *shaders[1], pipelineBlobKey(key, *shaders[0], *shaders[1]), keep, created.pipeline), "create pipeline");
                     for (auto module: modules)
                         vkDestroyShaderModule(device, module, nullptr);
                     ++pipelineCreations;
@@ -4733,6 +4737,7 @@ void main() {
                     write.pBufferInfo = nullptr;
                     for (std::size_t i = 0; i < in.textures.size(); ++i) {
                         write.dstBinding = in.textures[i].binding;
+                        write.dstSet = descriptors[stageSet(write.dstBinding)];
                         write.pImageInfo = &imageInfos[i];
                         writes.push_back(write);
                     }
@@ -4780,7 +4785,6 @@ void main() {
                     push.window[2] = draw.vertexStage.viewport[2] * .5f;
                     push.window[3] = draw.vertexStage.viewport[3] * .5f;
                     push.depth[0] = draw.vertexStage.viewport[4];
-                        write.dstSet = descriptors[stageSet(write.dstBinding)];
                     push.depth[1] = draw.vertexStage.viewport[5];
                     push.alphaReference = draw.alphaTest.reference;
                     push.alphaFunction = std::int32_t(draw.alphaTest.function);
@@ -6212,7 +6216,23 @@ void main() {{
             return {};
         return m_impl->direct->createTarget(pixels, width, height, pitch, format, cleared ? std::optional(cleared->color) : std::nullopt);
     }
-    VulkanRasterBackend::Prepared VulkanRasterBackend::prepare(const ShaderRecipes &recipes, unsigned threads,
+    std::vector<std::uint32_t> VulkanRasterBackend::plainState(unsigned attributes, unsigned targets)
+    {
+        Context::PipelineKey key;
+        key.channelMask = 15;
+        key.attributeStride = std::min(attributes, 16u);
+        key.blend = blendKey({});
+        RasterDraw::Depth depth;
+        depth.test = depth.write = true;
+        key.depth = depthKey(depth);
+        for (unsigned i = 1; i < targets; ++i) {
+            auto &target = key.fused.emplace_back();
+            target[1] = 15;
+            std::ranges::copy(key.blend, target.begin() + 2);
+        }
+        return key.stateWords();
+    }
+    VulkanRasterBackend::Prepared VulkanRasterBackend::prepare(const ShaderRecipes &recipes, std::size_t played, unsigned threads,
                                                                const std::function<bool(std::size_t, std::size_t)> &progress)
     {
         auto &context = m_impl->readyContext();
@@ -6229,10 +6249,20 @@ void main() {{
                 std::once_flag once;
                 std::shared_ptr<const SpirvModule> spirv; // null: this build does not translate it
                 std::vector<std::uint32_t> bindings; // of its textures
+                std::uint64_t source{}; // hash of its text
+                std::atomic<std::size_t> uses{}; // pipelines left that need it
         };
+        // Programs differing in unused words or registers give the same text. Without draw state worth
+        // compiling, a pipeline whose two shaders are done already adds nothing.
+        std::mutex sourceMutex;
+        std::unordered_set<std::uint64_t> compiledSources;
         std::unordered_map<std::uint64_t, Module> modules;
         for (const auto &[name, recipe]: recipes.modules())
             modules[name].recipe = &recipe;
+        for (const auto &pipeline: recipes.pipelines())
+            for (const auto name: {pipeline.vertex, pipeline.fragment})
+                if (const auto module = modules.find(name); module != modules.end())
+                    ++module->second.uses;
         const auto moduleOf = [&](std::uint64_t name) -> const Module * {
             const auto found = modules.find(name);
             if (found == modules.end())
@@ -6254,12 +6284,13 @@ void main() {{
                 }
                 if (source.empty())
                     return;
+                module.source = hashBytes(source.data(), source.size(), std::uint64_t(module.recipe->stage));
                 if (auto spirv = m_impl->compiler.compile(module.recipe->stage, source); *spirv)
                     module.spirv = std::move(spirv);
             });
             return module.spirv ? &module : nullptr;
         };
-        const auto build = [&](const PipelineRecipe &recipe) {
+        const auto build = [&](const PipelineRecipe &recipe, bool keep) {
             const auto *vertex = moduleOf(recipe.vertex);
             if (!vertex)
                 return false;
@@ -6271,6 +6302,12 @@ void main() {{
             auto key = Context::PipelineKey::fromStateWords(recipe.state);
             if (!fragment || !key)
                 return false;
+            {
+                const std::lock_guard lock(sourceMutex);
+                const bool first = compiledSources.insert(vertex->source).second, second = compiledSources.insert(fragment->source).second;
+                if (!keep && !first && !second)
+                    return true;
+            }
             key->vertex = vertex->spirv->id;
             key->fragment = fragment->spirv->id;
             // The recipe may come from a build that translated these shaders with other textures.
@@ -6280,7 +6317,8 @@ void main() {{
                 key->bindings = std::move(bindings);
             const Context::PipelineState state(*key, vertex->recipe->lowering != nullptr);
             context.destroyBundle(context.buildPipeline(*key, *vertex->spirv, *fragment->spirv, state.draw, key->bindings,
-                                                        m_impl->direct->recipePass(state.draw, state.fused, key->unwritten), state.fused));
+                                                        m_impl->direct->recipePass(state.draw, state.fused, key->unwritten), state.fused,
+                                                        keep));
             return true;
         };
         const auto &pipelines = recipes.pipelines();
@@ -6298,10 +6336,14 @@ void main() {{
                         break;
                     bool built = false;
                     try {
-                        built = build(pipelines[index]);
+                        built = build(pipelines[index], index < played);
                     } catch (const std::exception &error) {
                         Utils::Log::error("[PREPARE] pipeline {}: {}", index, error.what());
                     }
+                    // A whole game holds gigabytes of shaders: keep those still to be used only.
+                    for (const auto name: {pipelines[index].vertex, pipelines[index].fragment})
+                        if (const auto module = modules.find(name); module != modules.end() && module->second.uses.fetch_sub(1) == 1)
+                            module->second.spirv.reset();
                     failed += !built;
                     ++done;
                 }

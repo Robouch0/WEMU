@@ -385,8 +385,8 @@
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="560"/>
-        <source>Shaders: none known yet. Play once, and those the game used can be prepared.</source>
-        <translation>Sombreadores: ninguno conocido todavía. Juegue una vez y podrá preparar los que haya usado el juego.</translation>
+        <source>Reading the game&apos;s files…</source>
+        <translation>Leyendo los archivos del juego…</translation>
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="561"/>
@@ -395,8 +395,8 @@
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="562"/>
-        <source>Shaders ready (%1 from your sessions). New places may need others.</source>
-        <translation>Sombreadores listos (%1 de sus partidas). Los lugares nuevos pueden necesitar otros.</translation>
+        <source>Shaders ready (%1). A few may still be compiled while you play.</source>
+        <translation>Sombreadores listos (%1). Es posible que algunos se compilen aún durante la partida.</translation>
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="563"/>
@@ -410,8 +410,8 @@
     </message>
     <message>
         <location filename="../qml/pages/MainMenu.qml" line="565"/>
-        <source>Shaders: never prepared (%1 from your sessions).</source>
-        <translation>Sombreadores: nunca preparados (%1 de sus partidas).</translation>
+        <source>Shaders: never prepared. It takes a few minutes, once.</source>
+        <translation>Sombreadores: nunca preparados. Tarda unos minutos, una sola vez.</translation>
     </message>
 </context>
 <context>
