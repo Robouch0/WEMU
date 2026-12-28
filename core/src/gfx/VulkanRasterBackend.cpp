@@ -28,6 +28,7 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 
+#include "gfx/MetalPipelines.hpp"
 #include "gfx/PipelineBlobStore.hpp"
 #include "gfx/PipelineCacheStore.hpp"
 #include "gfx/ShaderRecipes.hpp"
@@ -6253,7 +6254,8 @@ void main() {{
                 std::atomic<std::size_t> uses{}; // pipelines left that need it
         };
         // Programs differing in unused words or registers give the same text. Without draw state worth
-        // compiling, a pipeline whose two shaders are done already adds nothing.
+        // compiling, a pipeline whose two shaders are done already adds nothing, unless it prepares
+        // the pair for every state.
         std::mutex sourceMutex;
         std::unordered_set<std::uint64_t> compiledSources;
         std::unordered_map<std::uint64_t, Module> modules;
@@ -6304,8 +6306,12 @@ void main() {{
                 return false;
             {
                 const std::lock_guard lock(sourceMutex);
-                const bool first = compiledSources.insert(vertex->source).second, second = compiledSources.insert(fragment->source).second;
-                if (!keep && !first && !second)
+                const std::uint64_t pair[]{vertex->source, fragment->source};
+                bool useful = compiledSources.insert(pair[0]).second;
+                useful |= compiledSources.insert(pair[1]).second;
+                if (MetalPipelines::enabled())
+                    useful = compiledSources.insert(hashBytes(pair, sizeof(pair))).second;
+                if (!keep && !useful)
                     return true;
             }
             key->vertex = vertex->spirv->id;

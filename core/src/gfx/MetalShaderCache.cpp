@@ -33,6 +33,8 @@ namespace Core::Gfx::MetalShaderCache {
             std::size_t size = sizeof(build) - 1;
             return ::sysctlbyname("kern.osversion", build, &size, nullptr, 0) ? std::string{} : build;
         }
+
+        std::string g_directory;
     } // namespace
 
     bool select(const std::string &executable)
@@ -68,7 +70,10 @@ namespace Core::Gfx::MetalShaderCache {
         if (const auto path = ::CFStringCreateWithCString(nullptr, folder.c_str(), kCFStringEncodingUTF8)) {
             setPath(path);
             ::CFRelease(path);
+            g_directory = folder;
         }
         return kept;
     }
+
+    const std::string &directory() { return g_directory; }
 } // namespace Core::Gfx::MetalShaderCache

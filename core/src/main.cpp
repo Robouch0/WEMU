@@ -30,6 +30,7 @@
 #include "gfx/ShaderPreparation.hpp"
 #include "gfx/VulkanRasterBackend.hpp"
 #ifdef __APPLE__
+    #include "gfx/MetalPipelines.hpp"
     #include "gfx/MetalShaderCache.hpp"
     #include "gfx/PipelineCacheStore.hpp"
 #endif
@@ -134,6 +135,7 @@ int main(const int ac, char const *const *av)
         const auto canonicalExecutable = std::filesystem::weakly_canonical(executable).string();
 #ifdef __APPLE__
         Core::Gfx::PipelineCacheStore::selectExecutable(canonicalExecutable, Core::Gfx::MetalShaderCache::select(canonicalExecutable));
+        Core::Gfx::MetalPipelines::enable(Core::Gfx::MetalShaderCache::directory(), preparation);
 #endif
         if (preparation)
             return Core::Gfx::ShaderPreparation::prepare(canonicalExecutable);

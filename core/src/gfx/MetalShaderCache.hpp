@@ -18,4 +18,6 @@ namespace Core::Gfx::MetalShaderCache {
     // Returns false when that folder starts empty: the first time, and after an update of macOS,
     // which compiles everything again.
     bool select(const std::string &executable);
+    // The folder of the game, empty when the shared files are used.
+    const std::string &directory();
 } // namespace Core::Gfx::MetalShaderCache

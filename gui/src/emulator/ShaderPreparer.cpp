@@ -6,12 +6,13 @@
 #include "TitleScanner.hpp"
 
 namespace {
-    // The core's settings come from the application, never from the environment it was started in.
+    // The core's settings come from the application, never from the environment it was started in,
+    // but for the switch that games are launched with too (see desktopLaunchEnvironment()).
     QProcessEnvironment coreEnvironment()
     {
         auto environment = QProcessEnvironment::systemEnvironment();
         for (const auto &key: environment.keys())
-            if (key.startsWith("WEMU_"))
+            if (key.startsWith("WEMU_") && key != "WEMU_METAL4_PIPELINES")
                 environment.remove(key);
         return environment;
     }

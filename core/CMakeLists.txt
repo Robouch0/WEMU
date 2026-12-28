@@ -261,10 +261,13 @@ if(WEMU_ENABLE_ARM64_JIT AND APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|a
             src/cpu/jit/arm64/Arm64Emitter.cpp src/cpu/jit/arm64/Arm64EmitOps.cpp src/cpu/jit/arm64/Arm64EmitFloat.cpp)
     target_compile_definitions(core PUBLIC WEMU_HAS_ARM64_JIT=1)
 endif()
-# A store of compiled shaders for each game, instead of the one macOS shares between programs.
+# A store of compiled shaders for each game, instead of the one macOS shares between programs, and
+# pairs of shaders that Metal 4 compiles once for every state (WEMU_METAL4_PIPELINES=1).
 if(APPLE)
-    target_sources(core PRIVATE src/gfx/MetalShaderCache.cpp)
-    target_link_libraries(core PRIVATE "-framework CoreFoundation")
+    enable_language(OBJCXX)
+    target_sources(core PRIVATE src/gfx/MetalShaderCache.cpp src/gfx/MetalPipelines.mm)
+    set_source_files_properties(src/gfx/MetalPipelines.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    target_link_libraries(core PRIVATE "-framework CoreFoundation" "-framework Foundation" "-framework Metal")
 endif()
 if(WEMU_EMBED_GLSLANG)
     include(cmake/Glslang.cmake)

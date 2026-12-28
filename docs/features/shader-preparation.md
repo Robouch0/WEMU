@@ -33,6 +33,21 @@ A program in a file does not tell how the game will draw with it. `expectedVerte
 Blending, formats and the like are not foreseen either: they belong to the pipeline, whose compilation is
 much shorter once both shaders exist.
 
+### Metal 4 pipelines (macOS 26, off by default)
+
+With `WEMU_METAL4_PIPELINES=1`, `MetalPipelines` prepares the pipelines too. Metal 4 compiles a pair of
+shaders once without the state of its color targets, then gives the pipeline of each blending, format and
+mask in a millisecond or two. MoltenVK only knows the older calls, so the ones it makes are replaced: in a
+preparation all of them go through Metal 4, and the pairs compiled are noted in `metal-*/pairs`; in a game
+only those of the noted pairs do, and the others are compiled as usual. Every pair found in the files is
+prepared. The variable must be set for both the preparation and the game.
+
+The compiled code is not the same as for a pipeline made in one go: with 16-bit float targets and blending,
+11 values out of 3.7 million differed by one unit in a test. No difference was found in the pictures of a
+game.
+
+### Order and threads
+
 Preparing translates and compiles all this on several threads, without starting the game. It goes through
 the code that draws use, so the files it leaves in the caches are the very ones a session looks for. What
 is still missing is compiled during the game as before, and noted for next time.
@@ -50,6 +65,7 @@ the path of the game's program:
 | `recipes-*.bin` | Append-only log of recipes, 1 to 2 MB per game. Each record is named by the hash of its content: a damaged one is skipped, a half-written end is cut. |
 | `*.spv` | Translated shaders, compressed, shared by all games. Beyond 2 GB in all, a preparation deletes those used longest ago. |
 | `metal-*/` | macOS only: what Metal compiled for this game (`MetalShaderCache`), at most 1.5 GB for each of its two files. Emptied after an update of macOS. |
+| `metal-*/pairs` | With Metal 4 pipelines only: the pairs of shaders prepared, 8 bytes each. |
 | `prepared-recipes-*.bin.txt` | Result of the last preparation, and the version of WEMU, system and driver it was made with. |
 
 Metal normally keeps what it compiles in files of about 1 GB, shared by every program without a bundle:
@@ -83,7 +99,17 @@ A game never played, prepared from its files alone:
 | Mario Kart 8, race driven | 46 → 27 | 16.6 → 5.5 s | 5.5 → 2.4 s | 15 231 pipelines, 3 min 25 s, 1.0 GB |
 | Breath of the Wild, lake | 72 → 29 | 28.9 → 8.5 s | 2.2 → 1.4 s | 18 390 pipelines, 6 min 54 s, 2.3 GB |
 
-What is left are the pipelines of states the files do not tell, and the few shaders not foreseen.
+The same with `WEMU_METAL4_PIPELINES=1`:
+
+| Scene | Frames > 100 ms | Time lost | Worst frame | Preparation |
+|---|---|---|---|---|
+| Mario Kart 8, race driven | 46 → 4 | 16.6 → 0.9 s | 5.5 → 0.5 s | 17 213 pipelines, 3 min 25 s, 1.0 GB |
+| Breath of the Wild, lake | 72 → 25 | 28.9 → 5.9 s | 2.2 → 1.3 s | 29 937 pipelines, 7 min 44 s, 2.4 GB |
+
+A session where nothing is left to compile still loses 0.5 s (Mario Kart 8) and 0.4 s (Breath of the Wild).
+
+What is left without Metal 4 are the pipelines of states the files do not tell, and with or without it the
+few shaders not foreseen.
 Preparing a second time takes a few seconds.
 
 With the recipes of one earlier session of the same scene, the best case:

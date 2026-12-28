@@ -27,6 +27,7 @@
 #endif
 
 #include "gfx/GameShaders.hpp"
+#include "gfx/MetalPipelines.hpp"
 #include "gfx/PipelineBlobStore.hpp"
 #include "gfx/ShaderRecipes.hpp"
 #include "gfx/VulkanPortability.hpp"
@@ -82,7 +83,8 @@ namespace Core::Gfx::ShaderPreparation {
         const std::string &environment()
         {
             static const std::string text = [] {
-                const auto identity = std::string(WEMU_SHADER_FINGERPRINT) + '/' + systemVersion() + '/' + drivers();
+                const auto identity =
+                        std::string(WEMU_SHADER_FINGERPRINT) + '/' + systemVersion() + '/' + drivers() + (MetalPipelines::requested() ? "/pairs" : "");
                 return std::format("{:016x}", hashBytes(identity.data(), identity.size()));
             }();
             return text;
@@ -163,7 +165,8 @@ namespace Core::Gfx::ShaderPreparation {
 
         // Pipelines covering every program of the game's files that no session has met yet, each
         // shader compiled once: with the program the files pair it with when that one is still
-        // missing too, else with any. The likeliest shaders of all programs come first.
+        // missing too, else with any. The likeliest shaders of all programs come first. When a pair of
+        // shaders can be prepared for every state, all the pairs of the files are.
         void addExpected(ShaderRecipes &recipes, const std::string &executable, unsigned threads)
         {
             const auto shaders = findGameShaders(contentFolders(executable), threads, [](auto, auto) { return !g_stop; });
@@ -212,6 +215,15 @@ namespace Core::Gfx::ShaderPreparation {
             std::vector<std::vector<std::uint32_t>> partners(pixel.size());
             for (const auto &[first, second]: shaders.pairs)
                 partners[second].push_back(first);
+            for (std::size_t rank = 0, left = MetalPipelines::enabled(); left; ++rank) {
+                left = 0;
+                for (const auto &[first, second]: shaders.pairs)
+                    if (!vertex[first].empty() && pixel[second].size() > rank) {
+                        ++left;
+                        const auto &recipe = vertex[first].front();
+                        add({name(recipe).first, attributes(first, recipe), 0}, {name(pixel[second][rank]).first, 0, targets(pixel[second][rank])});
+                    }
+            }
             for (std::size_t rank = 0, left = 1; left; ++rank) {
                 left = 0;
                 for (std::size_t i = 0; i < pixel.size(); ++i) {
